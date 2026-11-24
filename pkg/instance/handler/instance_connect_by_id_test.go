@@ -47,7 +47,7 @@ func TestConnectByIDChecksAdminAndNeverFallsBackToToken(t *testing.T) {
 	if response := send("invalid", cfg.GlobalApiKey, "https://example.test/webhook"); response.Code != http.StatusBadRequest || service.instanceID != "" {
 		t.Fatalf("invalid ID reached the exact connect service: HTTP %d", response.Code)
 	}
-	for _, url := range []string{"/relative", "ftp://example.test/path", "https://secret@example.test/webhook"} {
+	for _, url := range []string{"/relative", "ftp://example.test/path", "https://secret@example.test/webhook", "https://example.test:65536/webhook", "https://example.test:0/webhook"} {
 		if response := send(id, cfg.GlobalApiKey, url); response.Code != http.StatusBadRequest || service.instanceID != "" {
 			t.Fatalf("invalid webhook URL reached the service: HTTP %d", response.Code)
 		}

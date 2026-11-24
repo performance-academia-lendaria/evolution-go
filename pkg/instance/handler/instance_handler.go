@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -180,6 +181,13 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 	if err != nil || (webhook.Scheme != "http" && webhook.Scheme != "https") || webhook.Hostname() == "" || webhook.User != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook URL"})
 		return
+	}
+	if port := webhook.Port(); port != "" {
+		value, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || value == 0 {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook URL"})
+			return
+		}
 	}
 	instance, jid, events, err := i.instanceService.ConnectByID(&data, instanceID.String())
 	if errors.Is(err, instance_service.ErrInstanceWebhookConflict) {

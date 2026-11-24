@@ -270,11 +270,15 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 		return nil, "", "", err
 	}
 
+	if preserveWebhook {
+		if err := i.whatsmeowService.StartQrInstance(instance.Id); err != nil {
+			return nil, "", "", err
+		}
+		return instance, instance.Jid, eventString, nil
+	}
+
 	// Sincroniza as configurações na instância em execução (se já estiver conectada)
 	err = i.whatsmeowService.UpdateInstanceSettings(instance.Id)
-	if preserveWebhook && errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, "", "", err
-	}
 	isInstanceRunning := err == nil
 	if err != nil {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance not in runtime yet, will be updated when connected", instance.Id)
@@ -285,14 +289,6 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	// Se a instância não estiver rodando, inicia uma nova
 	if !isInstanceRunning {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Starting new client instance", instance.Id)
-
-		if preserveWebhook {
-			// Reload the row under the runtime lifecycle lock and use the normal proxy fallback.
-			if err := i.whatsmeowService.StartInstance(instance.Id); err != nil {
-				return nil, "", "", err
-			}
-			return instance, instance.Jid, eventString, nil
-		}
 
 		clientData := &whatsmeow_service.ClientData{
 			Instance:      instance,

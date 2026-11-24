@@ -322,6 +322,40 @@ func TestStartInstancePreservesActiveWorkerChannel(t *testing.T) {
 	}
 }
 
+func TestStartQrInstanceRefreshesTheReservedWorker(t *testing.T) {
+	readyForReconnectTest(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	id := "synthetic-instance"
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	instance := &instance_model.Instance{Id: id, Token: "synthetic", Webhook: "https://example.test/callback"}
+	service := &whatsmeowService{
+		config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		userInfoCache:   cache.New(time.Minute, time.Minute),
+		myClientPointer: make(map[string]*MyClient),
+		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+			return instance, nil
+		}},
+	}
+	run := &clientRun{ctx: ctx, data: &ClientData{Instance: &instance_model.Instance{Id: id}}}
+	service.starts.Store(id, run)
+	if err := service.StartQrInstance(id); err != nil {
+		t.Fatal(err)
+	}
+	if run.data.Instance.Webhook != instance.Webhook {
+		t.Fatal("worker published after the request would start with stale settings")
+	}
+
+	client := &MyClient{ctx: ctx}
+	service.myClientPointer[id] = client
+	if err := service.StartQrInstance(id); err != nil {
+		t.Fatal(err)
+	}
+	if client.webhookUrl != instance.Webhook {
+		t.Fatal("already-published worker kept its stale settings")
+	}
+}
+
 func TestClearCacheCancelsCallbacksWithoutClosingTheirSignal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"math/rand"
@@ -31,6 +32,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"gorm.io/gorm"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
@@ -52,6 +54,7 @@ type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
 	ConnectOnStartup(clientName string)
 	StartInstance(instanceId string) error
+	StartQrInstance(instanceId string) error
 	ReconnectClient(instanceId string) error
 	ClearInstanceCache(instanceId string, token string) error
 	CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte)
@@ -259,7 +262,7 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 
 	// Passo 5: Iniciar nova instância como se fosse a primeira vez
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting fresh instance", instanceId)
-	return w.startInstance(instanceId)
+	return w.startInstance(instanceId, false)
 }
 
 // retireClient cancels callbacks and waits for the old worker before removing its
@@ -1112,7 +1115,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		jid := mycli.WAClient.Store.ID.String()
 		if err := mycli.instanceRepository.UpdatePairing(mycli.userID, jid); err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating paired instance: %s", mycli.userID, err)
-			return
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return
+			}
 		}
 
 		myUserInfo, found := mycli.userInfoCache.Get(mycli.token)
@@ -2463,15 +2468,23 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 func (w *whatsmeowService) StartInstance(instanceId string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId)
+	return w.startInstance(instanceId, false)
 }
 
-func (w *whatsmeowService) startInstance(instanceId string) error {
+func (w *whatsmeowService) StartQrInstance(instanceId string) error {
+	unlock := w.lockLifecycle(instanceId)
+	defer unlock()
+	return w.startInstance(instanceId, true)
+}
+
+func (w *whatsmeowService) startInstance(instanceId string, refreshSettings bool) error {
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
 	}
-	if current := w.runtimeClient(instanceId); current != nil && current.ctx != nil && current.ctx.Err() == nil {
-		return nil
+	if !refreshSettings {
+		if current := w.runtimeClient(instanceId); current != nil && current.ctx != nil && current.ctx.Err() == nil {
+			return nil
+		}
 	}
 	instance, err := w.instanceRepository.GetInstanceByID(instanceId)
 	if err != nil {
