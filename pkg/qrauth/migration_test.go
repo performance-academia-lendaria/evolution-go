@@ -144,7 +144,7 @@ func TestAuthMigrationPostgres(t *testing.T) {
 		t.Fatal("the fixture requires the disposable evolution_qr_test database on loopback")
 	}
 	admin := stdlib.OpenDB(*cfg)
-	defer admin.Close()
+	t.Cleanup(func() { _ = admin.Close() })
 	openSchema := func(t *testing.T) *sql.DB {
 		t.Helper()
 		schema := "qr_auth_" + strings.ReplaceAll(uuid.NewString(), "-", "")
@@ -163,15 +163,33 @@ func TestAuthMigrationPostgres(t *testing.T) {
 		})
 		return db
 	}
+	// The SDK's catalog query can see a version table in another schema.
+	otherSchema := openSchema(t)
+	if _, err := otherSchema.ExecContext(t.Context(), "CREATE TABLE whatsmeow_version (version integer, compat integer)"); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("rejects credentials from a fallback schema", func(t *testing.T) {
+		credentials := openSchema(t)
+		if _, err := credentials.ExecContext(t.Context(), "CREATE TABLE whatsmeow_device (jid text)"); err != nil {
+			t.Fatal(err)
+		}
+		target := openSchema(t)
+		target.SetMaxOpenConns(1)
+		if _, err := target.ExecContext(t.Context(), "SET search_path = "+targetSchemaForTest(t, target)+", "+
+			targetSchemaForTest(t, credentials)); err != nil {
+			t.Fatal(err)
+		}
+		if err := Migrate(t.Context(), target, "postgres"); err == nil {
+			t.Fatal("installed proof tables in a different schema from the credentials")
+		}
+	})
 	t.Run("before SDK initialization", func(t *testing.T) {
 		db := openSchema(t)
 		if err := Migrate(t.Context(), db, "postgres"); err != nil {
 			t.Fatal(err)
 		}
 		assertEmptyAuthSchema(t, db)
-		if err := sqlstore.NewWithDB(db, "postgres", nil).Upgrade(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+		upgradeTestAuthStore(t, db, "postgres")
 	})
 	t.Run("existing companion credential", func(t *testing.T) {
 		testAuthUpgrade(t, openSchema(t), "postgres")
@@ -186,6 +204,15 @@ func TestAuthMigrationPostgres(t *testing.T) {
 		}
 		testPostgresMigrationLockTimeout(t, admin, target.String())
 	})
+}
+
+func targetSchemaForTest(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var schema string
+	if err := db.QueryRowContext(t.Context(), "SELECT current_schema()").Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	return pgx.Identifier{schema}.Sanitize()
 }
 
 func testPostgresMigrationLockTimeout(t *testing.T, admin *sql.DB, dsn string) {
@@ -278,10 +305,7 @@ func assertEmptyAuthSchema(t *testing.T, db *sql.DB) {
 
 func testAuthUpgrade(t *testing.T, db *sql.DB, driver string) {
 	t.Helper()
-	container := sqlstore.NewWithDB(db, driver, nil)
-	if err := container.Upgrade(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	container := upgradeTestAuthStore(t, db, driver)
 	device := saveTestDevice(t, container)
 	results := make(chan error, 2)
 	for range 2 {
@@ -295,6 +319,21 @@ func testAuthUpgrade(t *testing.T, db *sql.DB, driver string) {
 	assertEmptyAuthSchema(t, db)
 	assertAuthConstraints(t, db)
 	assertSavedDevice(t, container, device)
+}
+
+func upgradeTestAuthStore(t *testing.T, db *sql.DB, driver string) *sqlstore.Container {
+	t.Helper()
+	if driver == "postgres" {
+		// Keep the SDK version lookup local even when another schema has a version table.
+		if _, err := db.ExecContext(t.Context(), "CREATE TABLE whatsmeow_version (version integer, compat integer)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	container := sqlstore.NewWithDB(db, driver, nil)
+	if err := container.Upgrade(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return container
 }
 
 func saveTestDevice(t *testing.T, container *sqlstore.Container) *store.Device {
