@@ -3,7 +3,7 @@ package qrauth
 import (
 	"bytes"
 	"database/sql"
-	"net/url"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,18 +13,16 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	_ "modernc.org/sqlite"
 )
 
 func TestSQLiteDeviceConnectionWithWindowsDrive(t *testing.T) {
-	driver, dsn := DeviceStoreConnection("", "C:/Evolution ? #")
-	parsed, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if driver != "sqlite" || parsed.Scheme != "file" || parsed.Host != "" || parsed.Path != "/C:/Evolution ? #/dbdata/main.db" {
+	driver, dsn := DeviceStoreConnection("", `C:\Evolution`)
+	filename, _, _ := strings.Cut(dsn, "?")
+	if driver != "sqlite" || filename != `file:C:\Evolution/dbdata/main.db` {
 		t.Fatalf("unexpected SQLite drive path: %s", dsn)
 	}
 }
@@ -43,6 +41,47 @@ func TestAuthMigrationSQLite(t *testing.T) {
 	t.Run("existing companion credential", func(t *testing.T) {
 		testAuthUpgrade(t, openTestSQLite(t), "sqlite")
 	})
+}
+
+func TestSQLiteMigrationUsesLegacyDeviceStore(t *testing.T) {
+	cases := map[string]string{"fragment": "Release#1", "percent encoding": "Release%2B1"}
+	for name, directory := range cases {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			basePath := filepath.Join(root, directory)
+			for _, dir := range []string{basePath, filepath.Join(root, "Release+1")} {
+				if err := os.MkdirAll(filepath.Join(dir, "dbdata"), 0751); err != nil {
+					t.Fatal(err)
+				}
+			}
+			legacyDSN := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", basePath)
+			legacy, err := sqlstore.New(t.Context(), "sqlite", legacyDSN, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = legacy.Close() })
+			device := saveTestDevice(t, legacy)
+			if err := legacy.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			driver, dsn := DeviceStoreConnection("", basePath)
+			db, err := sql.Open(driver, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := Migrate(t.Context(), db, driver); err != nil {
+				t.Fatal(err)
+			}
+			assertEmptyAuthSchema(t, db)
+			upgraded := sqlstore.NewWithDB(db, driver, nil)
+			if err := upgraded.Upgrade(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			assertSavedDevice(t, upgraded, device)
+		})
+	}
 }
 
 func TestAuthMigrationPostgres(t *testing.T) {
@@ -92,7 +131,7 @@ func TestAuthMigrationPostgres(t *testing.T) {
 
 func openTestSQLite(t *testing.T) *sql.DB {
 	t.Helper()
-	basePath := filepath.Join(t.TempDir(), "with spaces and #")
+	basePath := filepath.Join(t.TempDir(), "with spaces")
 	if err := os.MkdirAll(filepath.Join(basePath, "dbdata"), 0751); err != nil {
 		t.Fatal(err)
 	}
@@ -124,15 +163,7 @@ func testAuthUpgrade(t *testing.T, db *sql.DB, driver string) {
 	if err := container.Upgrade(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	device := container.NewDevice()
-	device.ID = &types.JID{User: "15551239999", Device: 42, Server: types.DefaultUserServer}
-	device.Account = &waAdv.ADVSignedDeviceIdentity{
-		Details: []byte{1}, AccountSignature: make([]byte, 64),
-		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
-	}
-	if err := device.Save(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	device := saveTestDevice(t, container)
 	results := make(chan error, 2)
 	for range 2 {
 		go func() { results <- Migrate(t.Context(), db, driver) }()
@@ -144,6 +175,25 @@ func testAuthUpgrade(t *testing.T, db *sql.DB, driver string) {
 	}
 	assertEmptyAuthSchema(t, db)
 	assertAuthConstraints(t, db)
+	assertSavedDevice(t, container, device)
+}
+
+func saveTestDevice(t *testing.T, container *sqlstore.Container) *store.Device {
+	t.Helper()
+	device := container.NewDevice()
+	device.ID = &types.JID{User: "15551239999", Device: 42, Server: types.DefaultUserServer}
+	device.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details: []byte{1}, AccountSignature: make([]byte, 64),
+		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
+	}
+	if err := device.Save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return device
+}
+
+func assertSavedDevice(t *testing.T, container *sqlstore.Container, device *store.Device) {
+	t.Helper()
 	saved, err := container.GetDevice(t.Context(), *device.ID)
 	if err != nil || saved == nil || !bytes.Equal(saved.IdentityKey.Pub[:], device.IdentityKey.Pub[:]) ||
 		!bytes.Equal(saved.NoiseKey.Pub[:], device.NoiseKey.Pub[:]) {
