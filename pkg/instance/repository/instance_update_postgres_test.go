@@ -1,6 +1,7 @@
 package instance_repository
 
 import (
+	"context"
 	"errors"
 	"os"
 	"testing"
@@ -83,8 +84,10 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	wrongOwner := stale
 	wrongOwner.ClientName = "another-host"
 	wrongOwner.Webhook = winner
-	if err := repository.UpdateConnectionSettings(&wrongOwner, true); !errors.Is(err, gorm.ErrRecordNotFound) {
-		t.Fatalf("foreign owner touched the existing row: %v", err)
+	for _, exact := range []bool{true, false} {
+		if err := repository.UpdateConnectionSettings(&wrongOwner, exact); !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("foreign owner touched the existing row (exact=%t): %v", exact, err)
+		}
 	}
 	if err := repository.UpdateProxy(id, "synthetic-proxy"); err != nil {
 		t.Fatal(err)
@@ -99,7 +102,7 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if err != nil || current.Webhook != winner || current.Jid != "synthetic-jid" || current.Proxy != "synthetic-proxy" {
 		t.Fatal("a stale pairing callback must preserve the claimed webhook")
 	}
-	if err := repository.Delete(id); err != nil {
+	if err := repository.Delete(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
 	if err := repository.UpdatePairing(id, "late-jid"); !errors.Is(err, gorm.ErrRecordNotFound) {

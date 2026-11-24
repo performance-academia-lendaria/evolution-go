@@ -221,15 +221,15 @@ func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 
 func (i *instanceHandler) defaultProxyFingerprint() string {
 	cfg := i.config
-	return i.proxyFingerprint(cfg.ProxyHost, cfg.ProxyPort, cfg.ProxyUsername, cfg.ProxyPassword)
+	return i.proxyFingerprint(cfg.ProxyHost, cfg.ProxyPort, cfg.ProxyUsername, cfg.ProxyPassword, cfg.ProxyProtocol)
 }
 
-func (i *instanceHandler) proxyFingerprint(host, port, user, password string) string {
+func (i *instanceHandler) proxyFingerprint(host, port, user, password, protocol string) string {
 	if host == "" || port == "" || user == "" || password == "" {
 		return ""
 	}
 	digest := hmac.New(sha256.New, []byte(i.config.GlobalApiKey))
-	digest.Write([]byte(strings.Join([]string{host, port, user, password}, "\x00")))
+	digest.Write([]byte(strings.Join([]string{host, port, user, password, utils.NormalizeProxyProtocol(protocol, port)}, "\x00")))
 	return hex.EncodeToString(digest.Sum(nil))
 }
 

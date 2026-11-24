@@ -54,7 +54,6 @@ import (
 
 type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
-	StartStoredClient(clientData *ClientData) error
 	HasQRWorker(instanceID string) bool
 	ConnectOnStartup(clientName string)
 	StartInstance(instanceId string) error
@@ -268,6 +267,9 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 
 	// Limpar cache de userInfo para esta instância
 	if instance, err := w.instanceRepository.GetInstanceByID(instanceId); err == nil {
+		if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
+			return gorm.ErrRecordNotFound
+		}
 		w.userInfoCache.Delete(instance.Token)
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] UserInfo cache cleared for token: %s", instanceId, instance.Token)
 	}
@@ -276,6 +278,9 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 	instance, err := w.instanceRepository.GetInstanceByID(instanceId)
 	if err != nil {
 		return fmt.Errorf("failed to get instance: %v", err)
+	}
+	if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
+		return gorm.ErrRecordNotFound
 	}
 
 	instance.Connected = false
@@ -337,6 +342,10 @@ func (w *whatsmeowService) ForceUpdateJid(instanceId string, number string) erro
 	if err != nil {
 		w.loggerWrapper.GetLogger(instanceId).LogError("[%s] Error getting instance: %v", instanceId, err)
 		return err
+	}
+
+	if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
+		return gorm.ErrRecordNotFound
 	}
 
 	if instance.Jid == "" && number != "" {
@@ -418,21 +427,6 @@ func (run *clientRun) live() bool {
 	}
 	client := run.socket.Load()
 	return client != nil && client.IsConnected()
-}
-
-func (w *whatsmeowService) StartStoredClient(cd *ClientData) error {
-	unlock := w.lockLifecycle(cd.Instance.Id)
-	defer unlock()
-	instance, err := w.instanceRepository.GetInstanceByID(cd.Instance.Id)
-	if err != nil {
-		return err
-	}
-	if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
-		return gorm.ErrRecordNotFound
-	}
-	cd.Instance = instance
-	w.startClient(cd)
-	return nil
 }
 
 func (w *whatsmeowService) startClient(cd *ClientData) {
@@ -2944,7 +2938,12 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	defer w.lifecycles.Unlock(id)
+	retiring := false
+	defer func() {
+		if !retiring {
+			w.lifecycles.Unlock(id)
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -2985,22 +2984,47 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 	if !retired {
 		return err
 	}
-	// Once the receipt is committed the deleted ID can never be recreated.
-	// Retire its runtime before releasing the lock to any exact start.
-	if force {
-		if client := w.clientPointer.Get(id); client != nil && client.IsConnected() && client.IsLoggedIn() {
-			if err := client.Logout(ctx); err != nil {
-				w.loggerWrapper.GetLogger(id).LogWarn("[%s] Logout of retired instance failed: %v", id, err)
+	// Finish retiring this generation under the lifecycle lock. Once the
+	// database commits, a stalled handler must not block the HTTP response.
+	retiring = true
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer w.lifecycles.Unlock(id)
+		if force {
+			w.logoutRemovedClient(id)
+		}
+		w.retireClient(id)
+		if removed != nil {
+			if info, found := w.userInfoCache.Get(removed.Token); found && info.(Values).Get("Id") == id {
+				w.userInfoCache.Delete(removed.Token)
 			}
 		}
-	}
-	w.retireClient(id)
-	if removed != nil {
-		if info, found := w.userInfoCache.Get(removed.Token); found && info.(Values).Get("Id") == id {
-			w.userInfoCache.Delete(removed.Token)
-		}
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 	return nil
+}
+
+func (w *whatsmeowService) logoutRemovedClient(id string) {
+	client := w.clientPointer.Get(id)
+	if client == nil || !client.IsConnected() || !client.IsLoggedIn() {
+		return
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := client.Logout(ctx)
+		cancel()
+		if err == nil {
+			return
+		}
+		w.loggerWrapper.GetLogger(id).LogWarn("[%s] Logout of retired instance failed: %v", id, err)
+		if !client.IsConnected() {
+			return
+		}
+	}
 }
 
 func (w *whatsmeowService) ClearInstanceCache(instanceId string, token string) error {

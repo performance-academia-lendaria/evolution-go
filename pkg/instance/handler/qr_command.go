@@ -78,7 +78,7 @@ func (i *instanceHandler) ReadQRCreate(ctx *gin.Context) {
 	reply := gin.H{"outcome": instance_repository.QRCreated}
 	var proxy instance_service.ProxyConfig
 	if json.Unmarshal([]byte(instance.Proxy), &proxy) == nil {
-		if hash := i.proxyFingerprint(proxy.Host, proxy.Port, proxy.Username, proxy.Password); hash != "" {
+		if hash := i.proxyFingerprint(proxy.Host, proxy.Port, proxy.Username, proxy.Password, proxy.Protocol); hash != "" {
 			reply["proxyFingerprint"] = hash
 		}
 	}

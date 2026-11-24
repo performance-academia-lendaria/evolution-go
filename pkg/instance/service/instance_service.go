@@ -245,6 +245,9 @@ func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instanc
 }
 
 func (i instances) connect(data *ConnectStruct, instance *instance_model.Instance, preserveWebhook bool) (*instance_model.Instance, string, string, error) {
+	if instance.ClientName != "" && instance.ClientName != i.config.ClientName {
+		return nil, "", "", gorm.ErrRecordNotFound
+	}
 	if !whatsmeow_service.WAVersionReady() {
 		return nil, "", "", whatsmeow_service.ErrWAVersionNotReady
 	}
@@ -302,27 +305,7 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	if !isInstanceRunning {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Starting new client instance", instance.Id)
 
-		clientData := &whatsmeow_service.ClientData{
-			Instance:      instance,
-			Subscriptions: subscribedEvents,
-			Phone:         data.Phone,
-			IsProxy:       false,
-		}
-
-		if instance.Proxy != "" || i.config.ProxyHost != "" {
-			var proxyConfig ProxyConfig
-			err := json.Unmarshal([]byte(instance.Proxy), &proxyConfig)
-			if err != nil {
-				i.loggerWrapper.GetLogger(instance.Id).LogError("[%s] error unmarshalling proxy config: %v", instance.Id, err)
-				return nil, "", "", err
-			}
-
-			if proxyConfig.Host != "" || i.config.ProxyHost != "" {
-				clientData.IsProxy = true
-			}
-		}
-
-		if err := i.whatsmeowService.StartStoredClient(clientData); err != nil {
+		if err := i.whatsmeowService.StartInstance(instance.Id); err != nil {
 			return nil, "", "", err
 		}
 	} else {
@@ -647,7 +630,7 @@ func (i instances) Delete(id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
-		return instance_repository.QRDeleted, instance, i.instanceRepository.Delete(instance.Id)
+		return instance_repository.QRDeleted, instance, i.instanceRepository.Delete(ctx, instance.Id)
 	})
 }
 

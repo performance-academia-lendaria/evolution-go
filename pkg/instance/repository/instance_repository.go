@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/gomessguii/logger"
@@ -37,7 +38,7 @@ type InstanceRepository interface {
 	GetAllConnectedInstances() ([]*instance_model.Instance, error)
 	GetAllConnectedInstancesByClientName(clientName string) ([]*instance_model.Instance, error)
 	GetAll(clientName string) ([]*instance_model.Instance, error)
-	Delete(instanceId string) error
+	Delete(ctx context.Context, instanceId string) error
 	GetAdvancedSettings(instanceId string) (*instance_model.AdvancedSettings, error)
 	UpdateAdvancedSettings(instanceId string, settings *instance_model.AdvancedSettings) error
 }
@@ -155,10 +156,10 @@ func updateExistingInstance(result *gorm.DB) error {
 }
 
 func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.Instance, preserveWebhook bool) error {
-	query := i.db.Model(&instance_model.Instance{}).Where("id = ?", instance.Id)
+	query := i.db.Model(&instance_model.Instance{}).
+		Where("id = ? AND COALESCE(client_name, '') = ?", instance.Id, instance.ClientName)
 	if preserveWebhook {
-		query = query.Where("client_name = ?", instance.ClientName).
-			Where("(webhook IS NULL OR webhook IN ('', 'disabled') OR webhook = ?)", instance.Webhook)
+		query = query.Where("(webhook IS NULL OR webhook IN ('', 'disabled') OR webhook = ?)", instance.Webhook)
 	}
 	result := query.Updates(map[string]interface{}{
 		"events":            instance.Events,
@@ -238,10 +239,24 @@ func (i *instanceRepository) GetAll(clientName string) ([]*instance_model.Instan
 	return instances, nil
 }
 
-func (i *instanceRepository) Delete(instanceId string) error {
-	return i.db.Transaction(func(tx *gorm.DB) error {
+func (i *instanceRepository) Delete(ctx context.Context, instanceId string) error {
+	err := i.withQRInstance(ctx, instanceId, func(tx *gorm.DB) error {
 		return deleteInstance(tx, instanceId)
 	})
+	if err == nil {
+		return nil
+	}
+	// A lost commit acknowledgement can leave the worker alive even though
+	// its row is gone. Check after acquiring the same PostgreSQL lock.
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	confirm := i.withQRInstance(readCtx, instanceId, func(tx *gorm.DB) error {
+		return tx.Select("id").Where("id = ?", instanceId).Take(&instance_model.Instance{}).Error
+	})
+	if errors.Is(confirm, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	return err
 }
 
 func deleteInstance(tx *gorm.DB, instanceId string) error {

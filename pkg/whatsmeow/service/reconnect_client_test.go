@@ -786,3 +786,43 @@ func TestQRRemovalDeadlineWhileLifecycleLocked(t *testing.T) {
 		t.Fatal("delete remained blocked while acquiring the lifecycle lock")
 	}
 }
+
+func TestForeignReconnectDoesNotAlterPersistedState(t *testing.T) {
+	readyForReconnectTest(t)
+	cfg := &config.Config{ClientName: "local-host", LogDirectory: t.TempDir()}
+	w := &whatsmeowService{
+		instanceRepository: &reconnectTestRepository{get: func(id string) (*instance_model.Instance, error) {
+			return &instance_model.Instance{Id: id, ClientName: "other-host", Connected: true, Jid: "synthetic"}, nil
+		}},
+		config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+	}
+	if err := w.ForceUpdateJid("other-host-id", ""); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("unexpected result of force-reconnect preparation: %v", err)
+	}
+	if err := w.ReconnectClient("other-host-id"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("unexpected result of reconnect: %v", err)
+	}
+}
+
+func TestQRRemovalReturnsAfterCommitWhileWorkerDrains(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	w := &whatsmeowService{loggerWrapper: logger_wrapper.NewLoggerManager(cfg)}
+	ctx, cancelWorker := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	w.starts.Store("draining", &clientRun{ctx: ctx, cancel: cancelWorker, stopped: stopped})
+	operation, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := w.RemoveQRInstance(operation, "draining", false,
+		func(func() bool) (string, *instance_model.Instance, error) {
+			return instance_repository.QRAbsent, nil, nil
+		}); err != nil {
+		t.Error(err)
+	}
+	if w.lifecycles.TryLock("draining") {
+		w.lifecycles.Unlock("draining")
+		t.Error("replacement could start before the retirement finished")
+	}
+	close(stopped)
+	unlock := w.lockLifecycle("draining")
+	unlock()
+}
