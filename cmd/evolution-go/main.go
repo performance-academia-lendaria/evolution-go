@@ -281,6 +281,13 @@ func migrate(db *gorm.DB) error {
 func migrateInstanceTables(db *gorm.DB, installQRSchema bool) error {
 	// Multiple hosts can share the Evolution Go database and start together.
 	return db.Transaction(func(tx *gorm.DB) error {
+		if installQRSchema {
+			timeout := qrauth.PostgresMigrationTimeout(tx.Statement.Context)
+			if err := tx.Exec(`SELECT set_config('lock_timeout', ?, true),
+				set_config('statement_timeout', ?, true)`, timeout, timeout).Error; err != nil {
+				return err
+			}
+		}
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0))").Error; err != nil {
 			return err
 		}

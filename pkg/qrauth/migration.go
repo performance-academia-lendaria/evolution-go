@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // DeviceStoreConnection points at the whatsmeow credential store.
@@ -21,6 +22,9 @@ func DeviceStoreConnection(postgresDSN, basePath string) (driver, dsn string) {
 func SQLiteMigrationDSN(basePath string, create bool) (string, error) {
 	if strings.Contains(basePath, "?") {
 		return "", fmt.Errorf("SQLite device store directory %q contains an ambiguous URI query delimiter", basePath)
+	}
+	if create && strings.ContainsAny(basePath, "#%") {
+		return "", fmt.Errorf("SQLite device store directory %q can resolve outside the fresh store path", basePath)
 	}
 	_, dsn := DeviceStoreConnection("", basePath)
 	path, parameters, _ := strings.Cut(dsn, "?")
@@ -54,8 +58,23 @@ func Migrate(ctx context.Context, db *sql.DB, driver string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if driver == "postgres" {
+		timeout := PostgresMigrationTimeout(ctx)
+		if _, err := tx.ExecContext(ctx, `SELECT set_config('lock_timeout', $1, true),
+			set_config('statement_timeout', $1, true)`, timeout); err != nil {
+			return fmt.Errorf("set QR auth migration timeout: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("install QR auth tables: %w", err)
 	}
 	return tx.Commit()
+}
+
+// PostgresMigrationTimeout bounds server-side work after the client disconnects.
+func PostgresMigrationTimeout(ctx context.Context) string {
+	if deadline, ok := ctx.Deadline(); ok {
+		return fmt.Sprintf("%dms", max(1, time.Until(deadline).Milliseconds()))
+	}
+	return "30s"
 }

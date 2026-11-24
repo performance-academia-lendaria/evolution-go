@@ -2,12 +2,14 @@ package qrauth
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -116,6 +118,11 @@ func TestSQLiteMigrationRejectsAmbiguousPaths(t *testing.T) {
 	if _, err := SQLiteMigrationDSN("Release?a=1#build&", false); err == nil {
 		t.Fatal("migration accepted an executable path that can hide SQLite's opening mode")
 	}
+	for _, basePath := range []string{"Release#1", "Release%2B1"} {
+		if _, err := SQLiteMigrationDSN(basePath, true); err == nil {
+			t.Errorf("fresh initialization accepted a path that resolves elsewhere: %q", basePath)
+		}
+	}
 }
 
 func TestAuthMigrationPostgres(t *testing.T) {
@@ -161,6 +168,65 @@ func TestAuthMigrationPostgres(t *testing.T) {
 	t.Run("existing companion credential", func(t *testing.T) {
 		testAuthUpgrade(t, openSchema(t), "postgres")
 	})
+	t.Run("timeout removes server waiter", func(t *testing.T) {
+		testPostgresMigrationLockTimeout(t, admin, dsn)
+	})
+}
+
+func testPostgresMigrationLockTimeout(t *testing.T, admin *sql.DB, dsn string) {
+	t.Helper()
+	hold, err := admin.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Rollback()
+	if _, err := hold.ExecContext(t.Context(), "SELECT pg_advisory_xact_lock(hashtextextended('qr_auth:migration', 0))"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	db, err := OpenPostgresMigration(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var pid int
+	if err := db.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	waiting := func() bool {
+		var found bool
+		err := admin.QueryRowContext(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_locks
+			WHERE pid = $1 AND locktype = 'advisory' AND NOT granted)`, pid).Scan(&found)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- Migrate(ctx, db, "postgres") }()
+	for !waiting() {
+		if ctx.Err() != nil {
+			t.Fatal("migration did not reach the held advisory lock")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case err := <-finished:
+		if err == nil {
+			t.Fatal("migration passed a held advisory lock")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("migration exceeded the connection deadline")
+	}
+	releasedBy := time.Now().Add(time.Second)
+	for waiting() {
+		if time.Now().After(releasedBy) {
+			t.Fatal("PostgreSQL kept the cancelled migration waiting for its lock")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 }
 
 func openTestSQLite(t *testing.T) *sql.DB {
