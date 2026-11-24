@@ -195,6 +195,10 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 		t.Fatalf("force removal failed: %s %v", outcome, err)
 	}
 	restarted := NewInstanceRepository(db)
+	status, err := restarted.ReadQRDeleteReceipt(ctx, id, command.OperationID, instance.ClientName, "")
+	if err != nil || status.Outcome != QRDeleted || !status.UnlinkPending {
+		t.Fatalf("the local delete did not preserve the pending device unlink: %+v %v", status, err)
+	}
 	now := time.Now().UTC()
 	if job, err := restarted.ClaimQRUnlink(ctx, "other-host", now); err != nil || job != nil {
 		t.Fatalf("unrelated host claimed the job: %+v %v", job, err)
@@ -206,8 +210,17 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 	if retry, err := restarted.ClaimQRUnlink(ctx, instance.ClientName, now); err != nil || retry != nil {
 		t.Fatalf("claim did not delay another attempt: %+v %v", retry, err)
 	}
-	if retry, err := restarted.ClaimQRUnlink(ctx, instance.ClientName, now.Add(2*time.Minute)); err != nil || retry == nil || retry.InstanceID != id {
-		t.Fatalf("claim could not resume after the previous worker stopped: %+v %v", retry, err)
+	if err := restarted.AcknowledgeQRUnlink(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	restarted = NewInstanceRepository(db)
+	resumed, err := restarted.ClaimQRUnlink(ctx, instance.ClientName, now.Add(2*time.Minute))
+	if err != nil || resumed == nil || resumed.InstanceID != id || resumed.UnlinkCompletedAt == nil {
+		t.Fatalf("the restarted worker lost the acknowledgement: %+v %v", resumed, err)
+	}
+	status, err = restarted.ReadQRDeleteReceipt(ctx, id, command.OperationID, instance.ClientName, "")
+	if err != nil || !status.UnlinkPending {
+		t.Fatalf("acknowledgement must retain pending local cleanup: %+v %v", status, err)
 	}
 	replacement := uuid.NewString()
 	if _, err := restarted.Create(instance_model.Instance{Id: replacement, Name: replacement, Token: replacement, ClientName: instance.ClientName}); err != nil {
@@ -216,11 +229,15 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 	if err := restarted.UpdateJid(replacement, jid); !errors.Is(err, ErrQRDeviceUnlinkPending) {
 		t.Fatalf("pending unlink allowed reassignment: %v", err)
 	}
-	if err := restarted.CompleteQRUnlink(ctx, id); err != nil {
+	if err := restarted.CompleteQRUnlink(ctx, resumed); err != nil {
 		t.Fatal(err)
 	}
 	if err := restarted.UpdateJid(replacement, jid); err != nil {
 		t.Fatalf("completed unlink left the device unnecessarily reserved: %v", err)
+	}
+	status, err = restarted.ReadQRDeleteReceipt(ctx, id, command.OperationID, instance.ClientName, "")
+	if err != nil || status.UnlinkPending {
+		t.Fatalf("completed device unlink still reported pending: %+v %v", status, err)
 	}
 	var receipt instance_model.QRCommand
 	if err := db.Where("instance_id = ? AND action = 'delete'", id).Take(&receipt).Error; err != nil ||

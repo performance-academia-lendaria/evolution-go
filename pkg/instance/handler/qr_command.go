@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	instance_service "github.com/evolution-foundation/evolution-go/pkg/instance/service"
 	"github.com/gin-gonic/gin"
@@ -111,7 +112,12 @@ func (i *instanceHandler) DeleteQR(ctx *gin.Context) {
 		return
 	}
 	outcome, err := i.instanceService.DeleteQR(ctx.Request.Context(), instanceID, operationID, data)
-	respondQRCommand(ctx, outcome, err)
+	if err != nil || outcome != instance_repository.QRDeleted {
+		respondQRDelete(ctx, instance_model.QRDeleteReceipt{Outcome: outcome}, err)
+		return
+	}
+	receipt, err := i.instanceService.ReadQRDelete(ctx.Request.Context(), instanceID, operationID)
+	respondQRDelete(ctx, receipt, err)
 }
 
 // @Summary Read a durable QR deletion outcome
@@ -128,8 +134,20 @@ func (i *instanceHandler) ReadQRDelete(ctx *gin.Context) {
 	if !ok {
 		return
 	}
-	outcome, err := i.instanceService.ReadQRDelete(ctx.Request.Context(), instanceID, operationID)
-	respondQRCommand(ctx, outcome, err)
+	receipt, err := i.instanceService.ReadQRDelete(ctx.Request.Context(), instanceID, operationID)
+	respondQRDelete(ctx, receipt, err)
+}
+
+func respondQRDelete(ctx *gin.Context, receipt instance_model.QRDeleteReceipt, err error) {
+	if err != nil {
+		respondQRCommand(ctx, "", err)
+		return
+	}
+	status := http.StatusOK
+	if receipt.UnlinkPending {
+		status = http.StatusAccepted
+	}
+	ctx.JSON(status, gin.H{"data": receipt})
 }
 
 func qrDeletePath(ctx *gin.Context) (string, string, bool) {

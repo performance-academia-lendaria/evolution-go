@@ -11,6 +11,7 @@ import (
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -64,7 +65,9 @@ func (w *whatsmeowService) resumeQRUnlink(ctx context.Context, job *instance_mod
 		w.loggerWrapper.GetLogger(job.InstanceID).LogWarn("[%s] Saved device unlink still pending", job.InstanceID)
 		return
 	}
-	w.completeQRUnlink(job.InstanceID)
+	if err := w.instanceRepository.CompleteQRUnlink(attempt, job); err != nil {
+		w.loggerWrapper.GetLogger(job.InstanceID).LogWarn("[%s] Could not confirm device unlink", job.InstanceID)
+	}
 }
 
 func (w *whatsmeowService) effectiveProxy(proxy ProxyConfig) ProxyConfig {
@@ -103,10 +106,24 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	if err != nil {
 		return err
 	}
+	if job.UnlinkCompletedAt != nil {
+		if device == nil {
+			return nil
+		}
+		return container.DeleteDevice(ctx, device)
+	}
 	if device == nil {
 		// A lookup on a different auth store can also return no credentials.
 		return errors.New("saved companion device credentials unavailable")
 	}
+	acknowledge := func(ctx context.Context) error {
+		save, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		return w.instanceRepository.AcknowledgeQRUnlink(save, job)
+	}
+	// This client is dedicated to unlink. Whatsmeow calls Device.Delete
+	// after a successful unlink or a LoggedOut response from WhatsApp.
+	device.Container = acknowledgedUnlinkStore{DeviceContainer: device.Container, acknowledge: acknowledge}
 	client := whatsmeow.NewClient(device, nil)
 	client.EnableAutoReconnect = false
 	client.BackgroundEventCtx = ctx
@@ -155,6 +172,9 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	}
 	select {
 	case <-revoked:
+		if err := acknowledge(ctx); err != nil {
+			return err
+		}
 		client.Disconnect()
 		remaining, err := container.GetDevice(ctx, jid)
 		if err != nil || remaining == nil {
@@ -170,4 +190,16 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		return errors.New("companion device assignment changed")
 	}
 	return client.Logout(ctx)
+}
+
+type acknowledgedUnlinkStore struct {
+	store.DeviceContainer
+	acknowledge func(context.Context) error
+}
+
+func (s acknowledgedUnlinkStore) DeleteDevice(ctx context.Context, device *store.Device) error {
+	if err := s.acknowledge(ctx); err != nil {
+		return err
+	}
+	return s.DeviceContainer.DeleteDevice(ctx, device)
 }

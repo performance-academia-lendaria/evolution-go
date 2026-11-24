@@ -207,7 +207,7 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 	data := gin.H{
 		"exactConnect": true,
-		"qrCommands":   2,
+		"qrCommands":   3,
 		"ready":        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
 	}
 	if fingerprint := i.defaultProxyFingerprint(); fingerprint != "" {

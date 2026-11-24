@@ -20,7 +20,7 @@ func (i *instanceRepository) ClaimQRUnlink(ctx context.Context, owner string, no
 			Order("unlink_due_at, instance_id").Take(&job).Error; err != nil {
 			return err
 		}
-		return qrUnlinkPending(tx, job.InstanceID).
+		return qrUnlinkPending(tx, &job).
 			Update("unlink_due_at", now.Add(time.Minute)).Error
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -32,16 +32,22 @@ func (i *instanceRepository) ClaimQRUnlink(ctx context.Context, owner string, no
 	return &job, nil
 }
 
-func qrUnlinkPending(db *gorm.DB, instanceID string) *gorm.DB {
-	return db.Model(&instance_model.QRCommand{}).
-		Where("instance_id = ? AND action = 'delete' AND unlink_due_at IS NOT NULL", instanceID)
+func qrUnlinkPending(db *gorm.DB, job *instance_model.QRCommand) *gorm.DB {
+	return db.Model(&instance_model.QRCommand{}).Where(
+		"instance_id = ? AND operation_id = ? AND client_name = ? AND action = 'delete' AND unlink_due_at IS NOT NULL",
+		job.InstanceID, job.OperationID, job.ClientName,
+	)
 }
 
-func (i *instanceRepository) CompleteQRUnlink(ctx context.Context, instanceID string) error {
-	return qrUnlinkPending(i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx), instanceID).
-		Updates(map[string]any{
-			"unlink_due_at": nil, "unlink_jid": nil, "unlink_proxy": nil, "unlink_completed_at": time.Now().UTC(),
-		}).Error
+func (i *instanceRepository) AcknowledgeQRUnlink(ctx context.Context, job *instance_model.QRCommand) error {
+	return updateExistingInstance(qrUnlinkPending(i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx), job).
+		Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)")))
+}
+
+func (i *instanceRepository) CompleteQRUnlink(ctx context.Context, job *instance_model.QRCommand) error {
+	return qrUnlinkPending(i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx), job).
+		Where("unlink_completed_at IS NOT NULL").
+		Updates(map[string]any{"unlink_due_at": nil, "unlink_jid": nil, "unlink_proxy": nil}).Error
 }
 
 func (i *instanceRepository) IsQRDeviceAssigned(ctx context.Context, jid string) (bool, error) {

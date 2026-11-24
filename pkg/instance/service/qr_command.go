@@ -87,11 +87,11 @@ func (i instances) CreateQR(ctx context.Context, data *CreateStruct, expectedPro
 	return persist()
 }
 
-func (i instances) ReadQRDelete(ctx context.Context, instanceID, operationID string) (string, error) {
+func (i instances) ReadQRDelete(ctx context.Context, instanceID, operationID string) (instance_model.QRDeleteReceipt, error) {
 	if strings.TrimSpace(i.config.ClientName) == "" {
-		return "", ErrQRHostIdentityRequired
+		return instance_model.QRDeleteReceipt{}, ErrQRHostIdentityRequired
 	}
-	return i.instanceRepository.ReadQRDelete(ctx, instanceID, operationID, i.config.ClientName, "")
+	return i.instanceRepository.ReadQRDeleteReceipt(ctx, instanceID, operationID, i.config.ClientName, "")
 }
 
 func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string, data QRDeleteBody) (string, error) {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	instance_service "github.com/evolution-foundation/evolution-go/pkg/instance/service"
 	auth_middleware "github.com/evolution-foundation/evolution-go/pkg/middleware"
@@ -16,8 +17,9 @@ import (
 
 type qrCommandService struct {
 	instance_service.InstanceService
-	created string
-	deleted instance_service.QRDeleteBody
+	created       string
+	deleted       instance_service.QRDeleteBody
+	unlinkPending bool
 }
 
 func (s *qrCommandService) CreateQR(_ context.Context, data *instance_service.CreateStruct, _ string) error {
@@ -27,7 +29,14 @@ func (s *qrCommandService) CreateQR(_ context.Context, data *instance_service.Cr
 
 func (s *qrCommandService) DeleteQR(_ context.Context, _, _ string, body instance_service.QRDeleteBody) (string, error) {
 	s.deleted = body
+	if body.Mode == "force" {
+		return instance_repository.QRDeleted, nil
+	}
 	return instance_repository.QRKept, nil
+}
+
+func (s *qrCommandService) ReadQRDelete(context.Context, string, string) (instance_model.QRDeleteReceipt, error) {
+	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: s.unlinkPending}, nil
 }
 
 func TestQRCommandHTTPUsesAdminAndExactIDs(t *testing.T) {
@@ -40,9 +49,14 @@ func TestQRCommandHTTPUsesAdminAndExactIDs(t *testing.T) {
 	admin := auth_middleware.NewMiddleware(cfg, service).AuthAdmin
 	engine.POST("/instance/qr-create/:instanceId", admin, handler.CreateQR)
 	engine.POST("/instance/qr-delete/:instanceId/:operationId", admin, handler.DeleteQR)
+	engine.GET("/instance/qr-delete/:instanceId/:operationId", admin, handler.ReadQRDelete)
 
 	request := func(path, key, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		method := http.MethodPost
+		if body == "" {
+			method = http.MethodGet
+		}
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("apikey", key)
 		req.Header.Set("Content-Type", "application/json")
 		recorder := httptest.NewRecorder()
@@ -62,5 +76,16 @@ func TestQRCommandHTTPUsesAdminAndExactIDs(t *testing.T) {
 	deletePath := "/instance/qr-delete/" + instanceID + "/" + operationID
 	if response := request(deletePath, cfg.GlobalApiKey, `{"agent":"agent","mode":"cancel"}`); response.Code != http.StatusOK || service.deleted.Mode != "cancel" || !strings.Contains(response.Body.String(), `"kept"`) {
 		t.Fatalf("cancellation receipt was not returned: %d %s", response.Code, response.Body)
+	}
+	service.unlinkPending = true
+	if response := request(deletePath, cfg.GlobalApiKey, `{"agent":"agent","mode":"force"}`); response.Code != http.StatusAccepted || !strings.Contains(response.Body.String(), `"unlinkPending":true`) {
+		t.Fatalf("local delete returned a completed response: %d %s", response.Code, response.Body)
+	}
+	if response := request(deletePath, cfg.GlobalApiKey, ""); response.Code != http.StatusAccepted {
+		t.Fatalf("pending unlink receipt not returned: %d %s", response.Code, response.Body)
+	}
+	service.unlinkPending = false
+	if response := request(deletePath, cfg.GlobalApiKey, ""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"unlinkPending":false`) {
+		t.Fatalf("completed unlink not returned: %d %s", response.Code, response.Body)
 	}
 }

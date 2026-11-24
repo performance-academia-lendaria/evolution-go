@@ -32,7 +32,7 @@ type InstanceService interface {
 	CreateQR(context.Context, *CreateStruct, string) error
 	ReadQRCreate(context.Context, string) (*instance_model.Instance, error)
 	DeleteQR(context.Context, string, string, QRDeleteBody) (string, error)
-	ReadQRDelete(context.Context, string, string) (string, error)
+	ReadQRDelete(context.Context, string, string) (instance_model.QRDeleteReceipt, error)
 	Create(data *CreateStruct) (*instance_model.Instance, error)
 	Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error)
 	ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error)

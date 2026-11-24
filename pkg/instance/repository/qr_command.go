@@ -191,7 +191,12 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 }
 
 func (i *instanceRepository) ReadQRDelete(ctx context.Context, instanceID, operationID, clientName, fingerprint string) (string, error) {
-	var outcome string
+	receipt, err := i.ReadQRDeleteReceipt(ctx, instanceID, operationID, clientName, fingerprint)
+	return receipt.Outcome, err
+}
+
+func (i *instanceRepository) ReadQRDeleteReceipt(ctx context.Context, instanceID, operationID, clientName, fingerprint string) (instance_model.QRDeleteReceipt, error) {
+	var status instance_model.QRDeleteReceipt
 	load := func(tx *gorm.DB) error {
 		receipt, err := qrReceipt(tx, instanceID, "delete", operationID)
 		if err != nil {
@@ -203,17 +208,18 @@ func (i *instanceRepository) ReadQRDelete(ctx context.Context, instanceID, opera
 		if fingerprint != "" && receipt.Fingerprint != fingerprint {
 			return ErrQRCommandConflict
 		}
-		outcome = receipt.Outcome
+		status.Outcome = receipt.Outcome
+		status.UnlinkPending = receipt.UnlinkDueAt != nil
 		return nil
 	}
 	if fingerprint != "" {
 		// When recovering a write, wait for its transaction to finish before
 		// consulting the receipt. Ordinary read-only calls use a snapshot.
 		err := i.withQRInstance(ctx, instanceID, load)
-		return outcome, err
+		return status, err
 	}
 	err := load(i.db.WithContext(ctx))
-	return outcome, err
+	return status, err
 }
 
 func (i *instanceRepository) ReadQRCreate(ctx context.Context, id, clientName string) (*instance_model.Instance, error) {

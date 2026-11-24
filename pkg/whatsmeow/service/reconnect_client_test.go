@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -931,5 +933,87 @@ func TestRestartKeepsPairingThatIsWaitingForPersistence(t *testing.T) {
 	}
 	if err := ctx.Err(); err != nil {
 		t.Fatalf("restart canceled the pairing retry: %v", err)
+	}
+}
+
+// ConnectContext keeps the SDK socket lock during proxy negotiation. A forced
+// removal must cancel this generation before attempting to inspect its socket.
+func TestForceQRRemovalCancelsHandshakeBeforeUnlinkCanResume(t *testing.T) {
+	const id = "stalled-handshake"
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	client := whatsmeow.NewClient(&store.Device{}, nil)
+	client.EnableAutoReconnect = false
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dialing := make(chan struct{})
+	client.SetProxy(func(*http.Request) (*url.URL, error) {
+		close(dialing)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	stopped := make(chan struct{})
+	w := &whatsmeowService{
+		clientPointer: runtime_registry.NewMap(map[string]*whatsmeow.Client{id: client}),
+		userInfoCache: cache.New(time.Minute, time.Minute),
+		loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+	}
+	run := &clientRun{ctx: ctx, cancel: cancel, stopped: stopped}
+	run.socket.Store(client)
+	w.starts.Store(id, run)
+	go func() {
+		defer close(stopped)
+		_ = client.ConnectContext(ctx)
+	}()
+	select {
+	case <-dialing:
+	case <-time.After(time.Second):
+		t.Fatal("fixture did not stall while holding the socket lock")
+	}
+	request, finish := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer finish()
+	if err := w.RemoveQRInstance(request, id, true, func(func() bool) (string, *instance_model.Instance, error) {
+		return instance_repository.QRDeleted, &instance_model.Instance{Id: id, Jid: "15551234567:7@s.whatsapp.net"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unlink, release := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer release()
+	err := w.WithQRInstanceLifecycle(unlink, id, func() error {
+		if ctx.Err() == nil || w.clientPointer.Get(id) != nil {
+			return errors.New("old socket is still published")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("durable unlink could not acquire the lifecycle after commit: %v", err)
+	}
+}
+
+type unlinkTestDeviceContainer struct {
+	store.DeviceContainer
+	deletions int
+}
+
+func (s *unlinkTestDeviceContainer) DeleteDevice(context.Context, *store.Device) error {
+	s.deletions++
+	return nil
+}
+
+func TestQRUnlinkRetainsAuthWhenAcknowledgementCannotBeSaved(t *testing.T) {
+	local := &unlinkTestDeviceContainer{}
+	failed := errors.New("acknowledgement database unavailable")
+	ackErr := failed
+	device := &store.Device{Container: acknowledgedUnlinkStore{
+		DeviceContainer: local,
+		acknowledge: func(context.Context) error {
+			return ackErr
+		},
+	}}
+	if err := device.Delete(context.Background()); !errors.Is(err, failed) || local.deletions != 0 || device.Deleted {
+		t.Fatalf("lost local authentication before saving the acknowledgement: %v", err)
+	}
+	ackErr = nil
+	if err := device.Delete(context.Background()); err != nil || local.deletions != 1 || !device.Deleted {
+		t.Fatalf("confirmed unlink did not finish local cleanup: %v", err)
 	}
 }

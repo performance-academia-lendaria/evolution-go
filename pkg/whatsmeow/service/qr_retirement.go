@@ -169,7 +169,7 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 					}
 					finish(retired)
 					if retired {
-						w.finishQRRetirement(id, force, removed, writes)
+						w.finishQRRetirement(id, removed, writes)
 					}
 					return
 				}
@@ -195,7 +195,7 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 	go func() {
 		defer close(done)
 		defer w.lifecycles.Unlock(id)
-		w.finishQRRetirement(id, force, removed, writes)
+		w.finishQRRetirement(id, removed, writes)
 	}()
 	select {
 	case <-done:
@@ -208,11 +208,10 @@ func terminalQRRemoval(outcome string) bool {
 	return outcome == instance_repository.QRDeleted || outcome == instance_repository.QRAbsent
 }
 
-func (w *whatsmeowService) finishQRRetirement(id string, force bool, removed *instance_model.Instance, writes *instanceWrites) {
+func (w *whatsmeowService) finishQRRetirement(id string, removed *instance_model.Instance, writes *instanceWrites) {
 	defer w.qrRetirements.Delete(id)
-	if force && removed != nil && removed.Jid != "" {
-		w.logoutRemovedClient(id, removed.Jid)
-	}
+	// Force deletion persisted the device unlink with the receipt. Cancel
+	// the previous worker before the queue opens a fresh socket.
 	w.retireClient(id)
 	if writes != nil {
 		w.instanceWrites.CompareAndDelete(id, writes)
@@ -221,39 +220,6 @@ func (w *whatsmeowService) finishQRRetirement(id string, force bool, removed *in
 		if info, found := w.userInfoCache.Get(removed.Token); found && info.(Values).Get("Id") == id {
 			w.userInfoCache.Delete(removed.Token)
 		}
-	}
-}
-
-func (w *whatsmeowService) logoutRemovedClient(id, jid string) {
-	client := w.clientPointer.Get(id)
-	if client == nil || !client.IsConnected() || !client.IsLoggedIn() || client.Store.GetJID().String() != jid {
-		return
-	}
-	for attempt := 0; attempt < 2; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		assigned, err := w.instanceRepository.IsQRDeviceAssigned(ctx, jid)
-		if err != nil || assigned {
-			cancel()
-			return
-		}
-		err = client.Logout(ctx)
-		cancel()
-		if err == nil {
-			w.completeQRUnlink(id)
-			return
-		}
-		w.loggerWrapper.GetLogger(id).LogWarn("[%s] Logout of retired instance failed: %v", id, err)
-		if !client.IsConnected() {
-			return
-		}
-	}
-}
-
-func (w *whatsmeowService) completeQRUnlink(id string) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := w.instanceRepository.CompleteQRUnlink(ctx, id); err != nil {
-		w.loggerWrapper.GetLogger(id).LogWarn("[%s] Could not confirm device unlink", id)
 	}
 }
 

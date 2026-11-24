@@ -23,11 +23,13 @@ import (
 
 type InstanceRepository interface {
 	ClaimQRUnlink(context.Context, string, time.Time) (*instance_model.QRCommand, error)
-	CompleteQRUnlink(context.Context, string) error
+	AcknowledgeQRUnlink(context.Context, *instance_model.QRCommand) error
+	CompleteQRUnlink(context.Context, *instance_model.QRCommand) error
 	IsQRDeviceAssigned(context.Context, string) (bool, error)
 	CreateQR(context.Context, instance_model.Instance, string, bool, ...QRProxyPin) error
 	DeleteQR(context.Context, QRDelete, func() bool) (string, *instance_model.Instance, error)
 	ReadQRDelete(context.Context, string, string, string, string) (string, error)
+	ReadQRDeleteReceipt(context.Context, string, string, string, string) (instance_model.QRDeleteReceipt, error)
 	ReadQRCreate(context.Context, string, string) (*instance_model.Instance, error)
 	Create(instance instance_model.Instance) (*instance_model.Instance, error)
 	GetInstanceByID(instanceId string) (*instance_model.Instance, error)
