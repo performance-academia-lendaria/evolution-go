@@ -17,8 +17,10 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"github.com/gin-gonic/gin"
 	"github.com/gomessguii/logger"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/joho/godotenv"
+	"github.com/lib/pq"
 	"go.mau.fi/whatsmeow"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -74,6 +76,7 @@ import (
 var devMode = flag.Bool("dev", false, "Enable development mode")
 var migrateQRAuthSchema = flag.Bool("migrate-qr-auth-schema", false, "Install the QR proof tables in the configured device store and exit")
 var migrateQRInstanceSchema = flag.Bool("migrate-qr-instance-schema", false, "Install the QR proof schema in the configured instance database and exit")
+var initializeQRAuthSQLite = flag.Bool("initialize-qr-auth-sqlite", false, "Allow the QR auth migration to create a fresh SQLite device store")
 
 var version = "0.0.0"
 
@@ -333,7 +336,7 @@ func installPairingCheckpointGuard(tx *gorm.DB) error {
 		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint()`).Error
 }
 
-func installQRAuthSchema(ctx context.Context, postgresDSN string) error {
+func installQRAuthSchema(ctx context.Context, postgresDSN string, createSQLite bool) error {
 	var basePath string
 	if postgresDSN == "" {
 		exe, err := os.Executable()
@@ -341,31 +344,62 @@ func installQRAuthSchema(ctx context.Context, postgresDSN string) error {
 			return err
 		}
 		basePath = filepath.Dir(exe)
-		if err := os.MkdirAll(filepath.Join(basePath, "dbdata"), 0751); err != nil {
-			return err
+		if createSQLite {
+			if err := os.MkdirAll(filepath.Join(basePath, "dbdata"), 0751); err != nil {
+				return err
+			}
 		}
 	}
 	driver, dsn := qrauth.DeviceStoreConnection(postgresDSN, basePath)
 	if driver == "sqlite" {
-		dsn += "&_pragma=busy_timeout(5000)"
+		dsn = qrauth.SQLiteMigrationDSN(dsn, createSQLite)
+	} else {
+		if createSQLite {
+			return fmt.Errorf("SQLite initialization requires POSTGRES_AUTH_DB to be unset")
+		}
+		if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+			var err error
+			dsn, err = pq.ParseURL(dsn)
+			if err != nil {
+				return fmt.Errorf("invalid PostgreSQL device store configuration")
+			}
+		}
+		// lib/pq applies connect_timeout to both the dial and startup handshake.
+		seconds := 30
+		if deadline, ok := ctx.Deadline(); ok {
+			seconds = max(1, int(time.Until(deadline)/time.Second))
+		}
+		dsn = fmt.Sprintf("%s connect_timeout=%d", dsn, seconds)
 	}
-	connector := driver
-	if driver == "postgres" {
-		connector = "pgx" // Respect the migration context during PostgreSQL startup.
-	}
-	db, err := sql.Open(connector, dsn)
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
+		if driver == "postgres" {
+			return fmt.Errorf("invalid PostgreSQL device store configuration")
+		}
 		return err
 	}
 	defer db.Close()
-	return qrauth.Migrate(ctx, db, driver)
+	if driver == "sqlite" {
+		var sequence int
+		var name, path string
+		if err := db.QueryRowContext(ctx, "PRAGMA database_list").Scan(&sequence, &name, &path); err != nil {
+			return fmt.Errorf("open SQLite device store next to %q: %w", basePath, err)
+		}
+		log.Printf("SQLite device store: %s", path)
+	}
+	err = qrauth.Migrate(ctx, db, driver)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func installQRInstanceSchema(ctx context.Context, dsn string) error {
-	connection, err := sql.Open("pgx", dsn)
+	target, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid PostgreSQL instance database configuration")
 	}
+	connection := stdlib.OpenDB(*target)
 	defer connection.Close()
 	db, err := gorm.Open(postgres.New(postgres.Config{Conn: connection}), &gorm.Config{DisableAutomaticPing: true})
 	if err != nil {
@@ -453,6 +487,9 @@ func main() {
 	if *migrateQRAuthSchema && *migrateQRInstanceSchema {
 		log.Fatal("run the QR schema migrations separately")
 	}
+	if *initializeQRAuthSQLite && !*migrateQRAuthSchema {
+		log.Fatal("-initialize-qr-auth-sqlite requires -migrate-qr-auth-schema")
+	}
 	if *devMode {
 		err := godotenv.Load(".env")
 		if err != nil {
@@ -463,22 +500,26 @@ func main() {
 	if *migrateQRAuthSchema {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := installQRAuthSchema(ctx, os.Getenv(config_env.POSTGRES_AUTH_DB)); err != nil {
+		if err := installQRAuthSchema(ctx, os.Getenv(config_env.POSTGRES_AUTH_DB), *initializeQRAuthSQLite); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	if *migrateQRInstanceSchema {
+		dsn, err := config.UsersDBDSNFromEnv()
+		if err != nil {
+			log.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := installQRInstanceSchema(ctx, dsn); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
 
 	cfg := config.Load()
-	if *migrateQRInstanceSchema {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := installQRInstanceSchema(ctx, cfg.UsersDBDSN()); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-
 	logger.LogInfo("Starting Evolution GO version %s", version)
 
 	// Retry independently of API requests; no client starts before this succeeds.

@@ -143,7 +143,7 @@ func extractDBNameAndAdminDSN(dsn string) (string, string, error) {
 	return dbName, strings.Join(adminParts, " "), nil
 }
 
-func (c *Config) UsersDBDSN() string {
+func (c *Config) usersDBDSN() string {
 	if c.postgresUsersDB != "" {
 		return c.postgresUsersDB
 	}
@@ -153,7 +153,7 @@ func (c *Config) UsersDBDSN() string {
 func (c *Config) CreateUsersDB() (*gorm.DB, error) {
 	logger.LogDebug("Connecting to database on: %s", c.postgresUsersDB)
 
-	dbDSN := c.UsersDBDSN()
+	dbDSN := c.usersDBDSN()
 
 	if err := ensureDBExists(dbDSN); err != nil {
 		logger.LogWarn("[CONFIG] Auto-setup failed (will try connecting anyway): %v", err)
@@ -213,19 +213,35 @@ func (c *Config) CreateAuthDB() (*sql.DB, error) {
 	return db, nil
 }
 
+func databaseSettingsFromEnv() (Config, error) {
+	database := Config{
+		PostgresAuthDB:   os.Getenv(config_env.POSTGRES_AUTH_DB),
+		postgresUsersDB:  os.Getenv(config_env.POSTGRES_USERS_DB),
+		PostgresHost:     os.Getenv(config_env.POSTGRES_HOST),
+		PostgresPort:     os.Getenv(config_env.POSTGRES_PORT),
+		PostgresUser:     os.Getenv(config_env.POSTGRES_USER),
+		PostgresPassword: os.Getenv(config_env.POSTGRES_PASSWORD),
+		PostgresDB:       os.Getenv(config_env.POSTGRES_DB),
+	}
+	if database.postgresUsersDB == "" && (database.PostgresHost == "" || database.PostgresPort == "" ||
+		database.PostgresUser == "" || database.PostgresPassword == "" || database.PostgresDB == "") {
+		return Config{}, fmt.Errorf("required PostgreSQL instance database configuration is missing")
+	}
+	return database, nil
+}
+
+func UsersDBDSNFromEnv() (string, error) {
+	database, err := databaseSettingsFromEnv()
+	if err != nil {
+		return "", err
+	}
+	return database.usersDBDSN(), nil
+}
+
 func Load() *Config {
-	postgresAuthDB := os.Getenv(config_env.POSTGRES_AUTH_DB)
-
-	postgresUsersDB := os.Getenv(config_env.POSTGRES_USERS_DB)
-
-	postgresHost := os.Getenv(config_env.POSTGRES_HOST)
-	postgresPort := os.Getenv(config_env.POSTGRES_PORT)
-	postgresUser := os.Getenv(config_env.POSTGRES_USER)
-	postgresPassword := os.Getenv(config_env.POSTGRES_PASSWORD)
-	postgresDB := os.Getenv(config_env.POSTGRES_DB)
-
-	if postgresUsersDB == "" && (postgresHost == "" || postgresPort == "" || postgresUser == "" || postgresPassword == "" || postgresDB == "") {
-		logger.LogFatal("[CONFIG] required database configuration variables are missing. Please check your environment configuration.")
+	database, err := databaseSettingsFromEnv()
+	if err != nil {
+		logger.LogFatal("[CONFIG] %v", err)
 	}
 
 	databaseSaveMessages := os.Getenv(config_env.DATABASE_SAVE_MESSAGES)
@@ -350,8 +366,8 @@ func Load() *Config {
 	}
 
 	config := &Config{
-		PostgresAuthDB:       postgresAuthDB,
-		postgresUsersDB:      postgresUsersDB,
+		PostgresAuthDB:       database.PostgresAuthDB,
+		postgresUsersDB:      database.postgresUsersDB,
 		DatabaseSaveMessages: databaseSaveMessages == "true",
 		GlobalApiKey:         globalApiKey,
 		WaDebug:              waDebug,
@@ -365,11 +381,11 @@ func Load() *Config {
 		ClientName:           clientName,
 		ApiAudioConverter:    apiAudioConverter,
 		ApiAudioConverterKey: apiAudioConverterKey,
-		PostgresHost:         postgresHost,
-		PostgresPort:         postgresPort,
-		PostgresUser:         postgresUser,
-		PostgresPassword:     postgresPassword,
-		PostgresDB:           postgresDB,
+		PostgresHost:         database.PostgresHost,
+		PostgresPort:         database.PostgresPort,
+		PostgresUser:         database.PostgresUser,
+		PostgresPassword:     database.PostgresPassword,
+		PostgresDB:           database.PostgresDB,
 		WhatsappVersionMajor: major,
 		WhatsappVersionMinor: minor,
 		WhatsappVersionPatch: patch,

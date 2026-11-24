@@ -66,7 +66,7 @@ func TestSQLiteMigrationUsesLegacyDeviceStore(t *testing.T) {
 			}
 
 			driver, dsn := DeviceStoreConnection("", basePath)
-			db, err := sql.Open(driver, dsn)
+			db, err := sql.Open(driver, SQLiteMigrationDSN(dsn, false))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,6 +81,26 @@ func TestSQLiteMigrationUsesLegacyDeviceStore(t *testing.T) {
 			}
 			assertSavedDevice(t, upgraded, device)
 		})
+	}
+}
+
+func TestSQLiteMigrationRefusesImplicitStoreCreation(t *testing.T) {
+	root := t.TempDir()
+	basePath := filepath.Join(root, "Release#1")
+	if err := os.MkdirAll(filepath.Join(basePath, "dbdata"), 0751); err != nil {
+		t.Fatal(err)
+	}
+	driver, dsn := DeviceStoreConnection("", basePath)
+	db, err := sql.Open(driver, SQLiteMigrationDSN(dsn, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := Migrate(t.Context(), db, driver); err == nil {
+		t.Fatal("migration succeeded without an existing SQLite store")
+	}
+	if _, err := os.Stat(filepath.Join(root, "Release")); !os.IsNotExist(err) {
+		t.Fatalf("migration created or accessed an unexpected SQLite store: %v", err)
 	}
 }
 

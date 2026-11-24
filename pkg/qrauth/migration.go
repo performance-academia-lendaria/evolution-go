@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"fmt"
+	"strings"
 )
 
 // DeviceStoreConnection points at the whatsmeow credential store.
@@ -14,6 +15,16 @@ func DeviceStoreConnection(postgresDSN, basePath string) (driver, dsn string) {
 	}
 	// Preserve SQLite's existing interpretation of paths to the saved credentials.
 	return "sqlite", fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", basePath)
+}
+
+// SQLiteMigrationDSN targets the runtime file without implicitly creating it.
+func SQLiteMigrationDSN(dsn string, create bool) string {
+	path, parameters, _ := strings.Cut(dsn, "?")
+	path, _, _ = strings.Cut(path, "#")
+	if !create {
+		parameters = strings.Replace(parameters, "&mode=rwc&", "&mode=rw&", 1)
+	}
+	return path + "?" + parameters + "&_pragma=busy_timeout(5000)"
 }
 
 //go:embed postgres.sql

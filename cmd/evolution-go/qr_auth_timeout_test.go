@@ -5,12 +5,28 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
 
+func TestQRMigrationInvalidPostgresDoesNotDiscloseCredentials(t *testing.T) {
+	const password = "synthetic-check-password"
+	authErr := installQRAuthSchema(t.Context(), "postgresql://fixture@localhost:bad/test?password="+password, false)
+	instanceErr := installQRInstanceSchema(t.Context(), "postgresql://fixture@localhost/test?sslmode=invalid&password="+password)
+	for _, err := range []error{authErr, instanceErr} {
+		if err == nil || strings.Contains(err.Error(), password) {
+			t.Fatal("invalid PostgreSQL configuration must be rejected without its credentials")
+		}
+	}
+}
+
 func TestQRAuthMigrationBoundsPostgresStartup(t *testing.T) {
-	t.Run("device store", func(t *testing.T) { assertQRMigrationBoundsPostgresStartup(t, installQRAuthSchema) })
+	t.Run("device store", func(t *testing.T) {
+		assertQRMigrationBoundsPostgresStartup(t, func(ctx context.Context, dsn string) error {
+			return installQRAuthSchema(ctx, dsn, false)
+		})
+	})
 	t.Run("instance database", func(t *testing.T) { assertQRMigrationBoundsPostgresStartup(t, installQRInstanceSchema) })
 }
 
