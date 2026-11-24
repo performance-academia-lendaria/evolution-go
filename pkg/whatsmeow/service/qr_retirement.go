@@ -247,49 +247,22 @@ func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid string) er
 	defer run.pairingWrite.Unlock()
 	saved := run.pairedJID.Load()
 	established := saved != nil && *saved == jid
-	// The SDK can roll back a failed first pairing before it emits
-	// PairSuccess. That cleanup must be independent of the instance DB.
+	pending := run.pendingPairing.Load()
+	// A failed write of the pairing acknowledgement can have reached
+	// WhatsApp. Keep saved credentials until the remote outcome is known.
+	if pending != nil && *pending == jid && !established && run.pairingWriteJID != jid {
+		return ErrQRPairingPending
+	}
 	if !established && run.pairingWriteJID != jid {
 		return nil
 	}
 	err := w.instanceRepository.UpdateLoggedOut(id, jid, "")
-	if errors.Is(err, gorm.ErrRecordNotFound) && !established {
+	if errors.Is(err, gorm.ErrRecordNotFound) && !established && pending == nil {
 		return nil
 	}
-	return err
-}
-
-func (mycli *MyClient) persistQRPairing(jid string) error {
-	if mycli.run == nil {
-		return mycli.instanceRepository.UpdatePairing(context.Background(), mycli.userID, jid)
-	}
-	mycli.run.pairingWrite.Lock()
-	defer mycli.run.pairingWrite.Unlock()
-	if err := mycli.run.ctx.Err(); err != nil {
-		return err
-	}
-	mycli.run.pairingWriteJID = jid
-	err := mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid)
-	if err == nil {
-		mycli.run.pairedJID.Store(&jid)
-		mycli.run.pairingSaved.Store(true)
+	if err == nil && pending != nil && *pending == jid {
+		run.pendingPairing.Store(nil)
+		run.pairingCommit.Store(false)
 	}
 	return err
-}
-
-func (mycli *MyClient) retryQRPairingPersistence(jid string) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-mycli.run.ctx.Done():
-			return
-		case <-ticker.C:
-			err := mycli.persistQRPairing(jid)
-			if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
-				mycli.run.pairingCommit.Store(false)
-				return
-			}
-		}
-	}
 }

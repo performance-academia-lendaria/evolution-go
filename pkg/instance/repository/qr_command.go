@@ -141,7 +141,7 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 					return ErrQRCommandConflict
 				}
 				if !required {
-					if current.Connected || current.Jid != "" || pin.HasWorker() {
+					if current.Connected || current.Jid != "" || current.PendingPairingJID != nil || pin.HasWorker() {
 						return ErrQRCommandConflict
 					}
 					if matchesDefault, _ := pin.Match(requested.Proxy); !matchesDefault {
@@ -249,6 +249,7 @@ func (i *instanceRepository) ReadQRCreate(ctx context.Context, id, clientName st
 func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isLive func() bool) (string, *instance_model.Instance, error) {
 	var outcome string
 	var removed *instance_model.Instance
+	var unlinkJID string
 	var committing bool
 	err := i.withQRInstance(ctx, command.InstanceID, func(tx *gorm.DB) error {
 		receipt, err := qrReceipt(tx, command.InstanceID, "delete", command.OperationID)
@@ -266,15 +267,20 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 		err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", command.InstanceID).Take(&current).Error
 		switch {
 		case err == nil:
-			ownerMatches := current.ClientName == command.ClientName || (command.Force && current.ClientName == "")
+			ownerMatches := current.ClientName == command.ClientName ||
+				(command.Force && current.ClientName == "" && current.PendingPairingJID == nil)
 			if !ownerMatches || current.Name != command.Agent {
 				return ErrQRCommandConflict
 			}
-			if command.Cancel || command.AbsentOnly || (!command.Force && (current.Connected || current.Jid != "" || isLive())) {
+			unlinkJID = current.Jid
+			if current.PendingPairingJID != nil {
+				unlinkJID = *current.PendingPairingJID
+			}
+			if command.Cancel || command.AbsentOnly || (!command.Force && (current.Connected || unlinkJID != "" || isLive())) {
 				outcome = QRKept
 			} else {
-				if command.Force && current.Jid != "" {
-					if err := lockQRDevice(tx, current.Jid); err != nil {
+				if command.Force && unlinkJID != "" {
+					if err := lockQRDevice(tx, unlinkJID); err != nil {
 						return err
 					}
 				}
@@ -305,9 +311,9 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 			InstanceID: command.InstanceID, OperationID: command.OperationID, Action: "delete",
 			ClientName: command.ClientName, Fingerprint: command.Fingerprint, Outcome: outcome,
 		}
-		if command.Force && removed != nil && removed.Jid != "" {
+		if command.Force && removed != nil && unlinkJID != "" {
 			now := time.Now().UTC()
-			receipt.UnlinkJID = &removed.Jid
+			receipt.UnlinkJID = &unlinkJID
 			if removed.Proxy != "" && removed.Proxy != "null" {
 				receipt.UnlinkProxy = &removed.Proxy
 			}

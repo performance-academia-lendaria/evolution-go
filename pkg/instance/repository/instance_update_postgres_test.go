@@ -95,11 +95,15 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if err := repository.UpdateDisconnected(id, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.UpdatePairing(context.Background(), id, "synthetic-jid"); err != nil {
+	jid := "synthetic-" + id
+	if err := repository.ReserveQRPairing(context.Background(), id, stale.ClientName, jid); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.UpdatePairing(context.Background(), id, jid); err != nil {
 		t.Fatal(err)
 	}
 	current, err = repository.GetInstanceByID(id)
-	if err != nil || current.Webhook != winner || current.Jid != "synthetic-jid" || current.Proxy != "synthetic-proxy" {
+	if err != nil || current.Webhook != winner || current.Jid != jid || current.Proxy != "synthetic-proxy" {
 		t.Fatal("a stale pairing callback must preserve the claimed webhook")
 	}
 	if _, _, err := repository.Delete(context.Background(), current); err != nil {

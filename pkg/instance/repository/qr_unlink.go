@@ -72,7 +72,7 @@ func (i *instanceRepository) CompleteQRUnlink(ctx context.Context, job *instance
 
 func (i *instanceRepository) IsQRDeviceAssigned(ctx context.Context, jid string) (bool, error) {
 	var assigned bool
-	err := i.db.WithContext(ctx).Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE jid = ?)", jid).Scan(&assigned).Error
+	err := i.db.WithContext(ctx).Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE jid = ? OR pending_pairing_jid = ?)", jid, jid).Scan(&assigned).Error
 	return assigned, err
 }
 
@@ -82,7 +82,7 @@ func lockQRDevice(tx *gorm.DB, jid string) error {
 	return tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 7808121))", jid).Error
 }
 
-func (i *instanceRepository) updateQRDeviceAssignment(ctx context.Context, id, jid string, fields map[string]interface{}) error {
+func (i *instanceRepository) withQRDeviceAssignment(ctx context.Context, id, jid string, assign func(*gorm.DB) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
@@ -98,7 +98,14 @@ func (i *instanceRepository) updateQRDeviceAssignment(ctx context.Context, id, j
 			if pending {
 				return ErrQRDeviceUnlinkPending
 			}
+			if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE pending_pairing_jid = ? AND id <> ?)", jid, id).
+				Scan(&pending).Error; err != nil {
+				return err
+			}
+			if pending {
+				return ErrQRCommandConflict
+			}
 		}
-		return updateExistingInstance(tx.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(fields))
+		return assign(tx)
 	})
 }

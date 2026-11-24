@@ -167,7 +167,7 @@ func TestQRStartupSelectionKeepsSavedConnectionsOnTheirHost(t *testing.T) {
 	newConnection(other, true)
 
 	after := NewInstanceRepository(db.Session(&gorm.Session{NewDB: true}))
-	rows, err := after.GetAllConnectedInstancesByClientName(host)
+	rows, err := after.GetInstancesToRestore(host)
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("restart selection: %d rows, %v", len(rows), err)
 	}

@@ -39,13 +39,14 @@ type InstanceRepository interface {
 	UpdateDisconnected(id string, clearEvents bool) error
 	UpdateLoggedOut(id, jid, reason string) error
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
+	ReserveQRPairing(ctx context.Context, id, owner, jid string) error
+	ReleaseQRPairing(ctx context.Context, id, owner, jid string) error
 	UpdatePairing(ctx context.Context, id, jid string) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error
 	UpdateProxy(userId string, proxy string) error
 	UpdateJid(userId string, jid string) error
-	GetAllConnectedInstances() ([]*instance_model.Instance, error)
-	GetAllConnectedInstancesByClientName(clientName string) ([]*instance_model.Instance, error)
+	GetInstancesToRestore(clientName string) ([]*instance_model.Instance, error)
 	GetAll(clientName string) ([]*instance_model.Instance, error)
 	Delete(ctx context.Context, instance *instance_model.Instance) (string, *instance_model.Instance, error)
 	GetAdvancedSettings(instanceId string) (*instance_model.AdvancedSettings, error)
@@ -158,12 +159,13 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
-		updates := map[string]any{"connected": false, "jid": "", "qrcode": ""}
+		updates := map[string]any{"connected": false, "jid": "", "qrcode": "", "pending_pairing_jid": nil}
 		if reason != "" {
 			updates["disconnect_reason"] = reason
 		}
 		var instance instance_model.Instance
-		if err := tx.Select("id", "client_name").Where("id = ? AND COALESCE(jid, '') = ?", id, jid).
+		if err := tx.Select("id", "client_name").
+			Where("id = ? AND ((pending_pairing_jid IS NULL AND COALESCE(jid, '') = ?) OR pending_pairing_jid = ?)", id, jid, jid).
 			Take(&instance).Error; err != nil {
 			return err
 		}
@@ -175,8 +177,7 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason string) error {
 				return err
 			}
 		}
-		return updateExistingInstance(tx.Model(&instance).
-			Where("COALESCE(jid, '') = ?", jid).Updates(updates))
+		return updateExistingInstance(tx.Model(&instance).Updates(updates))
 	})
 }
 
@@ -219,21 +220,16 @@ func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.I
 	return nil
 }
 
-func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid string) error {
-	return i.updateQRDeviceAssignment(ctx, id, jid, map[string]interface{}{
-		"qrcode":            "",
-		"connected":         true,
-		"disconnect_reason": "",
-		"jid":               jid,
-	})
-}
-
 func (i *instanceRepository) UpdateConnected(userId string, status bool, disconnectReason string) error {
 	return i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).Update("connected", status).Update("disconnect_reason", disconnectReason).Error
 }
 
 func (i *instanceRepository) UpdateQrcode(userId string, qr string) error {
-	return i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).Update("qrcode", qr).Error
+	query := i.db.Model(&instance_model.Instance{}).Where("id = ?", userId)
+	if qr != "" {
+		query = query.Where("pending_pairing_jid IS NULL")
+	}
+	return query.Update("qrcode", qr).Error
 }
 
 func (i *instanceRepository) UpdateProxy(userID string, proxy string) error {
@@ -264,26 +260,23 @@ func (i *instanceRepository) UpdateProxy(userID string, proxy string) error {
 var ErrRequiredProxyRemoval = errors.New("required proxy cannot be removed")
 
 func (i *instanceRepository) UpdateJid(userId string, jid string) error {
-	return i.updateQRDeviceAssignment(context.Background(), userId, jid, map[string]interface{}{"jid": jid})
+	return i.withQRDeviceAssignment(context.Background(), userId, jid, func(tx *gorm.DB) error {
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
+			Where("id = ? AND pending_pairing_jid IS NULL", userId).Update("jid", jid))
+	})
 }
 
-func (i *instanceRepository) GetAllConnectedInstances() ([]*instance_model.Instance, error) {
+func (i *instanceRepository) GetInstancesToRestore(clientName string) ([]*instance_model.Instance, error) {
+	query := i.db.Where("client_name = ? AND (connected OR pending_pairing_jid IS NOT NULL)", clientName)
+	if clientName == "" {
+		// Preserve the unscoped legacy startup for already connected
+		// instances. A pending companion always belongs to its exact host.
+		query = i.db.Where("connected OR (pending_pairing_jid IS NOT NULL AND COALESCE(client_name, '') = '')")
+	}
 	var instances []*instance_model.Instance
-	err := i.db.Where("connected = ?", true).Find(&instances).Error
-	if err != nil {
+	if err := query.Find(&instances).Error; err != nil {
 		return nil, err
 	}
-
-	return instances, nil
-}
-
-func (i *instanceRepository) GetAllConnectedInstancesByClientName(clientName string) ([]*instance_model.Instance, error) {
-	var instances []*instance_model.Instance
-	err := i.db.Where("connected = ? AND client_name = ?", true, clientName).Find(&instances).Error
-	if err != nil {
-		return nil, err
-	}
-
 	return instances, nil
 }
 

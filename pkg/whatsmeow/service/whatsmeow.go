@@ -139,6 +139,7 @@ type MyClient struct {
 	loggerWrapper      *logger_wrapper.LoggerManager
 	qrcodeCount        int
 	passkeyCeremony    *ceremony.Store
+	qrPairingStore     qrPairingDeviceStore
 }
 
 // clientRun is published before asynchronous store/connection initialization.
@@ -148,6 +149,8 @@ type clientRun struct {
 	pairingCommit   atomic.Bool
 	pairingSaved    atomic.Bool
 	pairedJID       atomic.Pointer[string]
+	pendingPairing  atomic.Pointer[string]
+	pairingRetry    atomic.Bool
 	pairingGate     sync.Mutex
 	pairingWrite    sync.Mutex
 	pairingWriteJID string // protected by pairingWrite
@@ -496,13 +499,14 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 			}
 			cd.Instance.Qrcode = ""
 		}
-		if old.pairingSaved.Load() {
+		if old.pairingSaved.Load() || old.pendingPairing.Load() != nil {
 			latest, err := w.instanceRepository.GetInstanceByID(cd.Instance.Id)
 			if err != nil {
 				cancel()
 				return err
 			}
 			cd.Instance.Jid = latest.Jid
+			cd.Instance.PendingPairingJID = latest.PendingPairingJID
 		}
 	}
 	go w.runClient(cd, run)
@@ -539,7 +543,17 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		return
 	}
 
-	if cd.Instance.Jid != "" {
+	if cd.Instance.PendingPairingJID != nil {
+		deviceStore, err = loadQRPairingDevice(clientCtx, cd.Instance, w.config.ClientName, container)
+		if err != nil {
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Could not recover pending device pairing: %v", cd.Instance.Id, err)
+			return
+		}
+		run.pendingPairing.Store(cd.Instance.PendingPairingJID)
+		// Delete calls on a recovered device follow a remote revocation or a
+		// confirmed logout. This worker is not running a new pairing ceremony.
+		run.pairingWriteJID = *cd.Instance.PendingPairingJID
+	} else if cd.Instance.Jid != "" {
 		jid, _ := utils.ParseJID(cd.Instance.Jid)
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Jid found. Getting device store for jid: %s", cd.Instance.Id, jid)
 		deviceStore, err = container.GetDevice(clientCtx, jid)
@@ -609,14 +623,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 		client = whatsmeow.NewClient(deviceStore, clientLog)
 		client.BackgroundEventCtx = clientCtx
-		client.PrePairCallback = func(types.JID, string, string) bool {
-			run.pairingGate.Lock()
-			defer run.pairingGate.Unlock()
-			if run.writes.fence.Load() != nil || clientCtx.Err() != nil {
-				return false
-			}
-			run.pairingCommit.Store(true)
-			return true
+		owner := cd.Instance.ClientName
+		client.PrePairCallback = func(jid types.JID, _, _ string) bool {
+			return w.reserveQRPairing(run, id, owner, jid)
 		}
 		// A replacement owns a different channel; never consume its stop signal.
 		killChan = make(chan bool)
@@ -694,6 +703,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			loggerWrapper:      w.loggerWrapper,
 			qrcodeCount:        0,
 			passkeyCeremony:    w.passkeyCeremony,
+			qrPairingStore:     container,
 		}
 
 		mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
@@ -935,7 +945,7 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 			// nil throughout a passkey ceremony (it is only set at PairSuccess),
 			// so we must also consult the ceremony store, otherwise a ceremony
 			// that outlasts QR rotation would have its socket/client torn down.
-			if mycli.WAClient == nil || mycli.WAClient.Store.ID != nil {
+			if mycli.WAClient == nil || mycli.pendingQRPairing() != nil || mycli.WAClient.Store.ID != nil {
 				return
 			}
 			if mycli.passkeyCeremony != nil && mycli.passkeyCeremony.HasActiveByInstance(instanceID) {
@@ -980,6 +990,9 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 			if err := mycli.instanceRepository.UpdateQrcode(instanceID, base64WithCode); err != nil {
 				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Error updating instance: %s", instanceID, err)
 			}
+			if mycli.pendingQRPairing() != nil {
+				return
+			}
 
 			postMap := map[string]interface{}{
 				"event": "QRCode",
@@ -1018,7 +1031,7 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 		// Ran out of codes without a PairSuccess. Treat as QR timeout (mirrors
 		// GetQRChannel's "timeout") — UNLESS a passkey ceremony is in flight, in
 		// which case the socket must stay alive for the ceremony to complete.
-		if mycli.WAClient != nil && mycli.WAClient.Store.ID == nil {
+		if mycli.WAClient != nil && mycli.pendingQRPairing() == nil && mycli.WAClient.Store.ID == nil {
 			if mycli.passkeyCeremony != nil && mycli.passkeyCeremony.HasActiveByInstance(instanceID) {
 				mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] QR codes exhausted but passkey ceremony active — keeping socket alive", instanceID)
 				return
@@ -1121,8 +1134,14 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 		}
 	case *events.Connected, *events.PushNameSetting:
+		_, authenticated := rawEvt.(*events.Connected)
+		if pending := mycli.pendingQRPairing(); pending != nil {
+			if !authenticated || !mycli.confirmQRPairing(*pending, rawEvt) {
+				return
+			}
+		}
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] events.Connected to Whatsapp for user '%s'", mycli.userID, mycli.WAClient.Store.PushName)
-		if len(mycli.WAClient.Store.PushName) > 0 {
+		if len(mycli.WAClient.Store.PushName) > 0 || (authenticated && mycli.run != nil && mycli.run.pairingSaved.Load()) {
 			doWebhook = true
 			postMap["event"] = "Connected"
 
@@ -1202,25 +1221,14 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 		}
 	case *events.PairError:
-		if mycli.run != nil {
-			mycli.run.pairingCommit.Store(false)
-		}
+		mycli.handleQRPairingError(evt)
 	case *events.PairSuccess:
 		doWebhook = true
 		postMap["event"] = "PairSuccess"
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("QR Pair Success for user '%s' with JID '%s' - '%s'", mycli.userID, evt.ID.String(), mycli.WAClient.Store.ID.String())
 
-		jid := mycli.WAClient.Store.ID.String()
-		if err := mycli.persistQRPairing(jid); err != nil {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating paired instance: %s", mycli.userID, err)
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return
-			}
-			if mycli.run != nil {
-				go mycli.retryQRPairingPersistence(jid)
-			}
-		} else if mycli.run != nil {
-			mycli.run.pairingCommit.Store(false)
+		if !mycli.confirmQRPairing(evt.ID.String(), rawEvt) {
+			return
 		}
 
 		myUserInfo, found := mycli.userInfoCache.Get(mycli.token)
@@ -2610,6 +2618,9 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 	if w.config.ClientName != "" && instance.ClientName != "" && instance.ClientName != w.config.ClientName {
 		return gorm.ErrRecordNotFound
 	}
+	if instance.PendingPairingJID != nil && instance.ClientName != w.config.ClientName {
+		return gorm.ErrRecordNotFound
+	}
 	if expectedWebhook != "" {
 		if instance.ClientName != w.config.ClientName {
 			return gorm.ErrRecordNotFound
@@ -2709,24 +2720,13 @@ func (w *whatsmeowService) ConnectOnStartup(clientName string) {
 	// A transient outage must not permanently skip previously connected instances.
 	<-waVersionInitialization.ready
 	w.loggerWrapper.GetLogger(clientName).LogInfo("Connecting all instances on startup")
-	var instances []*instance_model.Instance
-	var err error
-
-	if clientName != "" {
-		instances, err = w.instanceRepository.GetAllConnectedInstancesByClientName(clientName)
-		if err != nil {
-			w.loggerWrapper.GetLogger(clientName).LogError("[%s] Error getting all connected instances: %s", clientName, err)
-			return
-		}
-	} else {
-		instances, err = w.instanceRepository.GetAllConnectedInstances()
-		if err != nil {
-			w.loggerWrapper.GetLogger(clientName).LogError("[%s] Error getting all connected instances: %s", clientName, err)
-			return
-		}
+	instances, err := w.instanceRepository.GetInstancesToRestore(clientName)
+	if err != nil {
+		w.loggerWrapper.GetLogger(clientName).LogError("[%s] Error getting instances to restore: %s", clientName, err)
+		return
 	}
 
-	w.loggerWrapper.GetLogger(clientName).LogInfo("[%s] Found %d connected instances", clientName, len(instances))
+	w.loggerWrapper.GetLogger(clientName).LogInfo("[%s] Found %d instances to restore", clientName, len(instances))
 
 	for _, instance := range instances {
 		w.loggerWrapper.GetLogger(clientName).LogInfo("[%s] Starting client for user '%s'", clientName, instance.Id)
