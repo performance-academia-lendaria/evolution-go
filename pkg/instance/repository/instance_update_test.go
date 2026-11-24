@@ -22,7 +22,9 @@ func TestUpdateOfDeletedInstanceCannotInsertItAgain(t *testing.T) {
 	}
 	repository := NewInstanceRepository(db)
 	for index, update := range []func(*instance_model.Instance) error{
-		repository.Update,
+		func(instance *instance_model.Instance) error {
+			return repository.UpdateDisconnected(instance.Id, true)
+		},
 		func(instance *instance_model.Instance) error {
 			return repository.UpdateConnectionSettings(instance, true)
 		},

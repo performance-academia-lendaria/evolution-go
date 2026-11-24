@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -171,6 +172,10 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid connection request"})
 		return
 	}
+	if data.Phone != "" {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "exact provisioning requires QR pairing"})
+		return
+	}
 	webhook, err := url.Parse(data.WebhookUrl)
 	if err != nil || (webhook.Scheme != "http" && webhook.Scheme != "https") || webhook.Hostname() == "" || webhook.User != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook URL"})
@@ -179,6 +184,10 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 	instance, jid, events, err := i.instanceService.ConnectByID(&data, instanceID.String())
 	if errors.Is(err, instance_service.ErrInstanceWebhookConflict) {
 		ctx.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, instance_service.ErrQRHostIdentityRequired) {
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 		return
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -198,7 +207,7 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, gin.H{"data": gin.H{
 		"exactConnect": true,
-		"ready":        whatsmeow_service.WAVersionReady(),
+		"ready":        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
 	}})
 }
 

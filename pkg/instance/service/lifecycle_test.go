@@ -13,6 +13,7 @@ import (
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
+	"gorm.io/gorm"
 )
 
 type lifecycleRepository struct {
@@ -35,6 +36,17 @@ func (s *lifecycleService) ClearInstanceCache(string, string) error   { return s
 func (s *lifecycleService) ForceUpdateJid(string, string) error       { return nil }
 func (s *lifecycleService) ReconnectClient(string) error              { return s.reconnect() }
 func (s *lifecycleService) StartClient(*whatsmeow_service.ClientData) { s.directStarts++ }
+
+func TestExactConnectRequiresAnOwningHost(t *testing.T) {
+	svc := instances{config: &config.Config{}}
+	if _, _, _, err := svc.ConnectByID(&ConnectStruct{}, "exact"); !errors.Is(err, ErrQRHostIdentityRequired) {
+		t.Fatalf("an unconfigured host may not start exact provisioning: %v", err)
+	}
+	svc = instances{config: &config.Config{ClientName: "another-host"}, instanceRepository: &lifecycleRepository{}}
+	if _, _, _, err := svc.ConnectByID(&ConnectStruct{}, "exact"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("a foreign host may not start exact provisioning: %v", err)
+	}
+}
 
 func TestDeleteRetiresWorkerBeforeDiscardingItsChannel(t *testing.T) {
 	kill := make(chan bool)

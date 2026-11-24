@@ -22,9 +22,9 @@ type InstanceRepository interface {
 	GetConnectedInstanceByID(instanceId string) (*instance_model.Instance, error)
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
-	Update(*instance_model.Instance) error
+	UpdateDisconnected(id string, clearEvents bool) error
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
-	UpdatePairing(*instance_model.Instance) error
+	UpdatePairing(id, jid string) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error
 	UpdateProxy(userId string, proxy string) error
@@ -97,12 +97,16 @@ func (i *instanceRepository) GetConnectedInstanceByID(instanceId string) (*insta
 	return &instance, nil
 }
 
-func (i *instanceRepository) Update(instance *instance_model.Instance) error {
-	result := i.db.Model(&instance_model.Instance{}).
-		Where("id = ?", instance.Id).
-		Select("*").Omit("id").Updates(instance)
+func (i *instanceRepository) UpdateDisconnected(id string, clearEvents bool) error {
+	updates := map[string]interface{}{"connected": false}
+	if clearEvents {
+		updates["events"] = ""
+	}
+	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
+}
+
+func updateExistingInstance(result *gorm.DB) error {
 	if result.Error != nil {
-		logger.LogError("Error updating instance in DB: %v", result.Error)
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
@@ -115,7 +119,7 @@ func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.I
 	query := i.db.Model(&instance_model.Instance{}).Where("id = ?", instance.Id)
 	if preserveWebhook {
 		query = query.Where("client_name = ?", instance.ClientName).
-			Where("(webhook IS NULL OR webhook = '' OR webhook = ?)", instance.Webhook)
+			Where("(webhook IS NULL OR webhook IN ('', 'disabled') OR webhook = ?)", instance.Webhook)
 	}
 	result := query.Updates(map[string]interface{}{
 		"events":            instance.Events,
@@ -140,13 +144,13 @@ func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.I
 	return nil
 }
 
-func (i *instanceRepository) UpdatePairing(instance *instance_model.Instance) error {
-	return i.db.Model(&instance_model.Instance{}).Where("id = ?", instance.Id).Updates(map[string]interface{}{
-		"qrcode":            instance.Qrcode,
-		"connected":         instance.Connected,
-		"disconnect_reason": instance.DisconnectReason,
-		"jid":               instance.Jid,
-	}).Error
+func (i *instanceRepository) UpdatePairing(id, jid string) error {
+	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(map[string]interface{}{
+		"qrcode":            "",
+		"connected":         true,
+		"disconnect_reason": "",
+		"jid":               jid,
+	}))
 }
 
 func (i *instanceRepository) UpdateConnected(userId string, status bool, disconnectReason string) error {
@@ -158,7 +162,7 @@ func (i *instanceRepository) UpdateQrcode(userId string, qr string) error {
 }
 
 func (i *instanceRepository) UpdateProxy(userId string, proxy string) error {
-	return i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).Update("proxy", proxy).Error
+	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).Update("proxy", proxy))
 }
 
 func (i *instanceRepository) UpdateJid(userId string, jid string) error {

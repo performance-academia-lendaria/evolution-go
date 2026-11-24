@@ -50,6 +50,7 @@ type InstanceService interface {
 }
 
 var ErrInstanceWebhookConflict = instance_repository.ErrInstanceWebhookConflict
+var ErrQRHostIdentityRequired = errors.New("exact QR provisioning requires a configured host identity")
 
 type instances struct {
 	instanceRepository instance_repository.InstanceRepository
@@ -211,6 +212,9 @@ func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) 
 }
 
 func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error) {
+	if strings.TrimSpace(i.config.ClientName) == "" {
+		return nil, "", "", ErrQRHostIdentityRequired
+	}
 	instance, err := i.instanceRepository.GetInstanceByID(instanceID)
 	if err != nil {
 		return nil, "", "", err
@@ -218,7 +222,7 @@ func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instanc
 	if instance.ClientName != i.config.ClientName {
 		return nil, "", "", gorm.ErrRecordNotFound
 	}
-	if instance.Webhook != "" && instance.Webhook != data.WebhookUrl {
+	if instance.Webhook != "" && instance.Webhook != "disabled" && instance.Webhook != data.WebhookUrl {
 		return nil, "", "", ErrInstanceWebhookConflict
 	}
 	return i.connect(data, instance, true)
@@ -268,6 +272,9 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 
 	// Sincroniza as configurações na instância em execução (se já estiver conectada)
 	err = i.whatsmeowService.UpdateInstanceSettings(instance.Id)
+	if preserveWebhook && errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, "", "", err
+	}
 	isInstanceRunning := err == nil
 	if err != nil {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance not in runtime yet, will be updated when connected", instance.Id)
@@ -278,6 +285,14 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	// Se a instância não estiver rodando, inicia uma nova
 	if !isInstanceRunning {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Starting new client instance", instance.Id)
+
+		if preserveWebhook {
+			// Reload the row under the runtime lifecycle lock and use the normal proxy fallback.
+			if err := i.whatsmeowService.StartInstance(instance.Id); err != nil {
+				return nil, "", "", err
+			}
+			return instance, instance.Jid, eventString, nil
+		}
 
 		clientData := &whatsmeow_service.ClientData{
 			Instance:      instance,
@@ -343,7 +358,7 @@ func (i instances) Disconnect(instance *instance_model.Instance) (*instance_mode
 			instance.Events = ""
 			instance.Connected = false
 
-			err := i.instanceRepository.Update(instance)
+			err := i.instanceRepository.UpdateDisconnected(instance.Id, true)
 			if err != nil {
 				return instance, err
 			}
@@ -378,7 +393,7 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 		}
 
 		instance.Connected = false
-		err = i.instanceRepository.Update(instance)
+		err = i.instanceRepository.UpdateDisconnected(instance.Id, false)
 		if err != nil {
 			return instance, err
 		}
@@ -670,7 +685,7 @@ func (i instances) SetProxy(id string, proxyConfig *ProxyConfig) error {
 	instance.Proxy = string(proxyJSON)
 
 	// Update instance in database
-	err = i.instanceRepository.Update(instance)
+	err = i.instanceRepository.UpdateProxy(id, instance.Proxy)
 	if err != nil {
 		i.loggerWrapper.GetLogger(id).LogError("[%s] Failed to update instance with proxy: %v", id, err)
 		return err
@@ -708,7 +723,7 @@ func (i instances) RemoveProxy(id string) error {
 
 	instance.Proxy = ""
 
-	err = i.instanceRepository.Update(instance)
+	err = i.instanceRepository.UpdateProxy(id, instance.Proxy)
 	if err != nil {
 		return err
 	}

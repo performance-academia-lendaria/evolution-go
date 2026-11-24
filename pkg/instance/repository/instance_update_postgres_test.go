@@ -37,7 +37,7 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 
 	repository := NewInstanceRepository(db)
 	id := uuid.NewString()
-	stale := instance_model.Instance{Id: id, Name: id, Token: id, ClientName: "synthetic-host"}
+	stale := instance_model.Instance{Id: id, Name: id, Token: id, ClientName: "synthetic-host", Webhook: "disabled"}
 	if _, err := repository.Create(stale); err != nil {
 		t.Fatal(err)
 	}
@@ -81,19 +81,23 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if err := repository.UpdateConnectionSettings(&wrongOwner, true); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("foreign owner touched the existing row: %v", err)
 	}
-	stale.Connected = true
-	stale.Jid = "synthetic-jid"
-	if err := repository.UpdatePairing(&stale); err != nil {
+	if err := repository.UpdateProxy(id, "synthetic-proxy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.UpdateDisconnected(id, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.UpdatePairing(id, "synthetic-jid"); err != nil {
 		t.Fatal(err)
 	}
 	current, err = repository.GetInstanceByID(id)
-	if err != nil || current.Webhook != winner || current.Jid != stale.Jid {
+	if err != nil || current.Webhook != winner || current.Jid != "synthetic-jid" || current.Proxy != "synthetic-proxy" {
 		t.Fatal("a stale pairing callback must preserve the claimed webhook")
 	}
 	if err := repository.Delete(id); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.Update(&stale); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repository.UpdatePairing(id, "late-jid"); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("a stale update must not reinsert the deleted instance: %v", err)
 	}
 }

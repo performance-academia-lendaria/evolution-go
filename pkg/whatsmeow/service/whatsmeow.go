@@ -1109,24 +1109,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postMap["event"] = "PairSuccess"
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("QR Pair Success for user '%s' with JID '%s' - '%s'", mycli.userID, evt.ID.String(), mycli.WAClient.Store.ID.String())
 
-		instance, err := mycli.instanceRepository.GetInstanceByID(mycli.userID)
-		if err != nil {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error getting instance: %s", mycli.userID, err)
-		}
-
-		instance.Qrcode = ""
-		instance.Connected = true
-		instance.DisconnectReason = ""
-		instance.Jid = mycli.WAClient.Store.ID.String()
-
-		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Updating JID: %s in Instance: %s", mycli.userID, mycli.WAClient.Store.ID.String(), instance.Jid)
-
-		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Attempting to update instance in DB: %+v", mycli.userID, instance)
-		err = mycli.instanceRepository.UpdatePairing(instance)
-		if err != nil {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.userID, err)
-		} else {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Instance successfully updated", mycli.userID)
+		jid := mycli.WAClient.Store.ID.String()
+		if err := mycli.instanceRepository.UpdatePairing(mycli.userID, jid); err != nil {
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating paired instance: %s", mycli.userID, err)
+			return
 		}
 
 		myUserInfo, found := mycli.userInfoCache.Get(mycli.token)
@@ -1137,10 +1123,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			txtid := myUserInfo.(Values).Get("Id")
 			token := myUserInfo.(Values).Get("Token")
 
-			updatedUserInfo := utils.UpdateUserInfo(myUserInfo, "Jid", evt.ID.String())
-
-			mycli.userInfoCache.Set(token, updatedUserInfo, cache.NoExpiration)
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] User information set for user '%s'", mycli.userID, txtid)
+			if txtid == mycli.userID {
+				updatedUserInfo := utils.UpdateUserInfo(myUserInfo, "Jid", evt.ID.String())
+				mycli.userInfoCache.Set(token, updatedUserInfo, cache.NoExpiration)
+			}
 		}
 
 		if postMap["data"] != nil {
