@@ -65,6 +65,12 @@ func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 		t.Fatalf("automatic cleanup did not keep the pending companion: %s, %v", outcome, err)
 	}
 	command.OperationID, command.Force = uuid.NewString(), true
+	if _, _, err := restarted.DeleteQR(ctx, command, nil); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("force deletion discarded pending credential proof: %v", err)
+	}
+	if err := restarted.UpdatePairing(ctx, id, jid, attempt); err != nil {
+		t.Fatal(err)
+	}
 	if outcome, _, err := restarted.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
 		t.Fatalf("explicit removal did not enqueue a device unlink: %s, %v", outcome, err)
 	}
@@ -156,13 +162,8 @@ func TestAbandonedPairingDoesNotAllowAnOldCredentialWriterOnPostgres(t *testing.
 		t.Fatal(err)
 	}
 	restarted := NewInstanceRepository(db.Session(&gorm.Session{NewDB: true}))
-	authUnavailable := errors.New("auth store unavailable")
 	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
-		return false, authUnavailable
-	}); !errors.Is(err, authUnavailable) {
-		t.Fatalf("a failed lookup lost its error: %v", err)
-	}
-	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
+		t.Error("a reserved attempt should not read or change the auth store")
 		return false, nil
 	}); err != nil {
 		t.Fatalf("the restarted service could not release the abandoned reservation: %v", err)
@@ -179,6 +180,12 @@ func TestAbandonedPairingDoesNotAllowAnOldCredentialWriterOnPostgres(t *testing.
 	}
 	if err := restarted.BeginQRPairingCredential(ctx, id, owner, jid, newAttempt, "fixture"); err != nil {
 		t.Fatal(err)
+	}
+	authUnavailable := errors.New("auth store unavailable")
+	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, newAttempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
+		return false, authUnavailable
+	}); !errors.Is(err, authUnavailable) {
+		t.Fatalf("a failed lookup lost its error: %v", err)
 	}
 	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, newAttempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
 		return false, nil
@@ -255,20 +262,8 @@ func TestForceDeletionSerializesWithFirstCredentialSaveOnPostgres(t *testing.T) 
 			if err := <-results; saved && err != nil || !saved && !errors.Is(err, writeError) {
 				t.Fatalf("unexpected first save outcome: %v", err)
 			}
-			forceErr := <-force
-			if !saved {
-				if !errors.Is(forceErr, ErrQRCommandConflict) {
-					t.Fatalf("force deletion retired a credential write with an uncertain result: %v", forceErr)
-				}
-				return
-			}
-			if forceErr != nil {
-				t.Fatal(forceErr)
-			}
-			job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().UTC().Add(time.Second))
-			if err != nil || job == nil || job.OperationID != operation || job.UnlinkJID == nil || *job.UnlinkJID != jid ||
-				job.UnlinkCompletedAt != nil {
-				t.Fatalf("force deletion lost its pending remote unlink: %v", err)
+			if err := <-force; !errors.Is(err, ErrQRCommandConflict) {
+				t.Fatalf("force deletion discarded credential proof: %v", err)
 			}
 		})
 	}

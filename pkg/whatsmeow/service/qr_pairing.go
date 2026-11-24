@@ -97,6 +97,7 @@ func deviceFingerprint(device *store.Device) string {
 
 func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner string, devices qrPairingDeviceStore, put func(context.Context, *store.Device) error) func(context.Context, *store.Device) error {
 	saved := false // Protected by pairingWrite.
+	writeInvoked := false
 	return func(ctx context.Context, device *store.Device) error {
 		run.pairingWrite.Lock()
 		defer run.pairingWrite.Unlock()
@@ -128,6 +129,14 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 		if existing != nil {
 			return ErrQRPairingPending
 		}
+		defer func() {
+			if !writeInvoked {
+				err := w.instanceRepository.ReleaseUnwrittenQRPairingCredential(context.WithoutCancel(saveCtx), id, owner, pending.jid, pending.attemptID, fingerprint)
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					w.loggerWrapper.GetLogger(id).LogWarn("[%s] Could not release the pairing before the credential write", id)
+				}
+			}
+		}()
 		if err := w.instanceRepository.BeginQRPairingCredential(saveCtx, id, owner, pending.jid, pending.attemptID, fingerprint); err != nil {
 			return err
 		}
@@ -143,6 +152,7 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 				if existing != nil {
 					return false, instance_repository.ErrQRPairingCredentialUncertain
 				}
+				writeInvoked = true
 				if err := put(writeCtx, device); err != nil {
 					return false, err
 				}

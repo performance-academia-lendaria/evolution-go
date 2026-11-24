@@ -285,7 +285,12 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 						// This attempt never wrote a credential. Any auth
 						// row for this JID belongs to another attempt.
 						unlinkJID = ""
-					case instance_model.QRPairingWriting:
+						if err := tx.Model(&current).Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}).Error; err != nil {
+							return err
+						}
+					default:
+						// The unlink receipt cannot carry the credential
+						// proof across deletion of this instance yet.
 						return ErrQRCommandConflict
 					}
 				}

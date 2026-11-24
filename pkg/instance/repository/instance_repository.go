@@ -41,6 +41,7 @@ type InstanceRepository interface {
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
+	ReleaseUnwrittenQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
 	ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error
 	UpdatePairing(ctx context.Context, id, jid, attemptID string) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error

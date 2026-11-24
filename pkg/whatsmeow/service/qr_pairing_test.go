@@ -50,9 +50,22 @@ func (r *pairingTestRepository) BeginQRPairingCredential(_ context.Context, _, _
 	return nil
 }
 
+func (r *pairingTestRepository) ReleaseUnwrittenQRPairingCredential(_ context.Context, _, _, jid, attempt, fingerprint string) error {
+	if r.reserved == nil || *r.reserved != jid || r.checkpoint == nil || r.checkpoint.AttemptID != attempt ||
+		r.checkpoint.Phase != instance_model.QRPairingWriting || r.checkpoint.CredentialFingerprint != fingerprint {
+		return gorm.ErrRecordNotFound
+	}
+	r.reserved, r.checkpoint = nil, nil
+	return nil
+}
+
 func (r *pairingTestRepository) ResolveQRPairingReservation(ctx context.Context, _, _, jid, attempt string, check func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error {
 	if r.reserved == nil || *r.reserved != jid || r.checkpoint == nil || r.checkpoint.AttemptID != attempt {
 		return gorm.ErrRecordNotFound
+	}
+	if r.checkpoint.Phase == instance_model.QRPairingReserved {
+		r.reserved, r.checkpoint = nil, nil
+		return nil
 	}
 	retained, err := check(ctx, *r.checkpoint)
 	if err != nil {
@@ -63,8 +76,6 @@ func (r *pairingTestRepository) ResolveQRPairingReservation(ctx context.Context,
 		updated := *r.checkpoint
 		updated.Phase = instance_model.QRPairingCanConfirm
 		r.checkpoint = &updated
-	case r.checkpoint.Phase == instance_model.QRPairingReserved && !retained:
-		r.reserved, r.checkpoint = nil, nil
 	case r.checkpoint.Phase == instance_model.QRPairingCanConfirm && retained:
 	default:
 		return instance_repository.ErrQRPairingCredentialUncertain
@@ -180,7 +191,7 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	}
 }
 
-func TestQRPairingReleasesOnlyAReservedAttemptAfterAnEmptyLookup(t *testing.T) {
+func TestQRPairingReleasesAReservedAttemptWithoutTouchingTheAuthStore(t *testing.T) {
 	ctx := context.Background()
 	jid := types.JID{User: "15551234567", Device: 42, Server: types.DefaultUserServer}
 	value := jid.String()
@@ -191,11 +202,6 @@ func TestQRPairingReleasesOnlyAReservedAttemptAfterAnEmptyLookup(t *testing.T) {
 	run := &clientRun{ctx: ctx}
 	run.pendingPairing.Store(&pendingQRPairing{jid: value, attemptID: repo.checkpoint.AttemptID})
 	run.pairingCommit.Store(true)
-	devices, err := sqlstore.New(ctx, "sqlite", "file:"+filepath.Join(t.TempDir(), "auth.db")+"?_pragma=foreign_keys(1)", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer devices.Close()
 	client := MyClient{run: run, Instance: &instance, instanceRepository: repo}
 	client.handleQRPairingError(&events.PairError{ID: jid, Error: whatsmeow.ErrPairRejectedLocally})
 	if !run.pairingCommit.Load() || repo.reserved == nil {
@@ -207,8 +213,48 @@ func TestQRPairingReleasesOnlyAReservedAttemptAfterAnEmptyLookup(t *testing.T) {
 	if run.pairingCommit.Load() || repo.reserved == nil {
 		t.Fatal("the SDK error should allow recovery to check the abandoned reservation")
 	}
-	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, instance.ClientName, devices); recovered != nil || err != nil || repo.reserved != nil {
-		t.Fatalf("an abandoned reservation could not release an empty credential store: %v", err)
+	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, instance.ClientName, nil); recovered != nil || err != nil || repo.reserved != nil {
+		t.Fatalf("an unstarted reservation did not release without an auth-store lookup: %v", err)
+	}
+}
+
+type failingPairingDeviceLookup struct {
+	err   error
+	calls int
+}
+
+func (s *failingPairingDeviceLookup) GetDevice(context.Context, types.JID) (*store.Device, error) {
+	s.calls++
+	if s.calls == 1 {
+		return nil, nil
+	}
+	return nil, s.err
+}
+
+func TestFirstPairingSaveReleasesItsMarkerWhenItNeverInvokesTheWrite(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{ClientName: "host", LogDirectory: t.TempDir()}
+	repo := &pairingTestRepository{}
+	w := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
+	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
+	jid := types.JID{User: "15551234567", Device: 42, Server: types.DefaultUserServer}
+	if !w.reserveQRPairing(run, "fixture", cfg.ClientName, "", jid) {
+		t.Fatal("could not reserve pairing")
+	}
+	lookup := &failingPairingDeviceLookup{err: errors.New("auth store failed before write")}
+	save := w.guardFirstQRDeviceSave(run, "fixture", cfg.ClientName, lookup, func(context.Context, *store.Device) error {
+		t.Error("the auth write ran despite the storage error")
+		return nil
+	})
+	devices, err := sqlstore.New(ctx, "sqlite", pairingRestartStore(t.TempDir(), "auth.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devices.Close()
+	device := devices.NewDevice()
+	device.ID = &jid
+	if err := save(ctx, device); !errors.Is(err, lookup.err) || repo.checkpoint != nil {
+		t.Fatalf("the unused write marker was not released: %v", err)
 	}
 }
 

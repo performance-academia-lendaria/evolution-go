@@ -283,16 +283,24 @@ func installPairingCheckpointGuard(tx *gorm.DB) error {
 	var exists bool
 	if err := tx.Raw(`SELECT EXISTS (
 		SELECT 1 FROM pg_trigger WHERE tgrelid = 'instances'::regclass
-		AND tgname = 'instances_clear_stale_pairing_checkpoint' AND NOT tgisinternal)`).Scan(&exists).Error; err != nil || exists {
+		AND tgname = 'instances_clear_stale_pairing_checkpoint' AND (tgtype & 8) = 8 AND NOT tgisinternal)`).Scan(&exists).Error; err != nil || exists {
 		return err
 	}
-	// Old producers write only the JID. Invalidate any proof left by a
-	// newer producer before an old reservation can reuse the same JID.
+	// Old producers write only the JID and cannot verify this proof.
 	if err := tx.Exec(`CREATE OR REPLACE FUNCTION clear_stale_pairing_checkpoint() RETURNS trigger
 		LANGUAGE plpgsql AS $$
 		BEGIN
-			IF NEW.pending_pairing_jid IS DISTINCT FROM OLD.pending_pairing_jid
+			IF TG_OP = 'DELETE' THEN
+				IF OLD.pending_pairing_jid IS NOT NULL AND OLD.pending_pairing_checkpoint IS NOT NULL THEN
+					RAISE EXCEPTION 'resolve pending pairing before deleting the instance' USING ERRCODE = '23514';
+				END IF;
+				RETURN OLD;
+			END IF;
+			IF (NEW.pending_pairing_jid IS DISTINCT FROM OLD.pending_pairing_jid OR NEW.jid IS DISTINCT FROM OLD.jid)
 			   AND NEW.pending_pairing_checkpoint IS NOT DISTINCT FROM OLD.pending_pairing_checkpoint THEN
+				IF OLD.pending_pairing_jid IS NOT NULL AND OLD.pending_pairing_checkpoint IS NOT NULL THEN
+					RAISE EXCEPTION 'resolve pending pairing before changing the device' USING ERRCODE = '23514';
+				END IF;
 				NEW.pending_pairing_checkpoint := NULL;
 			END IF;
 			RETURN NEW;
@@ -300,8 +308,11 @@ func installPairingCheckpointGuard(tx *gorm.DB) error {
 		$$`).Error; err != nil {
 		return err
 	}
+	if err := tx.Exec("DROP TRIGGER IF EXISTS instances_clear_stale_pairing_checkpoint ON instances").Error; err != nil {
+		return err
+	}
 	return tx.Exec(`CREATE TRIGGER instances_clear_stale_pairing_checkpoint
-		BEFORE UPDATE OF pending_pairing_jid ON instances
+		BEFORE UPDATE OF pending_pairing_jid, jid OR DELETE ON instances
 		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint()`).Error
 }
 

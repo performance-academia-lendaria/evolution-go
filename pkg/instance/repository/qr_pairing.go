@@ -52,6 +52,20 @@ func (i *instanceRepository) BeginQRPairingCredential(ctx context.Context, id, o
 	})
 }
 
+// The caller has not invoked the auth store write. A stale caller cannot
+// clear a different attempt or a credential that has since been verified.
+func (i *instanceRepository) ReleaseUnwrittenQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
+			Where("id = ? AND COALESCE(client_name, '') = ? AND pending_pairing_jid = ?", id, owner, jid).
+			Where("pending_pairing_checkpoint ->> 'attempt_id' = ? AND pending_pairing_checkpoint ->> 'phase' = ? AND pending_pairing_checkpoint ->> 'credential_fingerprint' = ?",
+				attemptID, instance_model.QRPairingWriting, fingerprint).
+			Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}))
+	})
+}
+
 // The first SDK save and recovery both take the instance lock. The durable
 // writing phase remains even if the lock is lost before the auth store settles.
 func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error {
@@ -66,14 +80,17 @@ func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id
 			return err
 		}
 		checkpoint := *instance.PendingPairingCheckpoint
+		if checkpoint.Phase == instance_model.QRPairingReserved {
+			// No auth write can start without advancing this exact attempt
+			// under this same lock. An unrelated credential is untouched.
+			return updateExistingInstance(tx.Model(&instance).
+				Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}))
+		}
 		saved, err := checkCredential(ctx, checkpoint)
 		if err != nil {
 			return err
 		}
 		switch {
-		case checkpoint.Phase == instance_model.QRPairingReserved && !saved:
-			return updateExistingInstance(tx.Model(&instance).
-				Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}))
 		case checkpoint.Phase == instance_model.QRPairingWriting && saved:
 			return updateExistingInstance(tx.Model(&instance).
 				Update("pending_pairing_checkpoint", gorm.Expr("jsonb_set(pending_pairing_checkpoint, '{phase}', to_jsonb(?::text))",

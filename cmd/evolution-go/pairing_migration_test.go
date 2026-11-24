@@ -104,8 +104,11 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 		WHERE id = ?`, attempt, pendingID).Error; err != nil {
 		t.Fatal(err)
 	}
-	// Reproduce the old binary clearing and then reusing the same JID.
-	if err := db.Exec("UPDATE instances SET pending_pairing_jid = NULL WHERE id = ?", pendingID).Error; err != nil {
+	// Rollback must wait until the new writer resolves this attempt.
+	if err := db.Exec("UPDATE instances SET pending_pairing_jid = NULL WHERE id = ?", pendingID).Error; err == nil {
+		t.Fatal("the old writer cleared a checkpoint it cannot verify")
+	}
+	if err := db.Exec("UPDATE instances SET pending_pairing_jid = NULL, pending_pairing_checkpoint = NULL WHERE id = ?", pendingID).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("UPDATE instances SET pending_pairing_jid = ? WHERE id = ?", pendingJID, pendingID).Error; err != nil {
@@ -115,5 +118,17 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if err := db.First(&legacyPending, "id = ?", pendingID).Error; err != nil ||
 		legacyPending.PendingPairingJID == nil || *legacyPending.PendingPairingJID != pendingJID || legacyPending.PendingPairingCheckpoint != nil {
 		t.Fatalf("legacy rollback reused stale authorization: %v", err)
+	}
+	if err := db.Exec(`UPDATE instances SET pending_pairing_checkpoint = jsonb_build_object('attempt_id', ?::text, 'phase', 'can_confirm')
+		WHERE id = ?`, attempt, pendingID).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		"UPDATE instances SET jid = pending_pairing_jid, pending_pairing_jid = NULL, connected = true WHERE id = ?",
+		"DELETE FROM instances WHERE id = ?",
+	} {
+		if err := db.Exec(statement, pendingID).Error; err == nil {
+			t.Fatalf("an old writer bypassed an active checkpoint: %s", statement)
+		}
 	}
 }
