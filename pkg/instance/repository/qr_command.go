@@ -285,6 +285,15 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 				outcome = QRDeleted
 			}
 		case errors.Is(err, gorm.ErrRecordNotFound):
+			var foreignRemoval bool
+			if err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM qr_instance_commands
+				WHERE instance_id = ? AND action = 'delete' AND outcome = 'deleted' AND client_name <> ?)`,
+				command.InstanceID, command.ClientName).Scan(&foreignRemoval).Error; err != nil {
+				return err
+			}
+			if foreignRemoval {
+				return ErrQRCommandConflict
+			}
 			outcome = QRAbsent
 			if command.Cancel {
 				outcome = QRKept

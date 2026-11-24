@@ -212,6 +212,11 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 	if alias, err := restarted.ReadQRDeleteReceipt(ctx, id, absence.OperationID, instance.ClientName, ""); err != nil || !alias.UnlinkPending {
 		t.Fatalf("separate absence receipt obscured the unlink: %+v %v", alias, err)
 	}
+	foreignAbsence := absence
+	foreignAbsence.OperationID, foreignAbsence.ClientName = uuid.NewString(), "other-host"
+	if _, _, err := restarted.DeleteQR(ctx, foreignAbsence, func() bool { return false }); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("a foreign host reported its own terminal absence: %v", err)
+	}
 	now := time.Now().UTC()
 	if job, err := restarted.ClaimQRUnlink(ctx, "other-host", now); err != nil || job != nil {
 		t.Fatalf("unrelated host claimed the job: %+v %v", job, err)
@@ -374,5 +379,32 @@ func TestConfirmedLogoutClearsOnlyTheExpectedPairing(t *testing.T) {
 	cleared, err := repo.GetInstanceByID(id)
 	if err != nil || cleared.Jid != "" || cleared.Qrcode != "" || cleared.DisconnectReason != "confirmed logout" {
 		t.Fatalf("confirmed logout retained stale pairing state: %+v %v", cleared, err)
+	}
+}
+
+func TestConfirmedLogoutAcknowledgesPendingAliasBeforeRemovingDevice(t *testing.T) {
+	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	ctx := context.Background()
+	first, second := uuid.NewString(), uuid.NewString()
+	jid, owner := "15551234567:33@s.whatsapp.net", "synthetic-two-aliases"
+	for _, id := range []string{first, second} {
+		if _, err := repo.Create(instance_model.Instance{Id: id, Jid: jid, Name: id, Token: id, ClientName: owner}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	command := QRDelete{InstanceID: first, OperationID: uuid.NewString(), Agent: first,
+		ClientName: owner, Fingerprint: strings.Repeat("a", 64), Force: true}
+	if outcome, _, err := repo.DeleteQR(ctx, command, func() bool { return false }); err != nil || outcome != QRDeleted {
+		t.Fatalf("could not retire the first alias: %s %v", outcome, err)
+	}
+	if err := repo.UpdateLoggedOut(second, jid, "confirmed logout"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().UTC())
+	if err != nil || job == nil || job.UnlinkCompletedAt == nil {
+		t.Fatalf("normal logout lost the acknowledgement for its alias: %+v %v", job, err)
+	}
+	if assigned, err := repo.IsQRDeviceAssigned(ctx, jid); assigned || err != nil {
+		t.Fatalf("the same transaction did not clear the assignment: %v %v", assigned, err)
 	}
 }

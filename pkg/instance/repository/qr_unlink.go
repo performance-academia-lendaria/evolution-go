@@ -54,10 +54,14 @@ func (i *instanceRepository) AcknowledgeQRUnlink(ctx context.Context, job *insta
 		}
 		// The same host can have more than one pending receipt for the
 		// same saved companion. Persist the shared proof before erasing it.
-		return tx.Model(&instance_model.QRCommand{}).
-			Where("client_name = ? AND unlink_jid = ? AND unlink_due_at IS NOT NULL", job.ClientName, *job.UnlinkJID).
-			Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)")).Error
+		return acknowledgeQRDeviceUnlinks(tx, job.ClientName, *job.UnlinkJID)
 	})
+}
+
+func acknowledgeQRDeviceUnlinks(tx *gorm.DB, owner, jid string) error {
+	return tx.Model(&instance_model.QRCommand{}).
+		Where("client_name = ? AND unlink_jid = ? AND unlink_due_at IS NOT NULL", owner, jid).
+		Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)")).Error
 }
 
 func (i *instanceRepository) CompleteQRUnlink(ctx context.Context, job *instance_model.QRCommand) error {

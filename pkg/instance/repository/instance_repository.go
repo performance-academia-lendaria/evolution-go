@@ -162,8 +162,21 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason string) error {
 		if reason != "" {
 			updates["disconnect_reason"] = reason
 		}
-		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
-			Where("id = ? AND COALESCE(jid, '') = ?", id, jid).Updates(updates))
+		var instance instance_model.Instance
+		if err := tx.Select("id", "client_name").Where("id = ? AND COALESCE(jid, '') = ?", id, jid).
+			Take(&instance).Error; err != nil {
+			return err
+		}
+		if jid != "" {
+			if err := lockQRDevice(tx, jid); err != nil {
+				return err
+			}
+			if err := acknowledgeQRDeviceUnlinks(tx, instance.ClientName, jid); err != nil {
+				return err
+			}
+		}
+		return updateExistingInstance(tx.Model(&instance).
+			Where("COALESCE(jid, '') = ?", jid).Updates(updates))
 	})
 }
 

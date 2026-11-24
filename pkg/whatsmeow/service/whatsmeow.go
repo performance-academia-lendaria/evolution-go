@@ -147,6 +147,7 @@ type clientRun struct {
 	connectFinished atomic.Bool
 	pairingCommit   atomic.Bool
 	pairingSaved    atomic.Bool
+	pairedJID       atomic.Pointer[string]
 	pairingGate     sync.Mutex
 	pairingWrite    sync.Mutex
 	socket          atomic.Pointer[whatsmeow.Client]
@@ -596,12 +597,19 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			return false
 		}
 		id := cd.Instance.Id
+		if jid := deviceStore.GetJID().String(); jid != "" && jid == cd.Instance.Jid {
+			run.pairedJID.Store(&jid)
+		}
 		deviceStore.Container = confirmedLogoutStore{
 			DeviceContainer: deviceStore.Container,
 			beforeDelete: func(_ context.Context, device *store.Device) error {
-				// The SDK reaches this callback after WhatsApp confirms the
-				// logout, while the exact device ID is still available.
-				return w.instanceRepository.UpdateLoggedOut(id, device.GetJID().String(), "")
+				jid := device.GetJID().String()
+				// The SDK also deletes a new device when pairing fails.
+				// Only an established assignment needs logout confirmation.
+				if saved := run.pairedJID.Load(); saved != nil && *saved == jid {
+					return w.instanceRepository.UpdateLoggedOut(id, jid, "")
+				}
+				return nil
 			},
 		}
 		client = whatsmeow.NewClient(deviceStore, clientLog)
