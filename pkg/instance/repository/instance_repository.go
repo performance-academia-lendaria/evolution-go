@@ -2,6 +2,8 @@ package instance_repository
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -38,7 +40,7 @@ type InstanceRepository interface {
 	GetAllConnectedInstances() ([]*instance_model.Instance, error)
 	GetAllConnectedInstancesByClientName(clientName string) ([]*instance_model.Instance, error)
 	GetAll(clientName string) ([]*instance_model.Instance, error)
-	Delete(ctx context.Context, instanceId string) error
+	Delete(ctx context.Context, instance *instance_model.Instance) error
 	GetAdvancedSettings(instanceId string) (*instance_model.AdvancedSettings, error)
 	UpdateAdvancedSettings(instanceId string, settings *instance_model.AdvancedSettings) error
 }
@@ -239,21 +241,24 @@ func (i *instanceRepository) GetAll(clientName string) ([]*instance_model.Instan
 	return instances, nil
 }
 
-func (i *instanceRepository) Delete(ctx context.Context, instanceId string) error {
-	err := i.withQRInstance(ctx, instanceId, func(tx *gorm.DB) error {
-		return deleteInstance(tx, instanceId)
-	})
-	if err == nil {
-		return nil
+func (i *instanceRepository) Delete(ctx context.Context, instance *instance_model.Instance) error {
+	// Use a separate deterministic command ID for the legacy endpoint. A
+	// durable tombstone prevents an old runtime from writing into a reused ID.
+	commandID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("evolution/legacy-delete/"+instance.Id)).String()
+	sum := sha256.Sum256([]byte(instance.Name))
+	digest := hex.EncodeToString(sum[:])
+	command := QRDelete{
+		InstanceID: instance.Id, OperationID: commandID, ClientName: instance.ClientName,
+		Agent: instance.Name, Fingerprint: digest, Force: true,
 	}
-	// A lost commit acknowledgement can leave the worker alive even though
-	// its row is gone. Check after acquiring the same PostgreSQL lock.
+	_, _, err := i.DeleteQR(ctx, command, nil)
+	if err == nil || errors.Is(err, ErrQRCommandConflict) {
+		return err
+	}
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
-	confirm := i.withQRInstance(readCtx, instanceId, func(tx *gorm.DB) error {
-		return tx.Select("id").Where("id = ?", instanceId).Take(&instance_model.Instance{}).Error
-	})
-	if errors.Is(confirm, gorm.ErrRecordNotFound) {
+	_, confirm := i.ReadQRDelete(readCtx, instance.Id, commandID, instance.ClientName, digest)
+	if confirm == nil {
 		return nil
 	}
 	return err

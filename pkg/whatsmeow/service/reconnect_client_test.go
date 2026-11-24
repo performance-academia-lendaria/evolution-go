@@ -826,3 +826,27 @@ func TestQRRemovalReturnsAfterCommitWhileWorkerDrains(t *testing.T) {
 	unlock := w.lockLifecycle("draining")
 	unlock()
 }
+
+func TestLegacyConnectRefreshesWorkerDuringStoreInitialization(t *testing.T) {
+	readyForReconnectTest(t)
+	cfg := &config.Config{ClientName: "local-host", LogDirectory: t.TempDir()}
+	const id = "initializing"
+	old := &instance_model.Instance{Id: id, ClientName: cfg.ClientName, Webhook: "https://old.invalid"}
+	latest := &instance_model.Instance{Id: id, ClientName: cfg.ClientName, Webhook: "https://new.invalid", Events: "MESSAGE"}
+	w := &whatsmeowService{
+		config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) { return latest, nil }},
+		userInfoCache:      cache.New(time.Minute, time.Minute),
+	}
+	run := &clientRun{ctx: context.Background(), data: &ClientData{Instance: old}}
+	w.starts.Store(id, run)
+	if err := w.UpdateInstanceSettings(id); err == nil {
+		t.Fatal("fixture unexpectedly has a published client")
+	}
+	if err := w.StartInstance(id); err != nil {
+		t.Fatal(err)
+	}
+	if run.data.Instance.Webhook != latest.Webhook || len(run.data.Subscriptions) != 1 {
+		t.Fatalf("pending worker retained stale settings: %+v", run.data)
+	}
+}

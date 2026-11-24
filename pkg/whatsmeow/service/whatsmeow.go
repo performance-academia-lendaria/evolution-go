@@ -2536,9 +2536,6 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string) err
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
 	}
-	if expectedWebhook == "" && w.HasQRWorker(instanceId) {
-		return nil
-	}
 	instance, err := w.instanceRepository.GetInstanceByID(instanceId)
 	if err != nil {
 		return err

@@ -72,6 +72,14 @@ func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string,
 		}
 		return outcome, removed, err
 	})
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		readCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer stop()
+		saved, readErr := i.instanceRepository.ReadQRDelete(readCtx, instanceID, operationID, i.config.ClientName, command.Fingerprint)
+		if readErr == nil {
+			return saved, nil
+		}
+	}
 	return outcome, err
 }
 
