@@ -27,7 +27,7 @@ func TestQRCommandsOnPostgres(t *testing.T) {
 	notLive := func() bool { return false }
 
 	// A failing receipt INSERT must roll back the creation.
-	if err := repo.CreateQR(ctx, requested, fingerprint+"a"); err == nil {
+	if err := repo.CreateQR(ctx, requested, fingerprint+"a", false); err == nil {
 		t.Fatal("invalid receipt unexpectedly committed")
 	}
 	if _, err := repo.GetInstanceByID(id); !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -37,7 +37,7 @@ func TestQRCommandsOnPostgres(t *testing.T) {
 	// The callers use different pool connections and lose the first response.
 	results := make(chan error, 2)
 	for range 2 {
-		go func() { results <- repo.CreateQR(ctx, requested, fingerprint) }()
+		go func() { results <- repo.CreateQR(ctx, requested, fingerprint, false) }()
 	}
 	for range 2 {
 		if err := <-results; err != nil {
@@ -49,7 +49,7 @@ func TestQRCommandsOnPostgres(t *testing.T) {
 		Where("instance_id = ?", id).Count(&count).Error; err != nil || count != 1 {
 		t.Fatalf("concurrent creates produced %d receipts: %v", count, err)
 	}
-	if err := repo.CreateQR(ctx, requested, strings.Repeat("b", 64)); !errors.Is(err, ErrQRCommandConflict) {
+	if err := repo.CreateQR(ctx, requested, strings.Repeat("b", 64), false); !errors.Is(err, ErrQRCommandConflict) {
 		t.Fatalf("changed request did not conflict: %v", err)
 	}
 
@@ -91,7 +91,7 @@ func TestQRCommandsOnPostgres(t *testing.T) {
 	if outcome, err := peer.ReadQRDelete(ctx, id, removal.OperationID, requested.ClientName); err != nil || outcome != QRDeleted {
 		t.Fatalf("deleted receipt did not survive restart: %q %v", outcome, err)
 	}
-	if err := peer.CreateQR(ctx, requested, fingerprint); !errors.Is(err, ErrQRInstanceRetired) {
+	if err := peer.CreateQR(ctx, requested, fingerprint, false); !errors.Is(err, ErrQRInstanceRetired) {
 		t.Fatalf("delayed create revived the old UUID: %v", err)
 	}
 	if _, err := peer.Create(requested); !errors.Is(err, ErrQRInstanceRetired) {
@@ -113,7 +113,37 @@ func TestQRDeletionCanRetireAnAbsentUUID(t *testing.T) {
 	if err != nil || outcome != QRAbsent {
 		t.Fatalf("initial absence must be durable: %q %v", outcome, err)
 	}
-	if err := repo.CreateQR(ctx, instance_model.Instance{Id: id, Name: agent, Token: agent, ClientName: command.ClientName}, fingerprint); !errors.Is(err, ErrQRInstanceRetired) {
+	if err := repo.CreateQR(ctx, instance_model.Instance{Id: id, Name: agent, Token: agent, ClientName: command.ClientName}, fingerprint, false); !errors.Is(err, ErrQRInstanceRetired) {
 		t.Fatalf("old create reached the producer after confirmed removal: %v", err)
+	}
+}
+
+func TestQRCreateSerializesTheNameAcrossDifferentIDs(t *testing.T) {
+	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	ctx := context.Background()
+	name := uuid.NewString()
+	fingerprint := strings.Repeat("a", 64)
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			request := instance_model.Instance{
+				Id: uuid.NewString(), Name: name, Token: uuid.NewString(), ClientName: "synthetic-host",
+			}
+			results <- repo.CreateQR(ctx, request, fingerprint, false)
+		}()
+	}
+	successes, conflicts := 0, 0
+	for range 2 {
+		err := <-results
+		if err == nil {
+			successes++
+		} else if errors.Is(err, ErrQRCommandConflict) {
+			conflicts++
+		} else {
+			t.Fatal(err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("concurrent same-name commands: %d created, %d conflicts", successes, conflicts)
 	}
 }

@@ -53,6 +53,8 @@ import (
 
 type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
+	StartStoredClient(clientData *ClientData) error
+	HasQRWorker(instanceID string) bool
 	ConnectOnStartup(clientName string)
 	StartInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
@@ -141,6 +143,8 @@ type MyClient struct {
 // clientRun is published before asynchronous store/connection initialization.
 type clientRun struct {
 	qrEnding atomic.Bool
+	writes   sync.RWMutex
+	retired  bool
 	dataMu   sync.Mutex
 	data     *ClientData
 	ctx      context.Context
@@ -159,10 +163,23 @@ func (mycli *MyClient) persistMessageAsync(message message_model.Message) {
 	}
 
 	go func() {
-		if err := mycli.messageRepository.InsertMessage(message); err != nil {
+		if err := mycli.writeInstanceData(func() error {
+			return mycli.messageRepository.InsertMessage(message)
+		}); err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to persist message %s: %v", mycli.userID, message.MessageID, err)
 		}
 	}()
+}
+
+func (mycli *MyClient) writeInstanceData(write func() error) error {
+	if mycli.run != nil {
+		mycli.run.writes.RLock()
+		defer mycli.run.writes.RUnlock()
+		if mycli.run.retired {
+			return nil
+		}
+	}
+	return write()
 }
 
 type ClientData struct {
@@ -374,6 +391,27 @@ func (w *whatsmeowService) StartClient(cd *ClientData) {
 	unlock := w.lockLifecycle(cd.Instance.Id)
 	defer unlock()
 	w.startClient(cd)
+}
+
+func (w *whatsmeowService) HasQRWorker(id string) bool {
+	value, found := w.starts.Load(id)
+	if !found {
+		return false
+	}
+	run := value.(*clientRun)
+	return run.ctx.Err() == nil && !run.qrEnding.Load()
+}
+
+func (w *whatsmeowService) StartStoredClient(cd *ClientData) error {
+	unlock := w.lockLifecycle(cd.Instance.Id)
+	defer unlock()
+	instance, err := w.instanceRepository.GetInstanceByID(cd.Instance.Id)
+	if err != nil {
+		return err
+	}
+	cd.Instance = instance
+	w.startClient(cd)
+	return nil
 }
 
 func (w *whatsmeowService) startClient(cd *ClientData) {
@@ -2154,7 +2192,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			PredefinedId: fmt.Sprintf("%d", evt.Action.PredefinedID),
 		}
 
-		err := mycli.labelRepository.UpsertLabel(label)
+		err := mycli.writeInstanceData(func() error {
+			return mycli.labelRepository.UpsertLabel(label)
+		})
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to upsert label: %v", mycli.userID, err)
 		}
@@ -2506,6 +2546,13 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string) err
 		if instance.Webhook != expectedWebhook {
 			return instance_repository.ErrInstanceWebhookConflict
 		}
+	}
+
+	if expectedWebhook != "" && instance.Qrcode != "" && !w.HasQRWorker(instanceId) {
+		if err := w.instanceRepository.UpdateQrcode(instanceId, ""); err != nil {
+			return err
+		}
+		instance.Qrcode = ""
 	}
 
 	if instance.Proxy == "" && w.config.ProxyHost != "" && w.config.ProxyPort != "" && w.config.ProxyUsername != "" && w.config.ProxyPassword != "" {
@@ -2880,19 +2927,28 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 	defer unlock()
 
 	isLive := func() bool {
+		if w.HasQRWorker(id) {
+			return true
+		}
 		current := w.runtimeClient(id)
-		if current != nil && current.WAClient != nil {
-			return current.WAClient.IsLoggedIn() || current.WAClient.IsConnected()
-		}
-		running, exists := w.starts.Load(id)
-		if !exists {
-			return false
-		}
-		run := running.(*clientRun)
-		return run.ctx.Err() == nil && !run.qrEnding.Load()
+		return current != nil && current.WAClient != nil &&
+			(current.WAClient.IsLoggedIn() || current.WAClient.IsConnected())
+	}
+	value, hasRun := w.starts.Load(id)
+	var run *clientRun
+	if hasRun {
+		run = value.(*clientRun)
+		run.writes.Lock()
 	}
 	outcome, removed, err := commit(isLive)
-	if err != nil || (outcome != instance_repository.QRDeleted && outcome != instance_repository.QRAbsent) {
+	retired := err == nil && (outcome == instance_repository.QRDeleted || outcome == instance_repository.QRAbsent)
+	if run != nil {
+		if retired {
+			run.retired = true
+		}
+		run.writes.Unlock()
+	}
+	if !retired {
 		return err
 	}
 	// Once the receipt is committed the deleted ID can never be recreated.

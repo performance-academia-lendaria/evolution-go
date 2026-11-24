@@ -651,3 +651,22 @@ func TestSharedStartPreservesGlobalProxyFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestQRRemovalProtectsAPublishedWorkerBeforeSocketConnects(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := &clientRun{ctx: ctx}
+	service := &whatsmeowService{myClientPointer: map[string]*MyClient{
+		"instance": {run: run, WAClient: whatsmeow.NewClient(&store.Device{}, nil)},
+	}}
+	service.starts.Store("instance", run)
+	err := service.RemoveQRInstance(ctx, "instance", false, func(isLive func() bool) (string, *instance_model.Instance, error) {
+		if !isLive() {
+			t.Fatal("published worker lost its protection before the socket connected")
+		}
+		return instance_repository.QRKept, nil, nil
+	})
+	if err != nil || run.retired {
+		t.Fatalf("protected worker was retired: %v", err)
+	}
+}

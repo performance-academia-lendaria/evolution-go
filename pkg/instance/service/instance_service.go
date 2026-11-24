@@ -217,12 +217,6 @@ func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) 
 	if err != nil {
 		return nil, err
 	}
-	findInstance, _ := i.instanceRepository.GetInstanceByName(data.Name)
-
-	if findInstance != nil {
-		return nil, fmt.Errorf("instance already exists")
-	}
-
 	return i.instanceRepository.Create(instance)
 }
 
@@ -325,7 +319,9 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 			}
 		}
 
-		i.whatsmeowService.StartClient(clientData)
+		if err := i.whatsmeowService.StartStoredClient(clientData); err != nil {
+			return nil, "", "", err
+		}
 	} else {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance already running, settings updated without restarting client", instance.Id)
 	}
@@ -615,8 +611,8 @@ func (i instances) GetAll() ([]*instance_model.Instance, error) {
 		}
 
 		instance.Proxy = ""
+		i.hideExpiredQR(instance)
 	}
-
 	return instances, nil
 }
 
@@ -635,7 +631,15 @@ func (i instances) Info(instanceId string) (*instance_model.Instance, error) {
 
 	instance.Proxy = ""
 
+	i.hideExpiredQR(instance)
 	return instance, nil
+}
+
+func (i instances) hideExpiredQR(instance *instance_model.Instance) {
+	if instance.Qrcode != "" && instance.ClientName == i.config.ClientName &&
+		!i.whatsmeowService.HasQRWorker(instance.Id) {
+		instance.Qrcode = ""
+	}
 }
 
 func (i instances) Delete(id string) error {

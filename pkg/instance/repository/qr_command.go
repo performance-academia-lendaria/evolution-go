@@ -48,6 +48,10 @@ func (i *instanceRepository) withQRInstance(ctx context.Context, id string, run 
 	})
 }
 
+func lockInstanceName(tx *gorm.DB, name string) error {
+	return tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 1493269))", name).Error
+}
+
 func qrReceipt(tx *gorm.DB, id, action, command string) (instance_model.QRCommand, error) {
 	var receipt instance_model.QRCommand
 	err := tx.Where("instance_id = ? AND action = ? AND operation_id = ?", id, action, command).First(&receipt).Error
@@ -66,7 +70,7 @@ func checkQRRetirement(tx *gorm.DB, id string) error {
 	return ErrQRInstanceRetired
 }
 
-func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_model.Instance, fingerprint string) error {
+func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_model.Instance, fingerprint string, useHostProxy bool) error {
 	return i.withQRInstance(ctx, requested.Id, func(tx *gorm.DB) error {
 		if err := checkQRRetirement(tx, requested.Id); err != nil {
 			return err
@@ -96,13 +100,16 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 			// Adopt an exact legacy creation that completed before the coordinated
 			// retry. Keep its live session fields and compare the creation inputs.
 			if current.ClientName != requested.ClientName || current.Name != requested.Name || current.Token != requested.Token ||
-				current.Proxy != requested.Proxy || current.AlwaysOnline != requested.AlwaysOnline ||
+				(!useHostProxy && current.Proxy != requested.Proxy) || current.AlwaysOnline != requested.AlwaysOnline ||
 				current.RejectCall != requested.RejectCall || current.MsgRejectCall != requested.MsgRejectCall ||
 				current.ReadMessages != requested.ReadMessages || current.IgnoreGroups != requested.IgnoreGroups ||
 				current.IgnoreStatus != requested.IgnoreStatus {
 				return ErrQRCommandConflict
 			}
 		} else {
+			if err := lockInstanceName(tx, requested.Name); err != nil {
+				return err
+			}
 			var duplicate instance_model.Instance
 			err := tx.Where("name = ? OR token = ?", requested.Name, requested.Token).Take(&duplicate).Error
 			if err == nil {
@@ -155,7 +162,7 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 			if current.ClientName != command.ClientName || current.Name != command.Agent {
 				return ErrQRCommandConflict
 			}
-			if command.Cancel || (!command.Force && (current.Connected || current.Qrcode != "" || isLive())) {
+			if command.Cancel || (!command.Force && (current.Connected || isLive())) {
 				outcome = QRKept
 			} else {
 				if err := deleteInstance(tx, command.InstanceID); err != nil {

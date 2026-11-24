@@ -18,7 +18,7 @@ import (
 )
 
 type InstanceRepository interface {
-	CreateQR(context.Context, instance_model.Instance, string) error
+	CreateQR(context.Context, instance_model.Instance, string, bool) error
 	DeleteQR(context.Context, QRDelete, func() bool) (string, *instance_model.Instance, error)
 	ReadQRDelete(context.Context, string, string, string) (string, error)
 	Create(instance instance_model.Instance) (*instance_model.Instance, error)
@@ -50,16 +50,18 @@ type instanceRepository struct {
 }
 
 func (i *instanceRepository) Create(instance instance_model.Instance) (*instance_model.Instance, error) {
-	var err error
-	if instance.Id == "" {
-		err = i.db.Create(&instance).Error
-	} else {
-		id, parseErr := uuid.Parse(instance.Id)
-		if parseErr != nil {
-			return nil, parseErr
+	explicitID := instance.Id != ""
+	if explicitID {
+		id, err := uuid.Parse(instance.Id)
+		if err != nil {
+			return nil, err
 		}
 		instance.Id = id.String()
-		err = i.withQRInstance(context.Background(), instance.Id, func(tx *gorm.DB) error {
+	} else {
+		instance.Id = uuid.NewString()
+	}
+	err := i.withQRInstance(context.Background(), instance.Id, func(tx *gorm.DB) error {
+		if explicitID {
 			if err := checkQRRetirement(tx, instance.Id); err != nil {
 				return err
 			}
@@ -69,9 +71,19 @@ func (i *instanceRepository) Create(instance instance_model.Instance) (*instance
 				}
 				return ErrQRCommandConflict
 			}
-			return tx.Create(&instance).Error
-		})
-	}
+		}
+		if err := lockInstanceName(tx, instance.Name); err != nil {
+			return err
+		}
+		var existing instance_model.Instance
+		if err := tx.Where("name = ?", instance.Name).Take(&existing).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("instance already exists")
+		}
+		return tx.Create(&instance).Error
+	})
 	if err != nil {
 		return nil, err
 	}

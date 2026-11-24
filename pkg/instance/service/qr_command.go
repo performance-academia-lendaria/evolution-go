@@ -32,7 +32,7 @@ func (i instances) CreateQR(ctx context.Context, data *CreateStruct) error {
 		return err
 	}
 	digest := sha256.Sum256(body)
-	return i.instanceRepository.CreateQR(ctx, instance, hex.EncodeToString(digest[:]))
+	return i.instanceRepository.CreateQR(ctx, instance, hex.EncodeToString(digest[:]), data.Proxy == nil)
 }
 
 func (i instances) ReadQRDelete(ctx context.Context, instanceID, operationID string) (string, error) {
