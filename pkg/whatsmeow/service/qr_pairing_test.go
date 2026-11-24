@@ -3,6 +3,7 @@ package whatsmeow_service
 import (
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/passkey/ceremony"
+	"github.com/lib/pq"
 	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
@@ -255,6 +257,44 @@ func TestFirstPairingSaveReleasesItsMarkerWhenItNeverInvokesTheWrite(t *testing.
 	device.ID = &jid
 	if err := save(ctx, device); !errors.Is(err, lookup.err) || repo.checkpoint != nil {
 		t.Fatalf("the unused write marker was not released: %v", err)
+	}
+}
+
+func TestFirstPairingSaveDistinguishesAWriteRejectionFromAnUncertainResult(t *testing.T) {
+	for _, scenario := range []struct {
+		name      string
+		err       error
+		keepProof bool
+	}{
+		{"postgres-rejected-the-statement", &pq.Error{Code: "42501", Message: "permission denied"}, false},
+		{"connection-lost-during-write", io.ErrUnexpectedEOF, true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := &config.Config{ClientName: "host", LogDirectory: t.TempDir()}
+			repo := &pairingTestRepository{}
+			w := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
+			run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
+			jid := types.JID{User: "15551234567", Device: 42, Server: types.DefaultUserServer}
+			if !w.reserveQRPairing(run, "fixture", cfg.ClientName, "", jid) {
+				t.Fatal("could not reserve pairing")
+			}
+			devices, err := sqlstore.New(ctx, "sqlite", pairingRestartStore(t.TempDir(), "auth.db"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer devices.Close()
+			device := devices.NewDevice()
+			device.ID = &jid
+			save := w.guardFirstQRDeviceSave(run, "fixture", cfg.ClientName, devices,
+				func(context.Context, *store.Device) error { return scenario.err })
+			if err := save(ctx, device); !errors.Is(err, scenario.err) {
+				t.Fatalf("unexpected result from the first credential save: %v", err)
+			}
+			if (repo.checkpoint != nil) != scenario.keepProof {
+				t.Fatal("the reservation did not reflect the known outcome of the write")
+			}
+		})
 	}
 }
 

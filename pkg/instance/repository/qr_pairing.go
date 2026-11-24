@@ -52,8 +52,8 @@ func (i *instanceRepository) BeginQRPairingCredential(ctx context.Context, id, o
 	})
 }
 
-// The caller has not invoked the auth store write. A stale caller cannot
-// clear a different attempt or a credential that has since been verified.
+// The caller proved the auth store write did not happen. A stale caller
+// cannot clear a different attempt or a credential verified in the meantime.
 func (i *instanceRepository) ReleaseUnwrittenQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()

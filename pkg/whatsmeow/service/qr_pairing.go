@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +17,8 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/gorm"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type qrPairingDeviceStore interface {
@@ -95,9 +98,27 @@ func deviceFingerprint(device *store.Device) string {
 	return hex.EncodeToString(hash[:])
 }
 
+// The SDK performs a single credential upsert. These server responses
+// reject that statement, unlike a dropped connection or client deadline.
+func credentialWriteRejected(err error) bool {
+	var postgresError interface{ SQLState() string }
+	if errors.As(err, &postgresError) {
+		state := postgresError.SQLState()
+		return state == "25006" || strings.HasPrefix(state, "23") || strings.HasPrefix(state, "42")
+	}
+	var sqliteError *sqlite.Error
+	if errors.As(err, &sqliteError) {
+		switch sqliteError.Code() & 0xff {
+		case sqlite3.SQLITE_AUTH, sqlite3.SQLITE_PERM, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_READONLY:
+			return true
+		}
+	}
+	return false
+}
+
 func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner string, devices qrPairingDeviceStore, put func(context.Context, *store.Device) error) func(context.Context, *store.Device) error {
 	saved := false // Protected by pairingWrite.
-	writeInvoked := false
+	writeMayHaveCommitted := false
 	return func(ctx context.Context, device *store.Device) error {
 		run.pairingWrite.Lock()
 		defer run.pairingWrite.Unlock()
@@ -130,7 +151,7 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 			return ErrQRPairingPending
 		}
 		defer func() {
-			if !writeInvoked {
+			if !writeMayHaveCommitted {
 				err := w.instanceRepository.ReleaseUnwrittenQRPairingCredential(context.WithoutCancel(saveCtx), id, owner, pending.jid, pending.attemptID, fingerprint)
 				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 					w.loggerWrapper.GetLogger(id).LogWarn("[%s] Could not release the pairing before the credential write", id)
@@ -152,8 +173,14 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 				if existing != nil {
 					return false, instance_repository.ErrQRPairingCredentialUncertain
 				}
-				writeInvoked = true
+				if err := writeCtx.Err(); err != nil {
+					return false, err
+				}
+				writeMayHaveCommitted = true
 				if err := put(writeCtx, device); err != nil {
+					if credentialWriteRejected(err) {
+						writeMayHaveCommitted = false
+					}
 					return false, err
 				}
 				persisted, err := devices.GetDevice(writeCtx, jid)
