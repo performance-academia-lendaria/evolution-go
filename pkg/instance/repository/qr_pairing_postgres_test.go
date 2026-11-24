@@ -11,19 +11,24 @@ import (
 	"gorm.io/gorm"
 )
 
+func credentialSaved(context.Context) (bool, error) { return true, nil }
+
 func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 	ctx := context.Background()
 	db := newQRPostgresTestDB(t)
 	repo := NewInstanceRepository(db)
-	id, owner := uuid.NewString(), uuid.NewString()
+	id, owner, attempt := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	jid := owner + ":42@s.whatsapp.net"
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner, Qrcode: "original"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, "other-host", "", jid); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repo.ReserveQRPairing(ctx, id, "other-host", "", jid, attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("foreign host reserved pairing: %v", err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid); err != nil {
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid, attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid, attempt, credentialSaved); err != nil {
 		t.Fatal(err)
 	}
 
@@ -40,7 +45,7 @@ func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 		pending.PendingPairingJID == nil || *pending.PendingPairingJID != jid {
 		t.Fatalf("checkpoint did not survive restart or was prematurely confirmed: %v", err)
 	}
-	if err := restarted.UpdatePairing(ctx, id, "different"); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := restarted.UpdatePairing(ctx, id, "different", attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("another device confirmed this pairing: %v", err)
 	}
 	alias := uuid.NewString()
@@ -71,32 +76,38 @@ func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 func TestQRPairingConfirmationIsAtomicAndCanBeRetriedAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	db := newQRPostgresTestDB(t)
-	id, owner, jid := uuid.NewString(), "test-host", uuid.NewString()
+	id, owner, jid, attempt := uuid.NewString(), "test-host", uuid.NewString(), uuid.NewString()
 	repo := NewInstanceRepository(db)
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid); err != nil {
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid, attempt); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ReleaseQRPairing(ctx, id, owner, jid+"-different"); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid+"-different", attempt, credentialSaved); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("another device cleared the pending assignment: %v", err)
 	}
-	if err := repo.UpdatePairing(ctx, id, jid); err != nil {
+	if err := repo.UpdatePairing(ctx, id, jid, attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("an unstarted credential was marked connected: %v", err)
+	}
+	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid, attempt, credentialSaved); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdatePairing(ctx, id, jid, attempt); err != nil {
 		t.Fatal(err)
 	}
 	restarted := NewInstanceRepository(db.Session(&gorm.Session{NewDB: true}))
-	if err := restarted.UpdatePairing(ctx, id, jid); err != nil {
+	if err := restarted.UpdatePairing(ctx, id, jid, attempt); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := restarted.GetInstanceByID(id)
-	if err != nil || saved.Jid != jid || !saved.Connected || saved.PendingPairingJID != nil {
+	if err != nil || saved.Jid != jid || !saved.Connected || saved.PendingPairingJID != nil || saved.PendingPairingCheckpoint != nil {
 		t.Fatalf("confirmed device was not promoted atomically: %v", err)
 	}
 	if err := restarted.UpdateLoggedOut(id, jid, "confirmed logout"); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.UpdatePairing(ctx, id, jid); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := restarted.UpdatePairing(ctx, id, jid, attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("stale event revived a revoked pairing: %v", err)
 	}
 }
@@ -105,19 +116,136 @@ func TestLegacyQRPairingClaimsUnownedInstanceWithExactPreviousJID(t *testing.T) 
 	ctx := context.Background()
 	repo := NewInstanceRepository(newQRPostgresTestDB(t))
 	id, owner, previous, replacement := uuid.NewString(), "owner", uuid.NewString(), uuid.NewString()
+	attempt := uuid.NewString()
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, Jid: previous}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, owner, "", replacement); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", replacement, attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("pairing disregarded the current device assignment: %v", err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, owner, previous, replacement); err != nil {
+	if err := repo.ReserveQRPairing(ctx, id, owner, previous, replacement, attempt); err != nil {
 		t.Fatalf("legacy instance could not replace the missing device: %v", err)
 	}
-	if err := repo.ReleaseQRPairing(ctx, id, owner, replacement); err != nil {
+	if err := repo.ResolveQRPairingReservation(ctx, id, owner, replacement, attempt, func(context.Context) (bool, error) {
+		return false, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, "other-host", "", replacement); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repo.ReserveQRPairing(ctx, id, "other-host", "", replacement, uuid.NewString()); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("another host could take over a claimed legacy instance: %v", err)
+	}
+}
+
+func TestAbandonedPairingDoesNotAllowAnOldCredentialWriterOnPostgres(t *testing.T) {
+	ctx := context.Background()
+	db := newQRPostgresTestDB(t)
+	repo := NewInstanceRepository(db)
+	id, owner, jid, oldAttempt := uuid.NewString(), "owner", uuid.NewString(), uuid.NewString()
+	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid, oldAttempt); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewInstanceRepository(db.Session(&gorm.Session{NewDB: true}))
+	authUnavailable := errors.New("auth store unavailable")
+	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context) (bool, error) {
+		return false, authUnavailable
+	}); !errors.Is(err, authUnavailable) {
+		t.Fatalf("a failed lookup lost its error: %v", err)
+	}
+	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context) (bool, error) {
+		return false, nil
+	}); err != nil {
+		t.Fatalf("the restarted service could not release the abandoned reservation: %v", err)
+	}
+	newAttempt := uuid.NewString()
+	if err := restarted.ReserveQRPairing(ctx, id, owner, "", jid, newAttempt); err != nil {
+		t.Fatalf("the same companion could not start a new attempt: %v", err)
+	}
+	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context) (bool, error) {
+		t.Error("stale generation reached the credential store")
+		return true, nil
+	}); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("stale generation could write the credential: %v", err)
+	}
+	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, newAttempt, credentialSaved); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, newAttempt, func(context.Context) (bool, error) {
+		t.Error("lookup must not clear a checkpoint that can reach WhatsApp")
+		return false, nil
+	}); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("authorized pairing was treated as abandoned: %v", err)
+	}
+}
+
+func TestForceDeletionSerializesWithFirstCredentialSaveOnPostgres(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		name := "before-confirmation-allowed"
+		if saved {
+			name = "after-confirmation-allowed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			repo := NewInstanceRepository(newQRPostgresTestDB(t))
+			id, owner, jid, attempt := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+			if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner}); err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.ReserveQRPairing(ctx, id, owner, "", jid, attempt); err != nil {
+				t.Fatal(err)
+			}
+			entered, proceed := make(chan struct{}), make(chan struct{})
+			results := make(chan error, 1)
+			writeError := errors.New("first credential save interrupted")
+			go func() {
+				results <- repo.ResolveQRPairingReservation(ctx, id, owner, jid, attempt, func(writeCtx context.Context) (bool, error) {
+					close(entered)
+					select {
+					case <-proceed:
+					case <-writeCtx.Done():
+						return false, writeCtx.Err()
+					}
+					if !saved {
+						return false, writeError
+					}
+					return true, nil
+				})
+			}()
+			select {
+			case <-entered:
+			case err := <-results:
+				t.Fatalf("could not enter authenticated write: %v", err)
+			case <-time.After(time.Second):
+				t.Fatal("timed out entering credential write")
+			}
+			force := make(chan error, 1)
+			go func() {
+				command := QRDelete{InstanceID: id, OperationID: uuid.NewString(), ClientName: owner, Agent: id, Force: true, Fingerprint: "fixture"}
+				_, _, err := repo.DeleteQR(ctx, command, nil)
+				force <- err
+			}()
+			select {
+			case err := <-force:
+				close(proceed)
+				t.Fatalf("force deleted the instance during the credential write: %v", err)
+			case <-time.After(30 * time.Millisecond):
+				close(proceed)
+			}
+			if err := <-results; saved && err != nil || !saved && !errors.Is(err, writeError) {
+				t.Fatalf("unexpected first save outcome: %v", err)
+			}
+			if err := <-force; err != nil {
+				t.Fatal(err)
+			}
+			job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().UTC().Add(time.Second))
+			if err != nil || job == nil || job.UnlinkJID == nil || *job.UnlinkJID != jid {
+				t.Fatalf("force deletion lost its cleanup obligation: %v", err)
+			}
+			if (job.UnlinkCompletedAt == nil) != saved {
+				t.Fatal("the deletion receipt did not distinguish local cleanup from possible remote pairing")
+			}
+		})
 	}
 }

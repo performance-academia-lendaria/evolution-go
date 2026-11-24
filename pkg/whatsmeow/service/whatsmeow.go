@@ -140,8 +140,6 @@ type MyClient struct {
 	loggerWrapper      *logger_wrapper.LoggerManager
 	qrcodeCount        int
 	passkeyCeremony    *ceremony.Store
-	qrPairingStore     qrPairingDeviceStore
-	qrPairingOwner     string
 }
 
 // clientRun is published before asynchronous store/connection initialization.
@@ -151,7 +149,7 @@ type clientRun struct {
 	pairingCommit   atomic.Bool
 	pairingSaved    atomic.Bool
 	pairedJID       atomic.Pointer[string]
-	pendingPairing  atomic.Pointer[string]
+	pendingPairing  atomic.Pointer[pendingQRPairing]
 	pairingRetry    atomic.Bool
 	connectedRetry  atomic.Bool
 	pairingGate     sync.Mutex
@@ -510,6 +508,7 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 			}
 			cd.Instance.Jid = latest.Jid
 			cd.Instance.PendingPairingJID = latest.PendingPairingJID
+			cd.Instance.PendingPairingCheckpoint = latest.PendingPairingCheckpoint
 		}
 	}
 	go w.runClient(cd, run)
@@ -548,15 +547,20 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	}
 
 	if cd.Instance.PendingPairingJID != nil {
-		deviceStore, err = loadQRPairingDevice(clientCtx, cd.Instance, w.config.ClientName, container)
+		deviceStore, err = loadQRPairingDevice(clientCtx, w.instanceRepository, cd.Instance, w.config.ClientName, container)
 		if err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Could not recover pending device pairing: %v", cd.Instance.Id, err)
 			return
 		}
-		run.pendingPairing.Store(cd.Instance.PendingPairingJID)
-		// Delete calls on a recovered device follow a remote revocation or a
-		// confirmed logout. This worker is not running a new pairing ceremony.
-		run.pairingWriteJID = *cd.Instance.PendingPairingJID
+		if deviceStore != nil {
+			pending := &pendingQRPairing{jid: *cd.Instance.PendingPairingJID}
+			if checkpoint := cd.Instance.PendingPairingCheckpoint; checkpoint != nil {
+				pending.attemptID = checkpoint.AttemptID
+			}
+			run.pendingPairing.Store(pending)
+			// This worker loaded a credential instead of starting a ceremony.
+			run.pairingWriteJID = pending.jid
+		}
 	} else if cd.Instance.Jid != "" {
 		jid, _ := utils.ParseJID(cd.Instance.Jid)
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Jid found. Getting device store for jid: %s", cd.Instance.Id, jid)
@@ -620,15 +624,19 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		if jid := deviceStore.GetJID().String(); jid != "" && jid == cd.Instance.Jid {
 			run.pairedJID.Store(&jid)
 		}
-		deviceStore.Container = confirmedLogoutStore{
+		owner := w.config.ClientName
+		containerGuard := confirmedLogoutStore{
 			DeviceContainer: deviceStore.Container,
 			beforeDelete: func(_ context.Context, device *store.Device) error {
 				return w.recordClientLogout(run, id, device.GetJID().String())
 			},
 		}
+		if deviceStore.GetJID().IsEmpty() {
+			containerGuard.putDevice = w.guardFirstQRDeviceSave(run, id, owner, deviceStore.Container.PutDevice)
+		}
+		deviceStore.Container = containerGuard
 		client = whatsmeow.NewClient(deviceStore, clientLog)
 		client.BackgroundEventCtx = clientCtx
-		owner := w.config.ClientName
 		client.PrePairCallback = func(jid types.JID, _, _ string) bool {
 			if staleJID != "" {
 				ctx, cancel := context.WithTimeout(clientCtx, 2*time.Second)
@@ -720,8 +728,6 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			loggerWrapper:      w.loggerWrapper,
 			qrcodeCount:        0,
 			passkeyCeremony:    w.passkeyCeremony,
-			qrPairingStore:     container,
-			qrPairingOwner:     owner,
 		}
 
 		mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
@@ -1163,10 +1169,10 @@ func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 		jid := confirmedJID
 		if jid == "" {
 			if pending := mycli.pendingQRPairing(); pending != nil {
-				if !authenticated || !mycli.confirmQRPairing(*pending, rawEvt) {
+				if !authenticated || !mycli.confirmQRPairing(pending.jid, rawEvt) {
 					return
 				}
-				jid, confirmedJID = *pending, *pending
+				jid, confirmedJID = pending.jid, pending.jid
 			} else {
 				jid = mycli.WAClient.Store.GetJID().String()
 			}

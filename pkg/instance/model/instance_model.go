@@ -39,9 +39,16 @@ type Instance struct {
 }
 
 type QRPairingCheckpoint struct {
-	AttemptID       string `json:"attempt_id"`
-	CredentialSaved bool   `json:"credential_saved"`
+	AttemptID string         `json:"attempt_id"`
+	Phase     QRPairingPhase `json:"phase"`
 }
+
+type QRPairingPhase string
+
+const (
+	QRPairingReserved   QRPairingPhase = "reserved"
+	QRPairingCanConfirm QRPairingPhase = "can_confirm"
+)
 
 // AdvancedSettings representa as configurações avançadas de uma instância
 type AdvancedSettings struct {

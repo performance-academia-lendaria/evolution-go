@@ -318,6 +318,12 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 				receipt.UnlinkProxy = &removed.Proxy
 			}
 			receipt.UnlinkDueAt = &now
+			if checkpoint := removed.PendingPairingCheckpoint; removed.PendingPairingJID != nil &&
+				checkpoint != nil && checkpoint.AttemptID != "" && checkpoint.Phase == instance_model.QRPairingReserved {
+				// The instance lock excludes any credential save that could
+				// authorize remote confirmation. Only local cleanup remains.
+				receipt.UnlinkCompletedAt = &now
+			}
 		}
 		if err := tx.Create(&receipt).Error; err != nil {
 			return err

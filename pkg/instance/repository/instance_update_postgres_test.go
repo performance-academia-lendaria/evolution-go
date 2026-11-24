@@ -96,10 +96,14 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	jid := "synthetic-" + id
-	if err := repository.ReserveQRPairing(context.Background(), id, stale.ClientName, "", jid); err != nil {
+	attempt := uuid.NewString()
+	if err := repository.ReserveQRPairing(context.Background(), id, stale.ClientName, "", jid, attempt); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.UpdatePairing(context.Background(), id, jid); err != nil {
+	if err := repository.ResolveQRPairingReservation(context.Background(), id, stale.ClientName, jid, attempt, credentialSaved); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.UpdatePairing(context.Background(), id, jid, attempt); err != nil {
 		t.Fatal(err)
 	}
 	current, err = repository.GetInstanceByID(id)
@@ -112,7 +116,7 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if _, err := repository.Create(*current); !errors.Is(err, ErrQRInstanceRetired) {
 		t.Fatalf("legacy deletion allowed a previous runtime's UUID to be reused: %v", err)
 	}
-	if err := repository.UpdatePairing(context.Background(), id, "late-jid"); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repository.UpdatePairing(context.Background(), id, "late-jid", attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("a stale update must not reinsert the deleted instance: %v", err)
 	}
 }

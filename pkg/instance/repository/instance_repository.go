@@ -39,9 +39,9 @@ type InstanceRepository interface {
 	UpdateDisconnected(id string, clearEvents bool) error
 	UpdateLoggedOut(id, jid, reason string) error
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
-	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid string) error
-	ReleaseQRPairing(ctx context.Context, id, owner, jid string) error
-	UpdatePairing(ctx context.Context, id, jid string) error
+	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
+	ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context) (bool, error)) error
+	UpdatePairing(ctx context.Context, id, jid, attemptID string) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error
 	UpdateProxy(userId string, proxy string) error
@@ -159,7 +159,9 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
-		updates := map[string]any{"connected": false, "jid": "", "qrcode": "", "pending_pairing_jid": nil}
+		updates := map[string]any{
+			"connected": false, "jid": "", "qrcode": "", "pending_pairing_jid": nil, "pending_pairing_checkpoint": nil,
+		}
 		if reason != "" {
 			updates["disconnect_reason"] = reason
 		}

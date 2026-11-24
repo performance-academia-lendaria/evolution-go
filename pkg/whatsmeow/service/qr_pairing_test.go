@@ -26,27 +26,41 @@ type pairingTestRepository struct {
 	instance_repository.InstanceRepository
 	reservationError error
 	reserved         *string
+	checkpoint       *instance_model.QRPairingCheckpoint
 	confirmed        int
 }
 
-func (r *pairingTestRepository) ReserveQRPairing(_ context.Context, _, _, _, jid string) error {
+func (r *pairingTestRepository) ReserveQRPairing(_ context.Context, _, _, _, jid, attempt string) error {
 	if r.reservationError != nil {
 		return r.reservationError
 	}
 	r.reserved = &jid
+	r.checkpoint = &instance_model.QRPairingCheckpoint{AttemptID: attempt, Phase: instance_model.QRPairingReserved}
 	return nil
 }
 
-func (r *pairingTestRepository) ReleaseQRPairing(_ context.Context, _, _, jid string) error {
+func (r *pairingTestRepository) ResolveQRPairingReservation(ctx context.Context, _, _, jid, attempt string, check func(context.Context) (bool, error)) error {
+	if r.reserved == nil || *r.reserved != jid || r.checkpoint == nil || r.checkpoint.AttemptID != attempt ||
+		r.checkpoint.Phase != instance_model.QRPairingReserved {
+		return gorm.ErrRecordNotFound
+	}
+	retained, err := check(ctx)
+	if err != nil {
+		return err
+	}
+	if retained {
+		r.checkpoint = &instance_model.QRPairingCheckpoint{AttemptID: attempt, Phase: instance_model.QRPairingCanConfirm}
+	} else {
+		r.reserved, r.checkpoint = nil, nil
+	}
+	return nil
+}
+
+func (r *pairingTestRepository) UpdatePairing(_ context.Context, _, jid, attempt string) error {
 	if r.reserved == nil || *r.reserved != jid {
 		return gorm.ErrRecordNotFound
 	}
-	r.reserved = nil
-	return nil
-}
-
-func (r *pairingTestRepository) UpdatePairing(_ context.Context, _, jid string) error {
-	if r.reserved == nil || *r.reserved != jid {
+	if r.checkpoint != nil && (r.checkpoint.AttemptID != attempt || r.checkpoint.Phase != instance_model.QRPairingCanConfirm) {
 		return gorm.ErrRecordNotFound
 	}
 	r.confirmed++
@@ -70,18 +84,17 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 		t.Fatal("PrePairCallback did not reserve exactly one attempt")
 	}
 	instance.PendingPairingJID = repo.reserved
+	instance.PendingPairingCheckpoint = repo.checkpoint
 
 	dsn := "file:" + filepath.Join(t.TempDir(), "auth.db") + "?_pragma=foreign_keys(1)"
 	devices, err := sqlstore.New(ctx, "sqlite", dsn, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recovered, err := loadQRPairingDevice(ctx, &instance, cfg.ClientName, devices); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
-		t.Fatalf("interruption before the first save must leave the pairing pending: %v", err)
-	}
 	device := devices.NewDevice()
 	device.Container = confirmedLogoutStore{
 		DeviceContainer: device.Container,
+		putDevice:       w.guardFirstQRDeviceSave(run, instance.Id, cfg.ClientName, device.Container.PutDevice),
 		beforeDelete: func(_ context.Context, device *store.Device) error {
 			return w.recordClientLogout(run, instance.Id, device.GetJID().String())
 		},
@@ -94,6 +107,10 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	if err := device.Save(ctx); err != nil {
 		t.Fatal(err)
 	}
+	instance.PendingPairingCheckpoint = repo.checkpoint
+	if instance.PendingPairingCheckpoint.Phase != instance_model.QRPairingCanConfirm {
+		t.Fatal("the first save returned before the confirmation gate was durable")
+	}
 	// The SDK can try to roll back after sending the pairing acknowledgement,
 	// even if the remote received it. Keep the key needed to find out.
 	if err := device.Delete(ctx); !errors.Is(err, ErrQRPairingPending) {
@@ -102,7 +119,7 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	if err := devices.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if recovered, err := loadQRPairingDevice(ctx, &instance, cfg.ClientName, devices); recovered != nil || err == nil {
+	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, devices); recovered != nil || err == nil {
 		t.Fatal("unavailable storage looked like a known device state")
 	}
 
@@ -111,15 +128,23 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	if recovered, err := loadQRPairingDevice(ctx, &instance, "foreign-host", reopened); recovered != nil || !errors.Is(err, gorm.ErrRecordNotFound) {
+	empty, err := sqlstore.New(ctx, "sqlite", "file:"+filepath.Join(t.TempDir(), "replacement.db")+"?_pragma=foreign_keys(1)", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer empty.Close()
+	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, empty); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("an empty replacement store erased an authorized pairing: %v", err)
+	}
+	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, "foreign-host", reopened); recovered != nil || !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("foreign host recovered a device: %v", err)
 	}
-	recovered, err := loadQRPairingDevice(ctx, &instance, cfg.ClientName, reopened)
+	recovered, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, reopened)
 	if err != nil || recovered.GetJID() != jid {
 		t.Fatalf("restart did not load the original device: %v", err)
 	}
 	restarted := &clientRun{ctx: ctx, writes: &instanceWrites{}}
-	restarted.pendingPairing.Store(instance.PendingPairingJID)
+	restarted.pendingPairing.Store(run.pendingPairing.Load())
 	client := MyClient{run: restarted, WAClient: whatsmeow.NewClient(recovered, nil), instanceRepository: repo}
 	client.myEventHandler(&events.PushNameSetting{})
 	if repo.confirmed != 0 || client.pendingQRPairing() == nil {
@@ -130,23 +155,23 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	}
 }
 
-func TestQRPairingReleasesFailedSaveOnlyAfterCheckingOriginalStore(t *testing.T) {
+func TestQRPairingReleasesOnlyAReservedAttemptAfterAnEmptyLookup(t *testing.T) {
 	ctx := context.Background()
 	jid := types.JID{User: "15551234567", Device: 42, Server: types.DefaultUserServer}
 	value := jid.String()
-	repo := &pairingTestRepository{reserved: &value}
+	repo := &pairingTestRepository{reserved: &value, checkpoint: &instance_model.QRPairingCheckpoint{
+		AttemptID: "first-attempt", Phase: instance_model.QRPairingReserved,
+	}}
+	instance := instance_model.Instance{ClientName: "host", PendingPairingJID: &value, PendingPairingCheckpoint: repo.checkpoint}
 	run := &clientRun{ctx: ctx}
-	run.pendingPairing.Store(&value)
+	run.pendingPairing.Store(&pendingQRPairing{jid: value, attemptID: repo.checkpoint.AttemptID})
 	run.pairingCommit.Store(true)
 	devices, err := sqlstore.New(ctx, "sqlite", "file:"+filepath.Join(t.TempDir(), "auth.db")+"?_pragma=foreign_keys(1)", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer devices.Close()
-	client := MyClient{
-		run: run, Instance: &instance_model.Instance{ClientName: "host"},
-		instanceRepository: repo, qrPairingStore: devices, qrPairingOwner: "host",
-	}
+	client := MyClient{run: run, Instance: &instance, instanceRepository: repo}
 	client.handleQRPairingError(&events.PairError{ID: jid, Error: whatsmeow.ErrPairRejectedLocally})
 	if !run.pairingCommit.Load() || repo.reserved == nil {
 		t.Fatal("a concurrent rejected callback cancelled the reserved pairing")
@@ -154,8 +179,11 @@ func TestQRPairingReleasesFailedSaveOnlyAfterCheckingOriginalStore(t *testing.T)
 	client.handleQRPairingError(&events.PairError{ID: jid, Error: &whatsmeow.PairDatabaseError{
 		Message: "failed to save device store", DBErr: errors.New("fixture write failed"),
 	}})
-	if run.pairingCommit.Load() || repo.reserved != nil {
-		t.Fatal("the owner could not release a failed save with no credential")
+	if run.pairingCommit.Load() || repo.reserved == nil {
+		t.Fatal("the SDK error should allow recovery to check the abandoned reservation")
+	}
+	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, instance.ClientName, devices); recovered != nil || err != nil || repo.reserved != nil {
+		t.Fatalf("an abandoned reservation could not release an empty credential store: %v", err)
 	}
 }
 
@@ -175,7 +203,7 @@ func TestPairingRetryDeliversAfterTheSingleSuccessfulWrite(t *testing.T) {
 	value := jid.String()
 	repo := &pairingTestRepository{reserved: &value}
 	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
-	run.pendingPairing.Store(&value)
+	run.pendingPairing.Store(&pendingQRPairing{jid: value})
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	receiver := pairingWebhookCapture{sent: make(chan string, 1)}
 	client := MyClient{

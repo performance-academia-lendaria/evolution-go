@@ -207,10 +207,15 @@ func (retainedUnlinkStore) DeleteDevice(context.Context, *store.Device) error { 
 type confirmedLogoutStore struct {
 	store.DeviceContainer
 	beforeDelete func(context.Context, *store.Device) error
+	putDevice    func(context.Context, *store.Device) error
 }
 
 func (s confirmedLogoutStore) PutDevice(ctx context.Context, device *store.Device) error {
-	err := s.DeviceContainer.PutDevice(ctx, device)
+	put := s.putDevice
+	if put == nil {
+		put = s.DeviceContainer.PutDevice
+	}
+	err := put(ctx, device)
 	// sqlstore replaces the container when it initializes a new device.
 	if _, wrapped := device.Container.(confirmedLogoutStore); !wrapped {
 		device.Container = s

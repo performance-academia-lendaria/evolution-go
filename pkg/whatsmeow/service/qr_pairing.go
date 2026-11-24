@@ -8,6 +8,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
@@ -19,7 +20,12 @@ type qrPairingDeviceStore interface {
 	GetDevice(context.Context, types.JID) (*store.Device, error)
 }
 
-func loadQRPairingDevice(ctx context.Context, instance *instance_model.Instance, owner string, devices qrPairingDeviceStore) (*store.Device, error) {
+type pendingQRPairing struct {
+	jid       string
+	attemptID string
+}
+
+func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceRepository, instance *instance_model.Instance, owner string, devices qrPairingDeviceStore) (*store.Device, error) {
 	if instance.ClientName != owner {
 		return nil, gorm.ErrRecordNotFound
 	}
@@ -27,13 +33,22 @@ func loadQRPairingDevice(ctx context.Context, instance *instance_model.Instance,
 	if err != nil || jid.User == "" || jid.Device == 0 {
 		return nil, errors.New("invalid pending companion device")
 	}
+	if checkpoint := instance.PendingPairingCheckpoint; checkpoint != nil && checkpoint.Phase == instance_model.QRPairingReserved {
+		var device *store.Device
+		err := repo.ResolveQRPairingReservation(ctx, instance.Id, owner, jid.String(), checkpoint.AttemptID,
+			func(checkCtx context.Context) (bool, error) {
+				var err error
+				device, err = devices.GetDevice(checkCtx, jid)
+				return device != nil, err
+			})
+		return device, err
+	}
 	device, err := devices.GetDevice(ctx, jid)
 	if err != nil {
 		return nil, err
 	}
 	if device == nil {
-		// Absence can also mean that this host's auth store was replaced.
-		// Only a result from the original ceremony can safely clear it.
+		// The original worker may already have contacted WhatsApp.
 		return nil, ErrQRPairingPending
 	}
 	return device, nil
@@ -46,50 +61,57 @@ func (w *whatsmeowService) reserveQRPairing(run *clientRun, id, owner, staleJID 
 		owner != w.config.ClientName || jid.User == "" || jid.Device == 0 {
 		return false
 	}
-	savedJID := jid.String()
-	if err := w.instanceRepository.ReserveQRPairing(run.ctx, id, owner, staleJID, savedJID); err != nil {
+	pending := &pendingQRPairing{jid: jid.String(), attemptID: uuid.NewString()}
+	if err := w.instanceRepository.ReserveQRPairing(run.ctx, id, owner, staleJID, pending.jid, pending.attemptID); err != nil {
 		w.loggerWrapper.GetLogger(id).LogWarn("[%s] Could not reserve pending device pairing", id)
 		return false
 	}
-	run.pendingPairing.Store(&savedJID)
+	run.pendingPairing.Store(pending)
 	run.pairingCommit.Store(true)
 	return true
 }
 
-func (mycli *MyClient) pendingQRPairing() *string {
+func (mycli *MyClient) pendingQRPairing() *pendingQRPairing {
 	if mycli.run == nil {
 		return nil
 	}
 	return mycli.run.pendingPairing.Load()
 }
 
+func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner string, put func(context.Context, *store.Device) error) func(context.Context, *store.Device) error {
+	saved := false // Protected by pairingWrite.
+	return func(ctx context.Context, device *store.Device) error {
+		run.pairingWrite.Lock()
+		defer run.pairingWrite.Unlock()
+		if err := run.ctx.Err(); err != nil {
+			return err
+		}
+		if saved {
+			return put(ctx, device)
+		}
+		pending := run.pendingPairing.Load()
+		if pending == nil || device.GetJID().String() != pending.jid {
+			return ErrQRPairingPending
+		}
+		saveCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(run.ctx, cancel)
+		defer stop()
+		err := w.instanceRepository.ResolveQRPairingReservation(saveCtx, id, owner, pending.jid, pending.attemptID,
+			func(writeCtx context.Context) (bool, error) { return true, put(writeCtx, device) })
+		saved = err == nil
+		return err
+	}
+}
+
 func (mycli *MyClient) handleQRPairingError(event *events.PairError) {
 	pending := mycli.pendingQRPairing()
-	if pending == nil || *pending != event.ID.String() || errors.Is(event.Error, whatsmeow.ErrPairRejectedLocally) {
+	if pending == nil || pending.jid != event.ID.String() || errors.Is(event.Error, whatsmeow.ErrPairRejectedLocally) {
 		return
 	}
-	defer mycli.run.pairingCommit.Store(false)
-	ctx, cancel := context.WithTimeout(mycli.run.ctx, 2*time.Second)
-	defer cancel()
-	device, err := mycli.qrPairingStore.GetDevice(ctx, event.ID)
-	if err != nil {
-		return
-	}
-	if device != nil {
-		if service, ok := mycli.service.(*whatsmeowService); ok {
-			mycli.run.pairingCommit.Store(false)
-			go service.reconnectClient(mycli.userID, mycli.WAClient)
-		}
-		return
-	}
-	// Only storage failures before sending the pairing confirmation can be
-	// released here. Keep any saved credential for an authenticated retry.
-	var storeError *whatsmeow.PairDatabaseError
-	if !errors.As(event.Error, &storeError) {
-		return
-	}
-	if err := mycli.instanceRepository.ReleaseQRPairing(ctx, mycli.userID, mycli.qrPairingOwner, *pending); err == nil {
-		mycli.run.pendingPairing.CompareAndSwap(pending, nil)
+	mycli.run.pairingCommit.Store(false)
+	if service, ok := mycli.service.(*whatsmeowService); ok {
+		go service.reconnectClient(mycli.userID, mycli.WAClient)
 	}
 }
 
@@ -128,7 +150,7 @@ func (mycli *MyClient) hasConfirmedPairing(jid string) bool {
 
 func (mycli *MyClient) persistQRPairing(jid string) error {
 	if mycli.run == nil {
-		return mycli.instanceRepository.UpdatePairing(context.Background(), mycli.userID, jid)
+		return mycli.instanceRepository.UpdatePairing(context.Background(), mycli.userID, jid, "")
 	}
 	mycli.run.pairingWrite.Lock()
 	defer mycli.run.pairingWrite.Unlock()
@@ -139,7 +161,11 @@ func (mycli *MyClient) persistQRPairing(jid string) error {
 		return nil
 	}
 	mycli.run.pairingWriteJID = jid
-	err := mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid)
+	var attemptID string
+	if pending := mycli.pendingQRPairing(); pending != nil && pending.jid == jid {
+		attemptID = pending.attemptID
+	}
+	err := mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid, attemptID)
 	if err == nil {
 		mycli.run.pairedJID.Store(&jid)
 		mycli.run.pairingSaved.Store(true)
