@@ -38,12 +38,18 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Use the previous physical layout of the instance table in this fixture.
-	if err := db.Exec("ALTER TABLE instances DROP COLUMN IF EXISTS pending_pairing_jid").Error; err != nil {
+	if err := db.Exec("ALTER TABLE instances DROP COLUMN IF EXISTS pending_pairing_checkpoint").Error; err != nil {
 		t.Fatal(err)
 	}
 	id := uuid.NewString()
 	if err := db.Exec("INSERT INTO instances (id, name, jid, client_name, connected) VALUES (?, ?, ?, ?, ?)",
 		id, "existing", "15551234567:42@s.whatsapp.net", "test-host", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	pendingID := uuid.NewString()
+	pendingJID := "15551234567:43@s.whatsapp.net"
+	if err := db.Exec("INSERT INTO instances (id, name, pending_pairing_jid, client_name, connected) VALUES (?, ?, ?, ?, ?)",
+		pendingID, "legacy-pending", pendingJID, "test-host", false).Error; err != nil {
 		t.Fatal(err)
 	}
 	var before, after string
@@ -59,17 +65,35 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !db.Migrator().HasColumn(&instance_model.Instance{}, "pending_pairing_jid") {
-		t.Fatal("migration did not create the pending companion column")
+	var column struct {
+		DataType   string
+		IsNullable string
+		HasDefault bool
 	}
-	if err := db.Raw("SELECT xmin::text || (to_jsonb(i) - 'pending_pairing_jid')::text FROM instances i WHERE id = ?", id).Scan(&after).Error; err != nil {
+	if err := db.Raw(`SELECT data_type, is_nullable, column_default IS NOT NULL AS has_default
+		FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'instances' AND column_name = 'pending_pairing_checkpoint'`).
+		Scan(&column).Error; err != nil {
+		t.Fatal(err)
+	}
+	if column.DataType != "jsonb" || column.IsNullable != "YES" || column.HasDefault {
+		t.Fatalf("unexpected pairing checkpoint column: %+v", column)
+	}
+	if err := db.Raw("SELECT xmin::text || (to_jsonb(i) - 'pending_pairing_checkpoint')::text FROM instances i WHERE id = ?", id).Scan(&after).Error; err != nil {
 		t.Fatal(err)
 	}
 	var persisted instance_model.Instance
 	if err := db.First(&persisted, "id = ?", id).Error; err != nil {
 		t.Fatal(err)
 	}
-	if before == "" || before != after || persisted.PendingPairingJID != nil {
+	if before == "" || before != after || persisted.PendingPairingJID != nil || persisted.PendingPairingCheckpoint != nil {
 		t.Fatal("migration changed the existing instance or rewrote its row")
+	}
+	var legacyPending instance_model.Instance
+	if err := db.First(&legacyPending, "id = ?", pendingID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if legacyPending.PendingPairingJID == nil || *legacyPending.PendingPairingJID != pendingJID || legacyPending.PendingPairingCheckpoint != nil {
+		t.Fatal("migration manufactured proof about a pairing started by an older producer")
 	}
 }

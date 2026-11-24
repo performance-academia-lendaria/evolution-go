@@ -26,7 +26,8 @@ type Instance struct {
 	ClientName       string    `json:"client_name"`
 	CreatedAt        time.Time `json:"createdAt" gorm:"autoCreateTime"`
 
-	PendingPairingJID *string `json:"-" gorm:"column:pending_pairing_jid"`
+	PendingPairingJID        *string              `json:"-" gorm:"column:pending_pairing_jid"`
+	PendingPairingCheckpoint *QRPairingCheckpoint `json:"-" gorm:"type:jsonb;serializer:json"`
 
 	// Advanced Settings
 	AlwaysOnline  bool   `json:"alwaysOnline" gorm:"default:false"`
@@ -35,6 +36,11 @@ type Instance struct {
 	ReadMessages  bool   `json:"readMessages" gorm:"default:false"`
 	IgnoreGroups  bool   `json:"ignoreGroups" gorm:"default:false"`
 	IgnoreStatus  bool   `json:"ignoreStatus" gorm:"default:false"`
+}
+
+type QRPairingCheckpoint struct {
+	AttemptID       string `json:"attempt_id"`
+	CredentialSaved bool   `json:"credential_saved"`
 }
 
 // AdvancedSettings representa as configurações avançadas de uma instância
