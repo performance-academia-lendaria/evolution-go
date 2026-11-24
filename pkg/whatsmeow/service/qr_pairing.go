@@ -98,9 +98,9 @@ func deviceFingerprint(device *store.Device) string {
 	return hex.EncodeToString(hash[:])
 }
 
-// The SDK performs a single credential upsert. These server responses
-// reject that statement, unlike a dropped connection or client deadline.
-func credentialWriteRejected(err error) bool {
+// A structured database rejection can be checked after the statement has
+// finished. A transport error cannot establish when the server stopped.
+func canCheckRejectedCredentialWrite(err error) bool {
 	var postgresError interface{ SQLState() string }
 	if errors.As(err, &postgresError) {
 		state := postgresError.SQLState()
@@ -178,8 +178,11 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 				}
 				writeMayHaveCommitted = true
 				if err := put(writeCtx, device); err != nil {
-					if credentialWriteRejected(err) {
-						writeMayHaveCommitted = false
+					if canCheckRejectedCredentialWrite(err) {
+						// SQLite may retain an insert when a trigger reports
+						// a constraint error. Verify the actual store first.
+						persisted, readErr := devices.GetDevice(writeCtx, jid)
+						writeMayHaveCommitted = readErr != nil || persisted != nil
 					}
 					return false, err
 				}

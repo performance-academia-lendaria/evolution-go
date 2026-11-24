@@ -2,6 +2,7 @@ package whatsmeow_service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"path/filepath"
@@ -295,6 +296,47 @@ func TestFirstPairingSaveDistinguishesAWriteRejectionFromAnUncertainResult(t *te
 				t.Fatal("the reservation did not reflect the known outcome of the write")
 			}
 		})
+	}
+}
+
+func TestFirstPairingSaveKeepsACredentialRetainedDespiteAnSQLiteError(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{ClientName: "host", LogDirectory: t.TempDir()}
+	repo := &pairingTestRepository{}
+	w := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
+	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
+	jid := types.JID{User: "15551234567", Device: 42, Server: types.DefaultUserServer}
+	if !w.reserveQRPairing(run, "fixture", cfg.ClientName, "", jid) {
+		t.Fatal("could not reserve pairing")
+	}
+	dsn := pairingRestartStore(t.TempDir(), "auth.db")
+	devices, err := sqlstore.New(ctx, "sqlite", dsn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devices.Close()
+	raw, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER fixture_fail_after_insert AFTER INSERT ON whatsmeow_device
+		BEGIN SELECT RAISE(FAIL, 'fixture retained the inserted row'); END`); err != nil {
+		t.Fatal(err)
+	}
+	device := devices.NewDevice()
+	device.ID = &jid
+	device.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details: []byte{1}, AccountSignature: make([]byte, 64),
+		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
+	}
+	save := w.guardFirstQRDeviceSave(run, "fixture", cfg.ClientName, devices, devices.PutDevice)
+	if err := save(ctx, device); !canCheckRejectedCredentialWrite(err) {
+		t.Fatalf("expected a constraint error from the credential write: %v", err)
+	}
+	persisted, err := devices.GetDevice(ctx, jid)
+	if err != nil || persisted == nil || repo.checkpoint == nil || repo.checkpoint.Phase != instance_model.QRPairingWriting {
+		t.Fatalf("a structured error discarded the proof of a saved credential: %v", err)
 	}
 }
 
