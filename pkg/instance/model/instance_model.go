@@ -28,6 +28,12 @@ type Instance struct {
 
 	PendingPairingJID        *string              `json:"-" gorm:"column:pending_pairing_jid"`
 	PendingPairingCheckpoint *QRPairingCheckpoint `json:"-" gorm:"type:jsonb;serializer:json"`
+	QRAuthStoreID            *uuid.UUID           `json:"-" gorm:"type:uuid"`
+	QRAuthGeneration         *uuid.UUID           `json:"-" gorm:"type:uuid"`
+	QRCredentialFingerprint  *string              `json:"-" gorm:"type:text"`
+	QRLeaseOwner             *uuid.UUID           `json:"-" gorm:"type:uuid"`
+	QRLeaseGeneration        int64                `json:"-" gorm:"not null;default:0"`
+	QRLeaseExpiresAt         *time.Time           `json:"-"`
 
 	// Advanced Settings
 	AlwaysOnline  bool   `json:"alwaysOnline" gorm:"default:false"`
@@ -42,6 +48,8 @@ type QRPairingCheckpoint struct {
 	AttemptID             string         `json:"attempt_id"`
 	Phase                 QRPairingPhase `json:"phase"`
 	CredentialFingerprint string         `json:"credential_fingerprint,omitempty"`
+	AuthStoreID           *uuid.UUID     `json:"auth_store_id,omitempty"`
+	AuthGeneration        *uuid.UUID     `json:"auth_generation,omitempty"`
 }
 
 type QRPairingPhase string

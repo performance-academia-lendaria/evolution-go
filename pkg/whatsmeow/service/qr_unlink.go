@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
@@ -23,11 +23,8 @@ func (w *whatsmeowService) openDeviceStore(ctx context.Context) (*sqlstore.Conta
 		if w.config.WaDebug != "" {
 			logger = waLog.Stdout("Database", w.config.WaDebug, true)
 		}
-		if w.config.PostgresAuthDB != "" {
-			return sqlstore.New(ctx, "postgres", w.config.PostgresAuthDB, logger)
-		}
-		dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
-		return sqlstore.New(ctx, "sqlite", dsn, logger)
+		driver, dsn := qrauth.DeviceStoreConnection(w.config.PostgresAuthDB, w.exPath)
+		return sqlstore.New(ctx, driver, dsn, logger)
 	})
 }
 

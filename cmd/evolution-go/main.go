@@ -29,6 +29,7 @@ import (
 	community_handler "github.com/evolution-foundation/evolution-go/pkg/community/handler"
 	community_service "github.com/evolution-foundation/evolution-go/pkg/community/service"
 	config "github.com/evolution-foundation/evolution-go/pkg/config"
+	config_env "github.com/evolution-foundation/evolution-go/pkg/config/env"
 	"github.com/evolution-foundation/evolution-go/pkg/core"
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
 	nats_producer "github.com/evolution-foundation/evolution-go/pkg/events/nats"
@@ -68,6 +69,7 @@ import (
 )
 
 var devMode = flag.Bool("dev", false, "Enable development mode")
+var migrateQRAuthSchema = flag.Bool("migrate-qr-auth-schema", false, "Install the QR proof tables in the configured device store and exit")
 
 var version = "0.0.0"
 
@@ -272,6 +274,9 @@ func migrate(db *gorm.DB) error {
 		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
 			return err
 		}
+		if err := tx.AutoMigrate(&instance_model.QRAuthStoreBinding{}, &instance_model.QRDeviceUnlinkJob{}); err != nil {
+			return err
+		}
 		return installPairingCheckpointGuard(tx)
 	}); err != nil {
 		return err
@@ -397,6 +402,15 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+	}
+
+	if *migrateQRAuthSchema {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := installQRAuthSchema(ctx, os.Getenv(config_env.POSTGRES_AUTH_DB)); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 
 	cfg := config.Load()

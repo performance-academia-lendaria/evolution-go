@@ -2,7 +2,9 @@ package main
 
 import (
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
@@ -41,7 +43,12 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if err := db.Exec("DROP TRIGGER instances_clear_stale_pairing_checkpoint ON instances").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec("ALTER TABLE instances DROP COLUMN IF EXISTS pending_pairing_checkpoint").Error; err != nil {
+	if err := db.Exec(`ALTER TABLE instances DROP COLUMN pending_pairing_checkpoint,
+		DROP COLUMN qr_auth_store_id, DROP COLUMN qr_auth_generation, DROP COLUMN qr_credential_fingerprint,
+		DROP COLUMN qr_lease_owner, DROP COLUMN qr_lease_generation, DROP COLUMN qr_lease_expires_at`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DROP TABLE qr_auth_store_bindings, qr_device_unlink_jobs").Error; err != nil {
 		t.Fatal(err)
 	}
 	id := uuid.NewString()
@@ -82,7 +89,10 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if column.DataType != "jsonb" || column.IsNullable != "YES" || column.HasDefault {
 		t.Fatalf("unexpected pairing checkpoint column: %+v", column)
 	}
-	if err := db.Raw("SELECT xmin::text || (to_jsonb(i) - 'pending_pairing_checkpoint')::text FROM instances i WHERE id = ?", id).Scan(&after).Error; err != nil {
+	if err := db.Raw(`SELECT xmin::text || (to_jsonb(i) - ARRAY[
+		'pending_pairing_checkpoint', 'qr_auth_store_id', 'qr_auth_generation', 'qr_credential_fingerprint',
+		'qr_lease_owner', 'qr_lease_generation', 'qr_lease_expires_at'])::text FROM instances i WHERE id = ?`, id).
+		Scan(&after).Error; err != nil {
 		t.Fatal(err)
 	}
 	var persisted instance_model.Instance
@@ -92,6 +102,11 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if before == "" || before != after || persisted.PendingPairingJID != nil || persisted.PendingPairingCheckpoint != nil {
 		t.Fatal("migration changed the existing instance or rewrote its row")
 	}
+	if persisted.QRAuthStoreID != nil || persisted.QRAuthGeneration != nil || persisted.QRCredentialFingerprint != nil ||
+		persisted.QRLeaseOwner != nil || persisted.QRLeaseGeneration != 0 || persisted.QRLeaseExpiresAt != nil {
+		t.Fatal("migration assigned credentials or a lease to an existing instance")
+	}
+	assertQRStorageMigration(t, db, id)
 	var legacyPending instance_model.Instance
 	if err := db.First(&legacyPending, "id = ?", pendingID).Error; err != nil {
 		t.Fatal(err)
@@ -130,5 +145,61 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 		if err := db.Exec(statement, pendingID).Error; err == nil {
 			t.Fatalf("an old writer bypassed an active checkpoint: %s", statement)
 		}
+	}
+}
+
+func assertQRStorageMigration(t *testing.T, db *gorm.DB, instanceID string) {
+	t.Helper()
+	var bindings, jobs, legacyJobs int64
+	if err := db.Model(&instance_model.QRAuthStoreBinding{}).Count(&bindings).Error; err != nil || bindings != 0 {
+		t.Fatalf("expected no authority seeded by the migration, got %d: %v", bindings, err)
+	}
+	if err := db.Model(&instance_model.QRDeviceUnlinkJob{}).Count(&jobs).Error; err != nil || jobs != 0 {
+		t.Fatalf("expected no unlink jobs seeded by the migration, got %d: %v", jobs, err)
+	}
+	var index string
+	if err := db.Raw(`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema()
+		AND tablename = 'qr_device_unlink_jobs' AND indexname = 'idx_qr_device_unlink_pending'`).Scan(&index).Error; err != nil {
+		t.Fatal(err)
+	}
+	const suffix = "USING btree (client_name, retry_at) WHERE (cleanup_completed_at IS NULL)"
+	if !strings.HasSuffix(index, suffix) {
+		t.Fatalf("unexpected pending work index: %s", index)
+	}
+	binding := instance_model.QRAuthStoreBinding{StoreID: uuid.New(), Generation: uuid.New(), Status: "active"}
+	if err := db.Create(&binding).Error; err == nil {
+		t.Fatal("authorized a generation without recording verification")
+	}
+	now := time.Now().UTC()
+	binding.VerifiedAt = &now
+	if err := db.Create(&binding).Error; err != nil {
+		t.Fatal(err)
+	}
+	job := instance_model.QRDeviceUnlinkJob{
+		InstanceID: uuid.MustParse(instanceID), OperationID: uuid.New(), Origin: "delete", ClientName: "test-host",
+		AuthStoreID: binding.StoreID, AuthGeneration: binding.Generation, JID: "15551234567:42@s.whatsapp.net",
+		CredentialFingerprint: strings.Repeat("a", 64), RetryAt: now,
+	}
+	if err := db.Create(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	var jid string
+	if err := db.Raw("SELECT jid FROM qr_device_unlink_jobs WHERE operation_id = ?", job.OperationID).Scan(&jid).Error; err != nil || jid != job.JID {
+		t.Fatalf("expected the exact companion JID column, got %q: %v", jid, err)
+	}
+	if err := db.Create(&job).Error; err == nil {
+		t.Fatal("created a duplicate unlink job")
+	}
+	if err := db.Delete(&instance_model.Instance{}, "id = ?", instanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&instance_model.QRDeviceUnlinkJob{}).Count(&jobs).Error; err != nil || jobs != 1 {
+		t.Fatalf("expected the unlink obligation to survive instance removal, got %d: %v", jobs, err)
+	}
+	if err := db.Model(&job).Update("cleanup_completed_at", now).Error; err == nil {
+		t.Fatal("recorded local cleanup without remote confirmation")
+	}
+	if err := db.Model(&instance_model.QRCommand{}).Where("unlink_due_at IS NOT NULL").Count(&legacyJobs).Error; err != nil || legacyJobs != 0 {
+		t.Fatalf("expected the legacy queue to stay empty, got %d: %v", legacyJobs, err)
 	}
 }
