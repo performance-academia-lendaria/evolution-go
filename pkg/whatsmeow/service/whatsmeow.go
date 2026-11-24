@@ -147,6 +147,7 @@ type clientRun struct {
 	connectFinished atomic.Bool
 	pairingCommit   atomic.Bool
 	pairingSaved    atomic.Bool
+	pairedJID       atomic.Pointer[string]
 	pairingWrite    sync.Mutex
 	socket          atomic.Pointer[whatsmeow.Client]
 	writes          *instanceWrites
@@ -595,6 +596,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			return false
 		}
 		client = whatsmeow.NewClient(deviceStore, clientLog)
+		jid := cd.Instance.Jid
+		run.pairedJID.Store(&jid)
 		client.BackgroundEventCtx = clientCtx
 		client.PrePairCallback = func(types.JID, string, string) bool {
 			run.writes.mu.RLock()
@@ -826,7 +829,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			go w.CallWebhook(cd.Instance, queueName, values)
 
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
-				go mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
+				go mycli.sendQRGuardedGlobal(postMap["event"].(string), values)
 			}
 
 			return
@@ -2067,7 +2070,18 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		mycli.Instance.DisconnectReason = evt.Reason.String()
 		mycli.Instance.Connected = false
-		err := mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)
+		jid := mycli.Instance.Jid
+		if mycli.run != nil {
+			if saved := mycli.run.pairedJID.Load(); saved != nil {
+				jid = *saved
+			}
+		}
+		var err error
+		if jid != "" {
+			err = mycli.instanceRepository.UpdateLoggedOut(mycli.Instance.Id, jid, mycli.Instance.DisconnectReason)
+		} else {
+			err = mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, false, mycli.Instance.DisconnectReason)
+		}
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
@@ -2116,7 +2130,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending LoggedOut to global queues - AMQP: %v, NATS: %v", mycli.userID, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)
-				go mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
+				go mycli.sendQRGuardedGlobal(postMap["event"].(string), values)
 			}
 		}
 
@@ -2346,7 +2360,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending to global queues - Event: %s, AMQP: %v, NATS: %v", mycli.userID, eventType, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)
-			go mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
+			go mycli.sendQRGuardedGlobal(postMap["event"].(string), values)
 		}
 	} else {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] ===== WEBHOOK SKIPPED ===== doWebhook=false", mycli.userID)

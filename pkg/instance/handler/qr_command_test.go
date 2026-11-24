@@ -78,7 +78,7 @@ func TestQRCommandHTTPUsesAdminAndExactIDs(t *testing.T) {
 		t.Fatalf("cancellation receipt was not returned: %d %s", response.Code, response.Body)
 	}
 	service.unlinkPending = true
-	if response := request(deletePath, cfg.GlobalApiKey, `{"agent":"agent","mode":"force"}`); response.Code != http.StatusAccepted || !strings.Contains(response.Body.String(), `"unlinkPending":true`) {
+	if response := request(deletePath, cfg.GlobalApiKey, `{"agent":"agent","mode":"force"}`); response.Code != http.StatusAccepted || !strings.Contains(response.Body.String(), `"unlinkPending":true`) || !strings.Contains(response.Body.String(), `"outcome":"unlink-pending"`) {
 		t.Fatalf("local delete returned a completed response: %d %s", response.Code, response.Body)
 	}
 	if response := request(deletePath, cfg.GlobalApiKey, ""); response.Code != http.StatusAccepted {

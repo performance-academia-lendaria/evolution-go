@@ -37,6 +37,7 @@ type InstanceRepository interface {
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
+	UpdateLoggedOut(id, jid, reason string) error
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
 	UpdatePairing(ctx context.Context, id, jid string) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
@@ -151,6 +152,16 @@ func (i *instanceRepository) UpdateDisconnected(id string, clearEvents bool) err
 		updates["events"] = ""
 	}
 	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
+}
+
+func (i *instanceRepository) UpdateLoggedOut(id, jid, reason string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
+			Where("id = ? AND COALESCE(jid, '') = ?", id, jid).
+			Updates(map[string]any{"connected": false, "jid": "", "qrcode": "", "disconnect_reason": reason}))
+	})
 }
 
 func updateExistingInstance(result *gorm.DB) error {

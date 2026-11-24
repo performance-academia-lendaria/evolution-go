@@ -240,6 +240,7 @@ func (mycli *MyClient) persistQRPairing(jid string) error {
 	}
 	err := mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid)
 	if err == nil {
+		mycli.run.pairedJID.Store(&jid)
 		mycli.run.pairingSaved.Store(true)
 	}
 	return err

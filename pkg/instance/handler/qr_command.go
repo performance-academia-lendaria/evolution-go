@@ -112,7 +112,7 @@ func (i *instanceHandler) DeleteQR(ctx *gin.Context) {
 		return
 	}
 	outcome, err := i.instanceService.DeleteQR(ctx.Request.Context(), instanceID, operationID, data)
-	if err != nil || outcome != instance_repository.QRDeleted {
+	if err != nil || (outcome != instance_repository.QRDeleted && outcome != instance_repository.QRAbsent) {
 		respondQRDelete(ctx, instance_model.QRDeleteReceipt{Outcome: outcome}, err)
 		return
 	}
@@ -146,6 +146,8 @@ func respondQRDelete(ctx *gin.Context, receipt instance_model.QRDeleteReceipt, e
 	status := http.StatusOK
 	if receipt.UnlinkPending {
 		status = http.StatusAccepted
+		// Older consumers accept "deleted" and "absent" as terminal.
+		receipt.Outcome = "unlink-pending"
 	}
 	ctx.JSON(status, gin.H{"data": receipt})
 }

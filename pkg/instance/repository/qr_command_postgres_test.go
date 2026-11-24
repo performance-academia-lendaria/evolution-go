@@ -191,6 +191,11 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 	}
 	command := QRDelete{InstanceID: id, OperationID: uuid.NewString(), Agent: id,
 		ClientName: instance.ClientName, Fingerprint: strings.Repeat("a", 64), Force: true}
+	automatic := command
+	automatic.OperationID, automatic.Force = uuid.NewString(), false
+	if outcome, _, err := first.DeleteQR(ctx, automatic, func() bool { return false }); err != nil || outcome != QRKept {
+		t.Fatalf("automatic cleanup lost a paired companion: %s %v", outcome, err)
+	}
 	if outcome, _, err := first.DeleteQR(ctx, command, func() bool { return true }); err != nil || outcome != QRDeleted {
 		t.Fatalf("force removal failed: %s %v", outcome, err)
 	}
@@ -198,6 +203,14 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 	status, err := restarted.ReadQRDeleteReceipt(ctx, id, command.OperationID, instance.ClientName, "")
 	if err != nil || status.Outcome != QRDeleted || !status.UnlinkPending {
 		t.Fatalf("the local delete did not preserve the pending device unlink: %+v %v", status, err)
+	}
+	absence := command
+	absence.OperationID, absence.Force, absence.AbsentOnly = uuid.NewString(), false, true
+	if outcome, _, err := restarted.DeleteQR(ctx, absence, func() bool { return false }); err != nil || outcome != QRAbsent {
+		t.Fatalf("absence query could not reconcile the local row: %s %v", outcome, err)
+	}
+	if alias, err := restarted.ReadQRDeleteReceipt(ctx, id, absence.OperationID, instance.ClientName, ""); err != nil || !alias.UnlinkPending {
+		t.Fatalf("separate absence receipt obscured the unlink: %+v %v", alias, err)
 	}
 	now := time.Now().UTC()
 	if job, err := restarted.ClaimQRUnlink(ctx, "other-host", now); err != nil || job != nil {
@@ -240,7 +253,7 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 		t.Fatalf("completed device unlink still reported pending: %+v %v", status, err)
 	}
 	var receipt instance_model.QRCommand
-	if err := db.Where("instance_id = ? AND action = 'delete'", id).Take(&receipt).Error; err != nil ||
+	if err := db.Where("instance_id = ? AND action = 'delete' AND operation_id = ?", id, command.OperationID).Take(&receipt).Error; err != nil ||
 		receipt.UnlinkProxy != nil || receipt.UnlinkJID != nil || receipt.UnlinkCompletedAt == nil {
 		t.Fatalf("completed unlink retained sensitive inputs or lost the receipt: %v", err)
 	}
@@ -306,5 +319,60 @@ func TestQRCancelAllowsDelayedCreateAndAbsenceGuardsExistingDevice(t *testing.T)
 	}
 	if _, err := repo.GetInstanceByID(id); err != nil {
 		t.Fatalf("absence confirmation removed an existing instance: %v", err)
+	}
+}
+
+func TestConfirmedUnlinkSurvivesRestartForCompanionAliasesOnSameHost(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	repo := NewInstanceRepository(db)
+	ctx := context.Background()
+	jid := "15551234567:31@s.whatsapp.net"
+	owner := "synthetic-shared-auth"
+	for _, clientName := range []string{owner, owner, "other-auth-store"} {
+		id := uuid.NewString()
+		if _, err := repo.Create(instance_model.Instance{Id: id, Jid: jid, Name: id, Token: id, ClientName: clientName}); err != nil {
+			t.Fatal(err)
+		}
+		command := QRDelete{InstanceID: id, OperationID: uuid.NewString(), Agent: id,
+			ClientName: clientName, Fingerprint: strings.Repeat("a", 64), Force: true}
+		if outcome, _, err := repo.DeleteQR(ctx, command, func() bool { return false }); err != nil || outcome != QRDeleted {
+			t.Fatalf("could not persist the unlink: %q %v", outcome, err)
+		}
+	}
+	now := time.Now().UTC()
+	job, err := repo.ClaimQRUnlink(ctx, owner, now)
+	if err != nil || job == nil {
+		t.Fatalf("could not claim the first unlink: %v", err)
+	}
+	if err := repo.AcknowledgeQRUnlink(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewInstanceRepository(db)
+	alias, err := restarted.ClaimQRUnlink(ctx, owner, now)
+	if err != nil || alias == nil || alias.UnlinkCompletedAt == nil || alias.InstanceID == job.InstanceID {
+		t.Fatalf("same-host receipt lost the confirmation: %+v %v", alias, err)
+	}
+	foreign, err := restarted.ClaimQRUnlink(ctx, "other-auth-store", now)
+	if err != nil || foreign == nil || foreign.UnlinkCompletedAt != nil {
+		t.Fatalf("confirmation crossed authentication stores: %+v %v", foreign, err)
+	}
+}
+
+func TestConfirmedLogoutClearsOnlyTheExpectedPairing(t *testing.T) {
+	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	id := uuid.NewString()
+	jid := "15551234567:32@s.whatsapp.net"
+	if _, err := repo.Create(instance_model.Instance{Id: id, Jid: jid, Qrcode: "test", Name: id, Token: id, ClientName: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateLoggedOut(id, "15551234567:31@s.whatsapp.net", "old logout"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("stale logout could overwrite another pairing: %v", err)
+	}
+	if err := repo.UpdateLoggedOut(id, jid, "confirmed logout"); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := repo.GetInstanceByID(id)
+	if err != nil || cleared.Jid != "" || cleared.Qrcode != "" || cleared.DisconnectReason != "confirmed logout" {
+		t.Fatalf("confirmed logout retained stale pairing state: %+v %v", cleared, err)
 	}
 }

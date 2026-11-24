@@ -40,8 +40,24 @@ func qrUnlinkPending(db *gorm.DB, job *instance_model.QRCommand) *gorm.DB {
 }
 
 func (i *instanceRepository) AcknowledgeQRUnlink(ctx context.Context, job *instance_model.QRCommand) error {
-	return updateExistingInstance(qrUnlinkPending(i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx), job).
-		Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)")))
+	if job.UnlinkJID == nil {
+		return gorm.ErrRecordNotFound
+	}
+	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := lockQRDevice(tx, *job.UnlinkJID); err != nil {
+			return err
+		}
+		var pending instance_model.QRCommand
+		if err := qrUnlinkPending(tx, job).Where("unlink_jid = ?", *job.UnlinkJID).Take(&pending).Error; err != nil {
+			return err
+		}
+		// The same host can have more than one pending receipt for the
+		// same saved companion. Persist the shared proof before erasing it.
+		return tx.Model(&instance_model.QRCommand{}).
+			Where("client_name = ? AND unlink_jid = ? AND unlink_due_at IS NOT NULL", job.ClientName, *job.UnlinkJID).
+			Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)")).Error
+	})
 }
 
 func (i *instanceRepository) CompleteQRUnlink(ctx context.Context, job *instance_model.QRCommand) error {
