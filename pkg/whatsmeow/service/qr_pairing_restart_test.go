@@ -71,7 +71,8 @@ func TestQRPairingRecoversAcrossProcessDeath(t *testing.T) {
 		want instance_model.QRPairingPhase
 	}{
 		{"before-save", instance_model.QRPairingReserved},
-		{"after-auth-write", instance_model.QRPairingReserved},
+		{"write-started", instance_model.QRPairingWriting},
+		{"after-auth-write", instance_model.QRPairingWriting},
 		{"after-instance-commit", instance_model.QRPairingCanConfirm},
 	}
 	for _, scenario := range cases {
@@ -123,6 +124,14 @@ func TestQRPairingRecoversAcrossProcessDeath(t *testing.T) {
 			}
 			defer auth.Close()
 			device, err := loadQRPairingDevice(ctx, repo, instance, host, auth)
+			if scenario.mode == "write-started" {
+				current, loadErr := repo.GetInstanceByID(id)
+				if device != nil || !errors.Is(err, ErrQRPairingPending) || loadErr != nil ||
+					current.PendingPairingCheckpoint == nil || current.PendingPairingCheckpoint.Phase != instance_model.QRPairingWriting {
+					t.Fatalf("an uncertain write was released: %v, %v", err, loadErr)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -162,7 +171,7 @@ func interruptPairingWorker(t *testing.T, repo instance_repository.InstanceRepos
 	cfg := &config.Config{ClientName: owner, LogDirectory: dir}
 	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
 	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
-	deviceID := map[string]uint16{"before-save": 42, "after-auth-write": 43, "after-instance-commit": 44}[mode]
+	deviceID := map[string]uint16{"before-save": 42, "after-auth-write": 43, "after-instance-commit": 44, "write-started": 45}[mode]
 	jid := types.JID{User: "15551234567", Device: deviceID, Server: types.DefaultUserServer}
 	if !service.reserveQRPairing(run, id, owner, "", jid) {
 		t.Fatal("could not reserve the test pairing")
@@ -182,6 +191,9 @@ func interruptPairingWorker(t *testing.T, repo instance_repository.InstanceRepos
 	defer devices.Close()
 	device := devices.NewDevice()
 	put := func(ctx context.Context, device *store.Device) error {
+		if mode == "write-started" {
+			stop()
+		}
 		if err := devices.PutDevice(ctx, device); err != nil {
 			return err
 		}
@@ -191,7 +203,7 @@ func interruptPairingWorker(t *testing.T, repo instance_repository.InstanceRepos
 		return nil
 	}
 	device.Container = confirmedLogoutStore{
-		DeviceContainer: device.Container, putDevice: service.guardFirstQRDeviceSave(run, id, owner, put),
+		DeviceContainer: device.Container, putDevice: service.guardFirstQRDeviceSave(run, id, owner, devices, put),
 	}
 	device.ID = &jid
 	device.Account = &waAdv.ADVSignedDeviceIdentity{

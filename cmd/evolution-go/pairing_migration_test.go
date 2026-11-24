@@ -38,6 +38,9 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Use the previous physical layout of the instance table in this fixture.
+	if err := db.Exec("DROP TRIGGER instances_clear_stale_pairing_checkpoint ON instances").Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Exec("ALTER TABLE instances DROP COLUMN IF EXISTS pending_pairing_checkpoint").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -95,5 +98,22 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	}
 	if legacyPending.PendingPairingJID == nil || *legacyPending.PendingPairingJID != pendingJID || legacyPending.PendingPairingCheckpoint != nil {
 		t.Fatal("migration manufactured proof about a pairing started by an older producer")
+	}
+	attempt := uuid.NewString()
+	if err := db.Exec(`UPDATE instances SET pending_pairing_checkpoint = jsonb_build_object('attempt_id', ?::text, 'phase', 'reserved')
+		WHERE id = ?`, attempt, pendingID).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Reproduce the old binary clearing and then reusing the same JID.
+	if err := db.Exec("UPDATE instances SET pending_pairing_jid = NULL WHERE id = ?", pendingID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE instances SET pending_pairing_jid = ? WHERE id = ?", pendingJID, pendingID).Error; err != nil {
+		t.Fatal(err)
+	}
+	legacyPending = instance_model.Instance{}
+	if err := db.First(&legacyPending, "id = ?", pendingID).Error; err != nil ||
+		legacyPending.PendingPairingJID == nil || *legacyPending.PendingPairingJID != pendingJID || legacyPending.PendingPairingCheckpoint != nil {
+		t.Fatalf("legacy rollback reused stale authorization: %v", err)
 	}
 }

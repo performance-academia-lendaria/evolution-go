@@ -2,6 +2,8 @@ package whatsmeow_service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"sync/atomic"
 	"time"
@@ -33,14 +35,21 @@ func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceR
 	if err != nil || jid.User == "" || jid.Device == 0 {
 		return nil, errors.New("invalid pending companion device")
 	}
-	if checkpoint := instance.PendingPairingCheckpoint; checkpoint != nil && checkpoint.Phase == instance_model.QRPairingReserved {
+	if checkpoint := instance.PendingPairingCheckpoint; checkpoint != nil {
 		var device *store.Device
 		err := repo.ResolveQRPairingReservation(ctx, instance.Id, owner, jid.String(), checkpoint.AttemptID,
-			func(checkCtx context.Context) (bool, error) {
+			func(checkCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
 				var err error
 				device, err = devices.GetDevice(checkCtx, jid)
+				if err == nil && device != nil && current.Phase != instance_model.QRPairingReserved &&
+					(current.CredentialFingerprint == "" || deviceFingerprint(device) != current.CredentialFingerprint) {
+					return false, instance_repository.ErrQRPairingCredentialUncertain
+				}
 				return device != nil, err
 			})
+		if errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
+			return nil, ErrQRPairingPending
+		}
 		return device, err
 	}
 	device, err := devices.GetDevice(ctx, jid)
@@ -78,7 +87,15 @@ func (mycli *MyClient) pendingQRPairing() *pendingQRPairing {
 	return mycli.run.pendingPairing.Load()
 }
 
-func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner string, put func(context.Context, *store.Device) error) func(context.Context, *store.Device) error {
+func deviceFingerprint(device *store.Device) string {
+	if device == nil || device.NoiseKey == nil || device.NoiseKey.Pub == nil {
+		return ""
+	}
+	hash := sha256.Sum256(device.NoiseKey.Pub[:])
+	return hex.EncodeToString(hash[:])
+}
+
+func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner string, devices qrPairingDeviceStore, put func(context.Context, *store.Device) error) func(context.Context, *store.Device) error {
 	saved := false // Protected by pairingWrite.
 	return func(ctx context.Context, device *store.Device) error {
 		run.pairingWrite.Lock()
@@ -97,8 +114,41 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 		defer cancel()
 		stop := context.AfterFunc(run.ctx, cancel)
 		defer stop()
-		err := w.instanceRepository.ResolveQRPairingReservation(saveCtx, id, owner, pending.jid, pending.attemptID,
-			func(writeCtx context.Context) (bool, error) { return true, put(writeCtx, device) })
+		fingerprint := deviceFingerprint(device)
+		if fingerprint == "" {
+			return ErrQRPairingPending
+		}
+		jid := device.GetJID()
+		checkCtx, cancelCheck := context.WithTimeout(saveCtx, 2*time.Second)
+		existing, err := devices.GetDevice(checkCtx, jid)
+		cancelCheck()
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			return ErrQRPairingPending
+		}
+		if err := w.instanceRepository.BeginQRPairingCredential(saveCtx, id, owner, pending.jid, pending.attemptID, fingerprint); err != nil {
+			return err
+		}
+		err = w.instanceRepository.ResolveQRPairingReservation(saveCtx, id, owner, pending.jid, pending.attemptID,
+			func(writeCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
+				if current.Phase != instance_model.QRPairingWriting || current.CredentialFingerprint != fingerprint {
+					return false, instance_repository.ErrQRPairingCredentialUncertain
+				}
+				existing, err := devices.GetDevice(writeCtx, jid)
+				if err != nil {
+					return false, err
+				}
+				if existing != nil {
+					return false, instance_repository.ErrQRPairingCredentialUncertain
+				}
+				if err := put(writeCtx, device); err != nil {
+					return false, err
+				}
+				persisted, err := devices.GetDevice(writeCtx, jid)
+				return deviceFingerprint(persisted) == fingerprint, err
+			})
 		saved = err == nil
 		return err
 	}
@@ -188,6 +238,9 @@ func (mycli *MyClient) retryQRPairingPersistence(jid string, event any, retrying
 		case <-ticker.C:
 			err := mycli.persistQRPairing(jid)
 			if err == nil {
+				if _, connected := event.(*events.Connected); connected && !mycli.WAClient.IsLoggedIn() {
+					return
+				}
 				mycli.handleEvent(event, jid)
 				return
 			}

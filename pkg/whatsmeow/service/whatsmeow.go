@@ -632,7 +632,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			},
 		}
 		if deviceStore.GetJID().IsEmpty() {
-			containerGuard.putDevice = w.guardFirstQRDeviceSave(run, id, owner, deviceStore.Container.PutDevice)
+			containerGuard.putDevice = w.guardFirstQRDeviceSave(run, id, owner, container, deviceStore.Container.PutDevice)
 		}
 		deviceStore.Container = containerGuard
 		client = whatsmeow.NewClient(deviceStore, clientLog)

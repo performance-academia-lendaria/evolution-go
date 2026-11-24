@@ -40,7 +40,8 @@ type InstanceRepository interface {
 	UpdateLoggedOut(id, jid, reason string) error
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
-	ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context) (bool, error)) error
+	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
+	ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error
 	UpdatePairing(ctx context.Context, id, jid, attemptID string) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error

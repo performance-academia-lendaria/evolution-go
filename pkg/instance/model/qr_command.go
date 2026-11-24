@@ -14,7 +14,7 @@ type QRCommand struct {
 	UnlinkJID         *string    `gorm:"column:unlink_jid;type:text"`
 	UnlinkProxy       *string    `gorm:"type:text"`
 	UnlinkDueAt       *time.Time `gorm:"index:idx_qr_unlink_pending,priority:2"`
-	UnlinkCompletedAt *time.Time // No remote unlink remains; local cleanup can still be due.
+	UnlinkCompletedAt *time.Time // WhatsApp acknowledged; local cleanup can still be due.
 }
 
 // QRDeleteReceipt separates the relational delete from device unlink.

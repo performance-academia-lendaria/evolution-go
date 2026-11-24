@@ -2,6 +2,7 @@ package instance_repository
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -36,30 +37,52 @@ func pairingCheckpoint(attemptID string, phase instance_model.QRPairingPhase) cl
 	return gorm.Expr("jsonb_build_object('attempt_id', ?::text, 'phase', ?::text)", attemptID, phase)
 }
 
-// The first SDK save and recovery both take this lock. An old callback can't
-// save credentials after its reservation was released, even if WhatsApp
-// returns the same JID on a subsequent pairing.
-func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context) (bool, error)) error {
+var ErrQRPairingCredentialUncertain = errors.New("companion credential write has no verified outcome")
+
+func (i *instanceRepository) BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
+			Where("id = ? AND COALESCE(client_name, '') = ? AND pending_pairing_jid = ?", id, owner, jid).
+			Where("pending_pairing_checkpoint = ?", pairingCheckpoint(attemptID, instance_model.QRPairingReserved)).
+			Update("pending_pairing_checkpoint", gorm.Expr(
+				"jsonb_build_object('attempt_id', ?::text, 'phase', ?::text, 'credential_fingerprint', ?::text)",
+				attemptID, instance_model.QRPairingWriting, fingerprint)))
+	})
+}
+
+// The first SDK save and recovery both take the instance lock. The durable
+// writing phase remains even if the lock is lost before the auth store settles.
+func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
 		var instance instance_model.Instance
-		if err := tx.Select("id").
+		if err := tx.Select("id", "pending_pairing_checkpoint").
 			Where("id = ? AND COALESCE(client_name, '') = ? AND pending_pairing_jid = ?", id, owner, jid).
-			Where("pending_pairing_checkpoint = ?", pairingCheckpoint(attemptID, instance_model.QRPairingReserved)).
+			Where("pending_pairing_checkpoint ->> 'attempt_id' = ?", attemptID).
 			Take(&instance).Error; err != nil {
 			return err
 		}
-		saved, err := checkCredential(ctx)
+		checkpoint := *instance.PendingPairingCheckpoint
+		saved, err := checkCredential(ctx, checkpoint)
 		if err != nil {
 			return err
 		}
-		if saved {
+		switch {
+		case checkpoint.Phase == instance_model.QRPairingReserved && !saved:
 			return updateExistingInstance(tx.Model(&instance).
-				Update("pending_pairing_checkpoint", pairingCheckpoint(attemptID, instance_model.QRPairingCanConfirm)))
+				Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}))
+		case checkpoint.Phase == instance_model.QRPairingWriting && saved:
+			return updateExistingInstance(tx.Model(&instance).
+				Update("pending_pairing_checkpoint", gorm.Expr("jsonb_set(pending_pairing_checkpoint, '{phase}', to_jsonb(?::text))",
+					instance_model.QRPairingCanConfirm)))
+		case checkpoint.Phase == instance_model.QRPairingCanConfirm && saved:
+			return nil
+		default:
+			return ErrQRPairingCredentialUncertain
 		}
-		return updateExistingInstance(tx.Model(&instance).
-			Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}))
 	})
 }
 

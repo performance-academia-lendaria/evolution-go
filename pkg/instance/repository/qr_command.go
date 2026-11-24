@@ -279,6 +279,16 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 			if command.Cancel || command.AbsentOnly || (!command.Force && (current.Connected || unlinkJID != "" || isLive())) {
 				outcome = QRKept
 			} else {
+				if checkpoint := current.PendingPairingCheckpoint; current.PendingPairingJID != nil && checkpoint != nil {
+					switch checkpoint.Phase {
+					case instance_model.QRPairingReserved:
+						// This attempt never wrote a credential. Any auth
+						// row for this JID belongs to another attempt.
+						unlinkJID = ""
+					case instance_model.QRPairingWriting:
+						return ErrQRCommandConflict
+					}
+				}
 				if command.Force && unlinkJID != "" {
 					if err := lockQRDevice(tx, unlinkJID); err != nil {
 						return err
@@ -318,12 +328,6 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 				receipt.UnlinkProxy = &removed.Proxy
 			}
 			receipt.UnlinkDueAt = &now
-			if checkpoint := removed.PendingPairingCheckpoint; removed.PendingPairingJID != nil &&
-				checkpoint != nil && checkpoint.AttemptID != "" && checkpoint.Phase == instance_model.QRPairingReserved {
-				// The instance lock excludes any credential save that could
-				// authorize remote confirmation. Only local cleanup remains.
-				receipt.UnlinkCompletedAt = &now
-			}
 		}
 		if err := tx.Create(&receipt).Error; err != nil {
 			return err

@@ -11,7 +11,9 @@ import (
 	"gorm.io/gorm"
 )
 
-func credentialSaved(context.Context) (bool, error) { return true, nil }
+func credentialSaved(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
+	return true, nil
+}
 
 func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 	ctx := context.Background()
@@ -26,6 +28,9 @@ func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 		t.Fatalf("foreign host reserved pairing: %v", err)
 	}
 	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid, attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.BeginQRPairingCredential(ctx, id, owner, jid, attempt, "fixture"); err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid, attempt, credentialSaved); err != nil {
@@ -90,6 +95,9 @@ func TestQRPairingConfirmationIsAtomicAndCanBeRetriedAfterRestart(t *testing.T) 
 	if err := repo.UpdatePairing(ctx, id, jid, attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("an unstarted credential was marked connected: %v", err)
 	}
+	if err := repo.BeginQRPairingCredential(ctx, id, owner, jid, attempt, "fixture"); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid, attempt, credentialSaved); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +134,7 @@ func TestLegacyQRPairingClaimsUnownedInstanceWithExactPreviousJID(t *testing.T) 
 	if err := repo.ReserveQRPairing(ctx, id, owner, previous, replacement, attempt); err != nil {
 		t.Fatalf("legacy instance could not replace the missing device: %v", err)
 	}
-	if err := repo.ResolveQRPairingReservation(ctx, id, owner, replacement, attempt, func(context.Context) (bool, error) {
+	if err := repo.ResolveQRPairingReservation(ctx, id, owner, replacement, attempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
 		return false, nil
 	}); err != nil {
 		t.Fatal(err)
@@ -149,12 +157,12 @@ func TestAbandonedPairingDoesNotAllowAnOldCredentialWriterOnPostgres(t *testing.
 	}
 	restarted := NewInstanceRepository(db.Session(&gorm.Session{NewDB: true}))
 	authUnavailable := errors.New("auth store unavailable")
-	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context) (bool, error) {
+	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
 		return false, authUnavailable
 	}); !errors.Is(err, authUnavailable) {
 		t.Fatalf("a failed lookup lost its error: %v", err)
 	}
-	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context) (bool, error) {
+	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
 		return false, nil
 	}); err != nil {
 		t.Fatalf("the restarted service could not release the abandoned reservation: %v", err)
@@ -163,19 +171,26 @@ func TestAbandonedPairingDoesNotAllowAnOldCredentialWriterOnPostgres(t *testing.
 	if err := restarted.ReserveQRPairing(ctx, id, owner, "", jid, newAttempt); err != nil {
 		t.Fatalf("the same companion could not start a new attempt: %v", err)
 	}
-	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context) (bool, error) {
+	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid, oldAttempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
 		t.Error("stale generation reached the credential store")
 		return true, nil
 	}); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("stale generation could write the credential: %v", err)
 	}
+	if err := restarted.BeginQRPairingCredential(ctx, id, owner, jid, newAttempt, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, newAttempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
+		return false, nil
+	}); !errors.Is(err, ErrQRPairingCredentialUncertain) {
+		t.Fatalf("an empty read released a write with an uncertain outcome: %v", err)
+	}
 	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, newAttempt, credentialSaved); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, newAttempt, func(context.Context) (bool, error) {
-		t.Error("lookup must not clear a checkpoint that can reach WhatsApp")
+	if err := restarted.ResolveQRPairingReservation(ctx, id, owner, jid, newAttempt, func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
 		return false, nil
-	}); !errors.Is(err, gorm.ErrRecordNotFound) {
+	}); !errors.Is(err, ErrQRPairingCredentialUncertain) {
 		t.Fatalf("authorized pairing was treated as abandoned: %v", err)
 	}
 }
@@ -196,11 +211,14 @@ func TestForceDeletionSerializesWithFirstCredentialSaveOnPostgres(t *testing.T) 
 			if err := repo.ReserveQRPairing(ctx, id, owner, "", jid, attempt); err != nil {
 				t.Fatal(err)
 			}
+			if err := repo.BeginQRPairingCredential(ctx, id, owner, jid, attempt, "fixture"); err != nil {
+				t.Fatal(err)
+			}
 			entered, proceed := make(chan struct{}), make(chan struct{})
 			results := make(chan error, 1)
 			writeError := errors.New("first credential save interrupted")
 			go func() {
-				results <- repo.ResolveQRPairingReservation(ctx, id, owner, jid, attempt, func(writeCtx context.Context) (bool, error) {
+				results <- repo.ResolveQRPairingReservation(ctx, id, owner, jid, attempt, func(writeCtx context.Context, _ instance_model.QRPairingCheckpoint) (bool, error) {
 					close(entered)
 					select {
 					case <-proceed:
@@ -221,8 +239,9 @@ func TestForceDeletionSerializesWithFirstCredentialSaveOnPostgres(t *testing.T) 
 				t.Fatal("timed out entering credential write")
 			}
 			force := make(chan error, 1)
+			operation := uuid.NewString()
 			go func() {
-				command := QRDelete{InstanceID: id, OperationID: uuid.NewString(), ClientName: owner, Agent: id, Force: true, Fingerprint: "fixture"}
+				command := QRDelete{InstanceID: id, OperationID: operation, ClientName: owner, Agent: id, Force: true, Fingerprint: "fixture"}
 				_, _, err := repo.DeleteQR(ctx, command, nil)
 				force <- err
 			}()
@@ -236,16 +255,43 @@ func TestForceDeletionSerializesWithFirstCredentialSaveOnPostgres(t *testing.T) 
 			if err := <-results; saved && err != nil || !saved && !errors.Is(err, writeError) {
 				t.Fatalf("unexpected first save outcome: %v", err)
 			}
-			if err := <-force; err != nil {
-				t.Fatal(err)
+			forceErr := <-force
+			if !saved {
+				if !errors.Is(forceErr, ErrQRCommandConflict) {
+					t.Fatalf("force deletion retired a credential write with an uncertain result: %v", forceErr)
+				}
+				return
+			}
+			if forceErr != nil {
+				t.Fatal(forceErr)
 			}
 			job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().UTC().Add(time.Second))
-			if err != nil || job == nil || job.UnlinkJID == nil || *job.UnlinkJID != jid {
-				t.Fatalf("force deletion lost its cleanup obligation: %v", err)
-			}
-			if (job.UnlinkCompletedAt == nil) != saved {
-				t.Fatal("the deletion receipt did not distinguish local cleanup from possible remote pairing")
+			if err != nil || job == nil || job.OperationID != operation || job.UnlinkJID == nil || *job.UnlinkJID != jid ||
+				job.UnlinkCompletedAt != nil {
+				t.Fatalf("force deletion lost its pending remote unlink: %v", err)
 			}
 		})
+	}
+}
+
+func TestForceDeletionOfReservationDoesNotScheduleCredentialRemoval(t *testing.T) {
+	ctx := context.Background()
+	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	id, owner, jid, attempt := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid, attempt); err != nil {
+		t.Fatal(err)
+	}
+	command := QRDelete{InstanceID: id, OperationID: uuid.NewString(), ClientName: owner, Agent: id, Force: true, Fingerprint: "fixture"}
+	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
+		t.Fatalf("an unstarted reservation could not be retired: %v %v", outcome, err)
+	}
+	if job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().UTC().Add(time.Second)); err != nil || job != nil {
+		t.Fatalf("force deletion scheduled removal of a credential the attempt did not write: %v", err)
+	}
+	if err := repo.BeginQRPairingCredential(ctx, id, owner, jid, attempt, "fixture"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("retired instance could resume writing a credential: %v", err)
 	}
 }

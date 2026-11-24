@@ -39,19 +39,35 @@ func (r *pairingTestRepository) ReserveQRPairing(_ context.Context, _, _, _, jid
 	return nil
 }
 
-func (r *pairingTestRepository) ResolveQRPairingReservation(ctx context.Context, _, _, jid, attempt string, check func(context.Context) (bool, error)) error {
+func (r *pairingTestRepository) BeginQRPairingCredential(_ context.Context, _, _, jid, attempt, fingerprint string) error {
 	if r.reserved == nil || *r.reserved != jid || r.checkpoint == nil || r.checkpoint.AttemptID != attempt ||
 		r.checkpoint.Phase != instance_model.QRPairingReserved {
 		return gorm.ErrRecordNotFound
 	}
-	retained, err := check(ctx)
+	r.checkpoint = &instance_model.QRPairingCheckpoint{
+		AttemptID: attempt, Phase: instance_model.QRPairingWriting, CredentialFingerprint: fingerprint,
+	}
+	return nil
+}
+
+func (r *pairingTestRepository) ResolveQRPairingReservation(ctx context.Context, _, _, jid, attempt string, check func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error {
+	if r.reserved == nil || *r.reserved != jid || r.checkpoint == nil || r.checkpoint.AttemptID != attempt {
+		return gorm.ErrRecordNotFound
+	}
+	retained, err := check(ctx, *r.checkpoint)
 	if err != nil {
 		return err
 	}
-	if retained {
-		r.checkpoint = &instance_model.QRPairingCheckpoint{AttemptID: attempt, Phase: instance_model.QRPairingCanConfirm}
-	} else {
+	switch {
+	case r.checkpoint.Phase == instance_model.QRPairingWriting && retained:
+		updated := *r.checkpoint
+		updated.Phase = instance_model.QRPairingCanConfirm
+		r.checkpoint = &updated
+	case r.checkpoint.Phase == instance_model.QRPairingReserved && !retained:
 		r.reserved, r.checkpoint = nil, nil
+	case r.checkpoint.Phase == instance_model.QRPairingCanConfirm && retained:
+	default:
+		return instance_repository.ErrQRPairingCredentialUncertain
 	}
 	return nil
 }
@@ -85,6 +101,7 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	}
 	instance.PendingPairingJID = repo.reserved
 	instance.PendingPairingCheckpoint = repo.checkpoint
+	staleSnapshot := instance
 
 	dsn := "file:" + filepath.Join(t.TempDir(), "auth.db") + "?_pragma=foreign_keys(1)"
 	devices, err := sqlstore.New(ctx, "sqlite", dsn, nil)
@@ -94,7 +111,7 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	device := devices.NewDevice()
 	device.Container = confirmedLogoutStore{
 		DeviceContainer: device.Container,
-		putDevice:       w.guardFirstQRDeviceSave(run, instance.Id, cfg.ClientName, device.Container.PutDevice),
+		putDevice:       w.guardFirstQRDeviceSave(run, instance.Id, cfg.ClientName, devices, device.Container.PutDevice),
 		beforeDelete: func(_ context.Context, device *store.Device) error {
 			return w.recordClientLogout(run, instance.Id, device.GetJID().String())
 		},
@@ -136,10 +153,18 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, empty); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
 		t.Fatalf("an empty replacement store erased an authorized pairing: %v", err)
 	}
+	wrongDevice := empty.NewDevice()
+	wrongDevice.ID, wrongDevice.Account = &jid, device.Account
+	if err := wrongDevice.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, empty); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("a credential of the same JID but from a different attempt was recovered: %v", err)
+	}
 	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, "foreign-host", reopened); recovered != nil || !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("foreign host recovered a device: %v", err)
 	}
-	recovered, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, reopened)
+	recovered, err := loadQRPairingDevice(ctx, repo, &staleSnapshot, cfg.ClientName, reopened)
 	if err != nil || recovered.GetJID() != jid {
 		t.Fatalf("restart did not load the original device: %v", err)
 	}

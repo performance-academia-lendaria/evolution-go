@@ -100,6 +100,9 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if err := repository.ReserveQRPairing(context.Background(), id, stale.ClientName, "", jid, attempt); err != nil {
 		t.Fatal(err)
 	}
+	if err := repository.BeginQRPairingCredential(context.Background(), id, stale.ClientName, jid, attempt, "fixture"); err != nil {
+		t.Fatal(err)
+	}
 	if err := repository.ResolveQRPairingReservation(context.Background(), id, stale.ClientName, jid, attempt, credentialSaved); err != nil {
 		t.Fatal(err)
 	}

@@ -269,11 +269,40 @@ func migrate(db *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0))").Error; err != nil {
 			return err
 		}
-		return tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{})
+		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
+			return err
+		}
+		return installPairingCheckpointGuard(tx)
 	}); err != nil {
 		return err
 	}
 	return db.AutoMigrate(&message_model.Message{}, &label_model.Label{})
+}
+
+func installPairingCheckpointGuard(tx *gorm.DB) error {
+	var exists bool
+	if err := tx.Raw(`SELECT EXISTS (
+		SELECT 1 FROM pg_trigger WHERE tgrelid = 'instances'::regclass
+		AND tgname = 'instances_clear_stale_pairing_checkpoint' AND NOT tgisinternal)`).Scan(&exists).Error; err != nil || exists {
+		return err
+	}
+	// Old producers write only the JID. Invalidate any proof left by a
+	// newer producer before an old reservation can reuse the same JID.
+	if err := tx.Exec(`CREATE OR REPLACE FUNCTION clear_stale_pairing_checkpoint() RETURNS trigger
+		LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.pending_pairing_jid IS DISTINCT FROM OLD.pending_pairing_jid
+			   AND NEW.pending_pairing_checkpoint IS NOT DISTINCT FROM OLD.pending_pairing_checkpoint THEN
+				NEW.pending_pairing_checkpoint := NULL;
+			END IF;
+			RETURN NEW;
+		END;
+		$$`).Error; err != nil {
+		return err
+	}
+	return tx.Exec(`CREATE TRIGGER instances_clear_stale_pairing_checkpoint
+		BEFORE UPDATE OF pending_pairing_jid ON instances
+		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint()`).Error
 }
 
 func initAuthDB(config *config.Config) (*sql.DB, string, error) {

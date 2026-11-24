@@ -39,14 +39,16 @@ type Instance struct {
 }
 
 type QRPairingCheckpoint struct {
-	AttemptID string         `json:"attempt_id"`
-	Phase     QRPairingPhase `json:"phase"`
+	AttemptID             string         `json:"attempt_id"`
+	Phase                 QRPairingPhase `json:"phase"`
+	CredentialFingerprint string         `json:"credential_fingerprint,omitempty"`
 }
 
 type QRPairingPhase string
 
 const (
 	QRPairingReserved   QRPairingPhase = "reserved"
+	QRPairingWriting    QRPairingPhase = "writing"
 	QRPairingCanConfirm QRPairingPhase = "can_confirm"
 )
 
