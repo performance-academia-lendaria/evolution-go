@@ -3,6 +3,7 @@ package qrauth
 import (
 	"bytes"
 	"database/sql"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,17 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	_ "modernc.org/sqlite"
 )
+
+func TestSQLiteDeviceConnectionWithWindowsDrive(t *testing.T) {
+	driver, dsn := DeviceStoreConnection("", "C:/Evolution ? #")
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if driver != "sqlite" || parsed.Scheme != "file" || parsed.Host != "" || parsed.Path != "/C:/Evolution ? #/dbdata/main.db" {
+		t.Fatalf("unexpected SQLite drive path: %s", dsn)
+	}
+}
 
 func TestAuthMigrationSQLite(t *testing.T) {
 	t.Run("before SDK initialization", func(t *testing.T) {

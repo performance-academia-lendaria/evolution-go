@@ -56,6 +56,7 @@ import (
 	newsletter_service "github.com/evolution-foundation/evolution-go/pkg/newsletter/service"
 	passkey_handler "github.com/evolution-foundation/evolution-go/pkg/passkey/handler"
 	poll_handler "github.com/evolution-foundation/evolution-go/pkg/poll/handler"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	routes "github.com/evolution-foundation/evolution-go/pkg/routes"
 	send_handler "github.com/evolution-foundation/evolution-go/pkg/sendMessage/handler"
 	send_service "github.com/evolution-foundation/evolution-go/pkg/sendMessage/service"
@@ -319,6 +320,30 @@ func installPairingCheckpointGuard(tx *gorm.DB) error {
 	return tx.Exec(`CREATE TRIGGER instances_clear_stale_pairing_checkpoint
 		BEFORE UPDATE OF pending_pairing_jid, jid OR DELETE ON instances
 		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint()`).Error
+}
+
+func installQRAuthSchema(ctx context.Context, postgresDSN string) error {
+	var basePath string
+	if postgresDSN == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		basePath = filepath.Dir(exe)
+		if err := os.MkdirAll(filepath.Join(basePath, "dbdata"), 0751); err != nil {
+			return err
+		}
+	}
+	driver, dsn := qrauth.DeviceStoreConnection(postgresDSN, basePath)
+	if driver == "sqlite" {
+		dsn += "&_pragma=busy_timeout(5000)"
+	}
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return qrauth.Migrate(ctx, db, driver)
 }
 
 func initAuthDB(config *config.Config) (*sql.DB, string, error) {

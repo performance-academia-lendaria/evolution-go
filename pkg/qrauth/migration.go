@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strings"
 )
 
 // DeviceStoreConnection points at the whatsmeow credential store.
@@ -14,12 +15,16 @@ func DeviceStoreConnection(postgresDSN, basePath string) (driver, dsn string) {
 	if postgresDSN != "" {
 		return "postgres", postgresDSN
 	}
-	dsnURL := url.URL{
-		Scheme:   "file",
-		Path:     filepath.Join(basePath, "dbdata", "main.db"),
-		RawQuery: "_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL",
+	path := filepath.ToSlash(filepath.Join(basePath, "dbdata", "main.db"))
+	if strings.HasPrefix(path, "//") {
+		// Use an empty URI authority and keep the UNC path in the path component.
+		path = "//" + path
+	} else if len(path) > 2 && path[1:3] == ":/" {
+		path = "/" + path
 	}
-	return "sqlite", dsnURL.String()
+	pathURL := url.URL{Path: path}
+	const query = "_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL"
+	return "sqlite", "file:" + pathURL.EscapedPath() + "?" + query
 }
 
 //go:embed postgres.sql
