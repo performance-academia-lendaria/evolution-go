@@ -57,32 +57,42 @@ func TestAuthMigrationPostgres(t *testing.T) {
 	}
 	admin := stdlib.OpenDB(*cfg)
 	defer admin.Close()
-	for _, fresh := range []bool{true, false} {
-		dbName := "qr_auth_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-		if _, err := admin.Exec("CREATE DATABASE " + dbName); err != nil {
+	openSchema := func(t *testing.T) *sql.DB {
+		t.Helper()
+		schema := "qr_auth_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+		identifier := pgx.Identifier{schema}.Sanitize()
+		if _, err := admin.ExecContext(t.Context(), "CREATE SCHEMA "+identifier); err != nil {
 			t.Fatal(err)
 		}
-		defer admin.Exec("DROP DATABASE " + dbName)
-		cfg.Database = dbName
-		db := stdlib.OpenDB(*cfg)
-		defer db.Close()
-		if fresh {
-			if err := Migrate(t.Context(), db, "postgres"); err != nil {
-				t.Fatal(err)
+		testConfig := cfg.Copy()
+		testConfig.RuntimeParams["search_path"] = schema
+		db := stdlib.OpenDB(*testConfig)
+		t.Cleanup(func() {
+			_ = db.Close()
+			if _, err := admin.Exec("DROP SCHEMA " + identifier + " CASCADE"); err != nil {
+				t.Error(err)
 			}
-			assertEmptyAuthSchema(t, db)
-			if err := sqlstore.NewWithDB(db, "postgres", nil).Upgrade(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			testAuthUpgrade(t, db, "postgres")
-		}
+		})
+		return db
 	}
+	t.Run("before SDK initialization", func(t *testing.T) {
+		db := openSchema(t)
+		if err := Migrate(t.Context(), db, "postgres"); err != nil {
+			t.Fatal(err)
+		}
+		assertEmptyAuthSchema(t, db)
+		if err := sqlstore.NewWithDB(db, "postgres", nil).Upgrade(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("existing companion credential", func(t *testing.T) {
+		testAuthUpgrade(t, openSchema(t), "postgres")
+	})
 }
 
 func openTestSQLite(t *testing.T) *sql.DB {
 	t.Helper()
-	basePath := filepath.Join(t.TempDir(), "with ? and #")
+	basePath := filepath.Join(t.TempDir(), "with spaces and #")
 	if err := os.MkdirAll(filepath.Join(basePath, "dbdata"), 0751); err != nil {
 		t.Fatal(err)
 	}
