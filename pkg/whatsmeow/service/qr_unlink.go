@@ -123,7 +123,10 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	}
 	// This client is dedicated to unlink. Whatsmeow calls Device.Delete
 	// after a successful unlink or a LoggedOut response from WhatsApp.
-	device.Container = acknowledgedUnlinkStore{DeviceContainer: device.Container, acknowledge: acknowledge}
+	device.Container = confirmedLogoutStore{
+		DeviceContainer: device.Container,
+		beforeDelete:    func(ctx context.Context, _ *store.Device) error { return acknowledge(ctx) },
+	}
 	client := whatsmeow.NewClient(device, nil)
 	client.EnableAutoReconnect = false
 	client.BackgroundEventCtx = ctx
@@ -192,13 +195,13 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	return client.Logout(ctx)
 }
 
-type acknowledgedUnlinkStore struct {
+type confirmedLogoutStore struct {
 	store.DeviceContainer
-	acknowledge func(context.Context) error
+	beforeDelete func(context.Context, *store.Device) error
 }
 
-func (s acknowledgedUnlinkStore) DeleteDevice(ctx context.Context, device *store.Device) error {
-	if err := s.acknowledge(ctx); err != nil {
+func (s confirmedLogoutStore) DeleteDevice(ctx context.Context, device *store.Device) error {
+	if err := s.beforeDelete(ctx, device); err != nil {
 		return err
 	}
 	return s.DeviceContainer.DeleteDevice(ctx, device)

@@ -317,6 +317,10 @@ func (i instances) Disconnect(instance *instance_model.Instance) (*instance_mode
 
 	if client.IsConnected() {
 		if client.IsLoggedIn() {
+			if runtime, ok := i.whatsmeowService.(interface{ QRPairingPending(string) bool }); ok &&
+				runtime.QRPairingPending(instance.Id) {
+				return instance, whatsmeow_service.ErrQRPairingPending
+			}
 			i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Disconnection successful", instance.Id)
 			if err := i.stopAndWait(instance); err != nil {
 				return instance, err
@@ -355,7 +359,6 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 
 	stop := i.killChannel.Get(instance.Id)
 	if client.IsLoggedIn() && client.IsConnected() {
-		jid := client.Store.GetJID().String()
 		err := client.Logout(context.Background())
 		if err != nil {
 			return instance, err
@@ -363,10 +366,6 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 
 		instance.Connected = false
 		instance.Jid = ""
-		err = i.instanceRepository.UpdateLoggedOut(instance.Id, jid, "Logged out")
-		if err != nil {
-			return instance, err
-		}
 
 		select {
 		case stop <- true:

@@ -60,6 +60,11 @@ func (w *whatsmeowService) WithQRInstanceLifecycle(ctx context.Context, id strin
 	return run()
 }
 
+func (w *whatsmeowService) QRPairingPending(id string) bool {
+	value, found := w.starts.Load(id)
+	return found && value.(*clientRun).pairingCommit.Load()
+}
+
 func (w *whatsmeowService) QRInstanceWorkerReserved(id string) bool {
 	value, found := w.starts.Load(id)
 	return found && value.(*clientRun).ctx.Err() == nil
@@ -132,12 +137,20 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 			case <-time.After(10 * time.Millisecond):
 			}
 		}
-		if value, running := w.starts.Load(id); force && running && value.(*clientRun).pairingCommit.Load() {
-			writes.mu.Unlock()
-			return ErrQRPairingPending
-		}
 		fence = &qrRemovalFence{done: make(chan struct{})}
-		writes.fence.Store(fence)
+		if value, running := w.starts.Load(id); running {
+			active := value.(*clientRun)
+			active.pairingGate.Lock()
+			if force && active.pairingCommit.Load() {
+				active.pairingGate.Unlock()
+				writes.mu.Unlock()
+				return ErrQRPairingPending
+			}
+			writes.fence.Store(fence)
+			active.pairingGate.Unlock()
+		} else {
+			writes.fence.Store(fence)
+		}
 	}
 	finish := func(retired bool) {
 		if writes == nil {
@@ -240,7 +253,6 @@ func (mycli *MyClient) persistQRPairing(jid string) error {
 	}
 	err := mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid)
 	if err == nil {
-		mycli.run.pairedJID.Store(&jid)
 		mycli.run.pairingSaved.Store(true)
 	}
 	return err

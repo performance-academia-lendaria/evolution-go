@@ -147,7 +147,7 @@ type clientRun struct {
 	connectFinished atomic.Bool
 	pairingCommit   atomic.Bool
 	pairingSaved    atomic.Bool
-	pairedJID       atomic.Pointer[string]
+	pairingGate     sync.Mutex
 	pairingWrite    sync.Mutex
 	socket          atomic.Pointer[whatsmeow.Client]
 	writes          *instanceWrites
@@ -313,13 +313,13 @@ var ErrQRPairingPending = errors.New("device pairing still being persisted")
 func (w *whatsmeowService) retireClientForRestart(instanceID string) error {
 	if value, found := w.starts.Load(instanceID); found {
 		run := value.(*clientRun)
-		run.writes.mu.Lock()
+		run.pairingGate.Lock()
 		if run.pairingCommit.Load() && run.ctx.Err() == nil {
-			run.writes.mu.Unlock()
+			run.pairingGate.Unlock()
 			return ErrQRPairingPending
 		}
 		run.cancel()
-		run.writes.mu.Unlock()
+		run.pairingGate.Unlock()
 	}
 	w.retireClient(instanceID)
 	return nil
@@ -595,14 +595,21 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		if clientCtx.Err() != nil {
 			return false
 		}
+		id := cd.Instance.Id
+		deviceStore.Container = confirmedLogoutStore{
+			DeviceContainer: deviceStore.Container,
+			beforeDelete: func(_ context.Context, device *store.Device) error {
+				// The SDK reaches this callback after WhatsApp confirms the
+				// logout, while the exact device ID is still available.
+				return w.instanceRepository.UpdateLoggedOut(id, device.GetJID().String(), "")
+			},
+		}
 		client = whatsmeow.NewClient(deviceStore, clientLog)
-		jid := cd.Instance.Jid
-		run.pairedJID.Store(&jid)
 		client.BackgroundEventCtx = clientCtx
 		client.PrePairCallback = func(types.JID, string, string) bool {
-			run.writes.mu.RLock()
-			defer run.writes.mu.RUnlock()
-			if run.writes.retired || clientCtx.Err() != nil {
+			run.pairingGate.Lock()
+			defer run.pairingGate.Unlock()
+			if run.writes.fence.Load() != nil || clientCtx.Err() != nil {
 				return false
 			}
 			run.pairingCommit.Store(true)
@@ -2070,18 +2077,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		mycli.Instance.DisconnectReason = evt.Reason.String()
 		mycli.Instance.Connected = false
-		jid := mycli.Instance.Jid
-		if mycli.run != nil {
-			if saved := mycli.run.pairedJID.Load(); saved != nil {
-				jid = *saved
-			}
-		}
-		var err error
-		if jid != "" {
-			err = mycli.instanceRepository.UpdateLoggedOut(mycli.Instance.Id, jid, mycli.Instance.DisconnectReason)
-		} else {
-			err = mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, false, mycli.Instance.DisconnectReason)
-		}
+		err := mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, false, mycli.Instance.DisconnectReason)
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}

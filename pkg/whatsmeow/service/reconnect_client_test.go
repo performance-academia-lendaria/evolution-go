@@ -1003,9 +1003,9 @@ func TestQRUnlinkRetainsAuthWhenAcknowledgementCannotBeSaved(t *testing.T) {
 	local := &unlinkTestDeviceContainer{}
 	failed := errors.New("acknowledgement database unavailable")
 	ackErr := failed
-	device := &store.Device{Container: acknowledgedUnlinkStore{
+	device := &store.Device{Container: confirmedLogoutStore{
 		DeviceContainer: local,
-		acknowledge: func(context.Context) error {
+		beforeDelete: func(context.Context, *store.Device) error {
 			return ackErr
 		},
 	}}
@@ -1015,5 +1015,30 @@ func TestQRUnlinkRetainsAuthWhenAcknowledgementCannotBeSaved(t *testing.T) {
 	ackErr = nil
 	if err := device.Delete(context.Background()); err != nil || local.deletions != 1 || !device.Deleted {
 		t.Fatalf("confirmed unlink did not finish local cleanup: %v", err)
+	}
+}
+
+func TestRestartDoesNotWaitForAnUnrelatedInstanceDataWrite(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	w := &whatsmeowService{loggerWrapper: logger_wrapper.NewLoggerManager(cfg)}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		<-ctx.Done()
+		close(stopped)
+	}()
+	writes := &instanceWrites{}
+	writes.mu.RLock()
+	defer writes.mu.RUnlock()
+	w.starts.Store("fixture", &clientRun{ctx: ctx, cancel: cancel, stopped: stopped, writes: writes})
+	result := make(chan error, 1)
+	go func() { result <- w.retireClientForRestart("fixture") }()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("restart waited behind an unrelated data write")
 	}
 }

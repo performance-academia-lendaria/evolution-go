@@ -158,9 +158,12 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+		updates := map[string]any{"connected": false, "jid": "", "qrcode": ""}
+		if reason != "" {
+			updates["disconnect_reason"] = reason
+		}
 		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
-			Where("id = ? AND COALESCE(jid, '') = ?", id, jid).
-			Updates(map[string]any{"connected": false, "jid": "", "qrcode": "", "disconnect_reason": reason}))
+			Where("id = ? AND COALESCE(jid, '') = ?", id, jid).Updates(updates))
 	})
 }
 
