@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	config "github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -17,6 +19,7 @@ import (
 type InstanceHandler interface {
 	Create(ctx *gin.Context)
 	Connect(ctx *gin.Context)
+	ConnectByID(ctx *gin.Context)
 	Reconnect(ctx *gin.Context)
 	Disconnect(ctx *gin.Context)
 	Logout(ctx *gin.Context)
@@ -136,6 +139,33 @@ func (i *instanceHandler) Connect(ctx *gin.Context) {
 	}
 
 	instance, jid, eventString, err := i.instanceService.Connect(data, instance)
+	respondConnect(ctx, instance, jid, eventString, err)
+}
+
+func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
+	instanceID, err := uuid.Parse(ctx.Param("instanceId"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid instance ID"})
+		return
+	}
+	var data instance_service.ConnectStruct
+	if err := ctx.ShouldBindJSON(&data); err != nil || data.WebhookUrl == "" {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid connection request"})
+		return
+	}
+	instance, jid, events, err := i.instanceService.ConnectByID(&data, instanceID.String())
+	if errors.Is(err, instance_service.ErrInstanceWebhookConflict) {
+		ctx.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		ctx.JSON(http.StatusNotFound, gin.H{"error": "instance not found"})
+		return
+	}
+	respondConnect(ctx, instance, jid, events, err)
+}
+
+func respondConnect(ctx *gin.Context, instance *instance_model.Instance, jid, eventString string, err error) {
 	if err != nil {
 		ctx.JSON(instanceErrorStatus(err, http.StatusInternalServerError), gin.H{"error": err.Error()})
 		return

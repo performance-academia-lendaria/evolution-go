@@ -22,6 +22,7 @@ type InstanceRepository interface {
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	Update(*instance_model.Instance) error
+	UpdateConnectionSettings(*instance_model.Instance, bool) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error
 	UpdateProxy(userId string, proxy string) error
@@ -93,11 +94,38 @@ func (i *instanceRepository) GetConnectedInstanceByID(instanceId string) (*insta
 }
 
 func (i *instanceRepository) Update(instance *instance_model.Instance) error {
-	err := i.db.Save(&instance).Error
-	if err != nil {
-		logger.LogError("Error updating instance in DB: %v", err)
+	result := i.db.Model(&instance_model.Instance{}).
+		Where("id = ?", instance.Id).
+		Select("*").Omit("id").Updates(instance)
+	if result.Error != nil {
+		logger.LogError("Error updating instance in DB: %v", result.Error)
+		return result.Error
 	}
-	return err
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.Instance, preserveWebhook bool) error {
+	query := i.db.Model(&instance_model.Instance{}).Where("id = ?", instance.Id)
+	if preserveWebhook {
+		query = query.Where("(webhook IS NULL OR webhook = '' OR webhook = ?)", instance.Webhook)
+	}
+	result := query.Updates(map[string]interface{}{
+		"events":            instance.Events,
+		"webhook":           instance.Webhook,
+		"rabbitmq_enable":   instance.RabbitmqEnable,
+		"nats_enable":       instance.NatsEnable,
+		"web_socket_enable": instance.WebSocketEnable,
+	})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 func (i *instanceRepository) UpdateConnected(userId string, status bool, disconnectReason string) error {

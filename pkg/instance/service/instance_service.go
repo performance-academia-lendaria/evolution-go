@@ -28,6 +28,7 @@ import (
 type InstanceService interface {
 	Create(data *CreateStruct) (*instance_model.Instance, error)
 	Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error)
+	ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error)
 	Reconnect(instance *instance_model.Instance) error
 	Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error)
 	Logout(instance *instance_model.Instance) (*instance_model.Instance, error)
@@ -46,6 +47,8 @@ type InstanceService interface {
 	GetAdvancedSettings(instanceId string) (*instance_model.AdvancedSettings, error)
 	UpdateAdvancedSettings(instanceId string, settings *instance_model.AdvancedSettings) error
 }
+
+var ErrInstanceWebhookConflict = errors.New("instance is already configured with a different webhook")
 
 type instances struct {
 	instanceRepository instance_repository.InstanceRepository
@@ -206,7 +209,22 @@ func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) 
 	return createdInstance, nil
 }
 
+func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error) {
+	instance, err := i.instanceRepository.GetInstanceByID(instanceID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if instance.Webhook != "" && instance.Webhook != data.WebhookUrl {
+		return nil, "", "", ErrInstanceWebhookConflict
+	}
+	return i.connect(data, instance, true)
+}
+
 func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error) {
+	return i.connect(data, instance, false)
+}
+
+func (i instances) connect(data *ConnectStruct, instance *instance_model.Instance, preserveWebhook bool) (*instance_model.Instance, string, string, error) {
 	if !whatsmeow_service.WAVersionReady() {
 		return nil, "", "", whatsmeow_service.ErrWAVersionNotReady
 	}
@@ -238,7 +256,7 @@ func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instanc
 	instance.NatsEnable = data.NatsEnable
 	instance.WebSocketEnable = data.WebSocketEnable
 
-	err := i.instanceRepository.Update(instance)
+	err := i.instanceRepository.UpdateConnectionSettings(instance, preserveWebhook)
 	if err != nil {
 		i.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error updating instance: %s", instance.Id, err)
 		return nil, "", "", err
