@@ -26,6 +26,18 @@ func (i instances) CreateQR(ctx context.Context, data *CreateStruct, requireDefa
 	if err != nil {
 		return err
 	}
+	if requireDefaultProxy {
+		var proxy ProxyConfig
+		if err := json.Unmarshal([]byte(instance.Proxy), &proxy); err != nil {
+			return err
+		}
+		proxy.Required = true
+		stored, err := json.Marshal(proxy)
+		if err != nil {
+			return err
+		}
+		instance.Proxy = string(stored)
+	}
 	// Bind the receipt to the stable request. If the caller pins the
 	// default proxy, the repository also checks the saved instance.
 	body, err := json.Marshal(data)
@@ -77,7 +89,20 @@ func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string,
 		defer stop()
 		saved, readErr := i.instanceRepository.ReadQRDelete(readCtx, instanceID, operationID, i.config.ClientName, command.Fingerprint)
 		if readErr == nil {
-			return saved, nil
+			if saved == instance_repository.QRKept {
+				return saved, nil
+			}
+			// A terminal receipt can appear after the original callback gave
+			// up. Confirm retirement before this attempt reports success.
+			retireCtx, release := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer release()
+			retireErr := i.whatsmeowService.RemoveQRInstance(retireCtx, instanceID, command.Force,
+				func(func() bool) (string, *instance_model.Instance, error) {
+					return saved, nil, nil
+				})
+			if retireErr == nil {
+				return saved, nil
+			}
 		}
 	}
 	return outcome, err

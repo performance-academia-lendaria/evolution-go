@@ -850,3 +850,20 @@ func TestLegacyConnectRefreshesWorkerDuringStoreInitialization(t *testing.T) {
 		t.Fatalf("pending worker retained stale settings: %+v", run.data)
 	}
 }
+
+func TestPairCommitKeepsInstanceWithoutAConnectedSocket(t *testing.T) {
+	w := &whatsmeowService{}
+	run := &clientRun{ctx: context.Background()}
+	run.connectFinished.Store(true)
+	run.pairingCommit.Store(true)
+	w.starts.Store("pairing", run)
+	if err := w.RemoveQRInstance(context.Background(), "pairing", false,
+		func(isLive func() bool) (string, *instance_model.Instance, error) {
+			if !isLive() {
+				t.Fatal("delete would remove a device while authentication is being persisted")
+			}
+			return instance_repository.QRKept, nil, nil
+		}); err != nil {
+		t.Fatal(err)
+	}
+}

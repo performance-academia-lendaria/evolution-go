@@ -244,24 +244,34 @@ func (i *instanceRepository) GetAll(clientName string) ([]*instance_model.Instan
 func (i *instanceRepository) Delete(ctx context.Context, instance *instance_model.Instance) error {
 	// Use a separate deterministic command ID for the legacy endpoint. A
 	// durable tombstone prevents an old runtime from writing into a reused ID.
-	commandID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("evolution/legacy-delete/"+instance.Id)).String()
+	commandID := LegacyQRDeleteOperationID(instance.Id)
 	sum := sha256.Sum256([]byte(instance.Name))
 	digest := hex.EncodeToString(sum[:])
 	command := QRDelete{
 		InstanceID: instance.Id, OperationID: commandID, ClientName: instance.ClientName,
 		Agent: instance.Name, Fingerprint: digest, Force: true,
 	}
-	_, _, err := i.DeleteQR(ctx, command, nil)
-	if err == nil || errors.Is(err, ErrQRCommandConflict) {
+	outcome, _, err := i.DeleteQR(ctx, command, nil)
+	if err == nil {
+		if outcome != QRDeleted && outcome != QRAbsent {
+			return ErrQRCommandConflict
+		}
+		return nil
+	}
+	if errors.Is(err, ErrQRCommandConflict) {
 		return err
 	}
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
-	_, confirm := i.ReadQRDelete(readCtx, instance.Id, commandID, instance.ClientName, digest)
-	if confirm == nil {
+	outcome, confirm := i.ReadQRDelete(readCtx, instance.Id, commandID, instance.ClientName, digest)
+	if confirm == nil && (outcome == QRDeleted || outcome == QRAbsent) {
 		return nil
 	}
 	return err
+}
+
+func LegacyQRDeleteOperationID(instanceId string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("evolution/legacy-delete/"+instanceId)).String()
 }
 
 func deleteInstance(tx *gorm.DB, instanceId string) error {

@@ -68,6 +68,7 @@ type instances struct {
 }
 
 type ProxyConfig struct {
+	Required bool   `json:"required,omitempty"`
 	Protocol string `json:"protocol,omitempty"`
 	Port     string `json:"port"`
 	Password string `json:"password"`
@@ -653,6 +654,10 @@ func (i instances) SetProxy(id string, proxyConfig *ProxyConfig) error {
 		return fmt.Errorf("proxy port is required")
 	}
 
+	var previous ProxyConfig
+	if json.Unmarshal([]byte(instance.Proxy), &previous) == nil && previous.Required {
+		proxyConfig.Required = true
+	}
 	proxyConfig.Protocol = utils.NormalizeProxyProtocol(proxyConfig.Protocol, proxyConfig.Port)
 
 	// Convert proxy config to JSON
@@ -701,6 +706,10 @@ func (i instances) RemoveProxy(id string) error {
 		return err
 	}
 
+	var previous ProxyConfig
+	if json.Unmarshal([]byte(instance.Proxy), &previous) == nil && previous.Required {
+		return fmt.Errorf("required proxy cannot be removed")
+	}
 	instance.Proxy = ""
 
 	err = i.instanceRepository.UpdateProxy(id, instance.Proxy)

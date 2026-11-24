@@ -143,6 +143,7 @@ type MyClient struct {
 type clientRun struct {
 	qrEnding        atomic.Bool
 	connectFinished atomic.Bool
+	pairingCommit   atomic.Bool
 	socket          atomic.Pointer[whatsmeow.Client]
 	writes          *instanceWrites
 	dataMu          sync.Mutex
@@ -208,6 +209,7 @@ type UserCollection struct {
 }
 
 type ProxyConfig struct {
+	Required bool   `json:"required,omitempty"`
 	Protocol string `json:"protocol,omitempty"`
 	Host     string `json:"host"`
 	Password string `json:"password"`
@@ -407,7 +409,7 @@ func (w *whatsmeowService) ForceUpdateJid(instanceId string, number string) erro
 func (w *whatsmeowService) StartClient(cd *ClientData) {
 	unlock := w.lockLifecycle(cd.Instance.Id)
 	defer unlock()
-	w.startClient(cd)
+	w.startClient(cd, true)
 }
 
 func (w *whatsmeowService) HasQRWorker(id string) bool {
@@ -429,7 +431,7 @@ func (run *clientRun) live() bool {
 	return client != nil && client.IsConnected()
 }
 
-func (w *whatsmeowService) startClient(cd *ClientData) {
+func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	value, _ := w.instanceWrites.LoadOrStore(cd.Instance.Id, &instanceWrites{})
 	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: cd, writes: value.(*instanceWrites)}
@@ -442,7 +444,8 @@ func (w *whatsmeowService) startClient(cd *ClientData) {
 		if old.live() {
 			old.dataMu.Lock()
 			old.data = cd
-			if current := w.myClientPointer.Get(cd.Instance.Id); current != nil && (current.ctx == nil || current.ctx.Err() == nil) {
+			if current := w.myClientPointer.Get(cd.Instance.Id); current != nil && refreshPublished &&
+				(current.ctx == nil || current.ctx.Err() == nil) {
 				w.applyClientSettings(current, cd)
 			}
 			old.dataMu.Unlock()
@@ -531,6 +534,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	var client *whatsmeow.Client
 	var mycli *MyClient
 	var killChan chan bool
+	var proxyRequired bool
 	defer func() {
 		cancelClient()
 		if client != nil {
@@ -558,6 +562,15 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 		client = whatsmeow.NewClient(deviceStore, clientLog)
 		client.BackgroundEventCtx = clientCtx
+		client.PrePairCallback = func(types.JID, string, string) bool {
+			run.writes.mu.RLock()
+			defer run.writes.mu.RUnlock()
+			if run.writes.retired || clientCtx.Err() != nil {
+				return false
+			}
+			run.pairingCommit.Store(true)
+			return true
+		}
 		// A replacement owns a different channel; never consume its stop signal.
 		killChan = make(chan bool)
 		w.killChannel.Set(cd.Instance.Id, killChan)
@@ -580,6 +593,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 				}
 			}
 
+			proxyRequired = proxyConfig.Required
 			proxyProtocol := proxyConfig.Protocol
 			proxyHost := proxyConfig.Host
 			proxyPort := proxyConfig.Port
@@ -607,15 +621,17 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			}
 
 			proxyAddress, err := utils.BuildProxyAddress(proxyProtocol, proxyHost, proxyPort, proxyUsername, proxyPassword)
+			if err == nil {
+				err = client.SetProxyAddress(proxyAddress)
+			}
 			if err != nil {
+				if proxyRequired {
+					w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Required proxy could not be configured", cd.Instance.Id)
+					return false
+				}
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy error, continuing without proxy: %v", cd.Instance.Id, err)
 			} else {
-				err = client.SetProxyAddress(proxyAddress)
-				if err != nil {
-					w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy error, continuing without proxy: %v", cd.Instance.Id, err)
-				} else {
-					w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Proxy enabled (%s)", cd.Instance.Id, utils.NormalizeProxyProtocol(proxyProtocol, proxyPort))
-				}
+				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Proxy enabled (%s)", cd.Instance.Id, utils.NormalizeProxyProtocol(proxyProtocol, proxyPort))
 			}
 		}
 
@@ -685,7 +701,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Falha na segunda tentativa de conexão: %v", cd.Instance.Id, err)
 					return
 				}
-			} else if strings.Contains(err.Error(), "username/password authentication failed") {
+			} else if !proxyRequired && strings.Contains(err.Error(), "username/password authentication failed") {
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy authentication failed, attempting to connect without proxy", cd.Instance.Id)
 
 				// Desabilita o proxy
@@ -724,7 +740,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Falha na segunda tentativa de conexão: %v", cd.Instance.Id, err)
 					return
 				}
-			} else if strings.Contains(err.Error(), "username/password authentication failed") {
+			} else if !proxyRequired && strings.Contains(err.Error(), "username/password authentication failed") {
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy authentication failed during QR connection, attempting without proxy", cd.Instance.Id)
 
 				// Desabilita o proxy
@@ -1160,6 +1176,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 			}
 		}
+	case *events.PairError:
+		if mycli.run != nil {
+			mycli.run.pairingCommit.Store(false)
+		}
 	case *events.PairSuccess:
 		doWebhook = true
 		postMap["event"] = "PairSuccess"
@@ -1171,6 +1191,8 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return
 			}
+		} else if mycli.run != nil {
+			mycli.run.pairingCommit.Store(false)
 		}
 
 		myUserInfo, found := mycli.userInfoCache.Get(mycli.token)
@@ -2636,7 +2658,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string) err
 		}
 	}
 
-	w.startClient(clientData)
+	w.startClient(clientData, expectedWebhook != "")
 
 	return nil
 }
@@ -2949,8 +2971,12 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 		if w.HasQRWorker(id) {
 			return true
 		}
-		if _, running := w.starts.Load(id); !running {
+		value, running := w.starts.Load(id)
+		if !running {
 			return false
+		}
+		if value.(*clientRun).pairingCommit.Load() {
+			return true
 		}
 		current := w.runtimeClient(id)
 		return current != nil && current.WAClient != nil &&

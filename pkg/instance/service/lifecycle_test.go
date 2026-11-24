@@ -127,3 +127,39 @@ func TestDisconnectAcknowledgesOnlyAfterWorkerRetirement(t *testing.T) {
 		t.Fatal("disconnect did not complete after retirement")
 	}
 }
+
+type deleteRecoveryRepository struct {
+	instance_repository.InstanceRepository
+}
+
+func (deleteRecoveryRepository) ReadQRDelete(context.Context, string, string, string, string) (string, error) {
+	return instance_repository.QRDeleted, nil
+}
+
+type deleteRecoveryRuntime struct {
+	whatsmeow_service.WhatsmeowService
+	calls   int
+	retired bool
+}
+
+func (runtime *deleteRecoveryRuntime) RemoveQRInstance(_ context.Context, _ string, _ bool, commit func(func() bool) (string, *instance_model.Instance, error)) error {
+	runtime.calls++
+	if runtime.calls == 1 {
+		return context.DeadlineExceeded
+	}
+	outcome, _, err := commit(func() bool { return false })
+	runtime.retired = err == nil && outcome == instance_repository.QRDeleted
+	return err
+}
+
+func TestDeleteReceiptRecoveredAfterTimeoutRetiresRuntime(t *testing.T) {
+	runtime := &deleteRecoveryRuntime{}
+	service := instances{
+		config:             &config.Config{ClientName: "synthetic-host"},
+		instanceRepository: deleteRecoveryRepository{}, whatsmeowService: runtime,
+	}
+	outcome, err := service.DeleteQR(context.Background(), "instance", "operation", QRDeleteBody{Agent: "fixture", Mode: "force"})
+	if err != nil || outcome != instance_repository.QRDeleted || !runtime.retired {
+		t.Fatalf("receipt returned without retirement: outcome=%q retired=%t err=%v", outcome, runtime.retired, err)
+	}
+}

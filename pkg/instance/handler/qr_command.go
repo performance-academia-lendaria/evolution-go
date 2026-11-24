@@ -137,6 +137,10 @@ func qrDeletePath(ctx *gin.Context) (string, string, bool) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid instance or operation ID"})
 		return "", "", false
 	}
+	if operationID.String() == instance_repository.LegacyQRDeleteOperationID(instanceID.String()) {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "reserved operation ID"})
+		return "", "", false
+	}
 	return instanceID.String(), operationID.String(), true
 }
 
