@@ -2491,6 +2491,10 @@ func (w *whatsmeowService) startInstance(instanceId string, refreshSettings bool
 		return err
 	}
 
+	if refreshSettings && instance.ClientName != w.config.ClientName {
+		return gorm.ErrRecordNotFound
+	}
+
 	if instance.Proxy == "" && w.config.ProxyHost != "" && w.config.ProxyPort != "" && w.config.ProxyUsername != "" && w.config.ProxyPassword != "" {
 		proxyConfig := ProxyConfig{
 			Protocol: utils.NormalizeProxyProtocol(w.config.ProxyProtocol, w.config.ProxyPort),

@@ -20,6 +20,7 @@ import (
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+	"gorm.io/gorm"
 )
 
 type reconnectTestRepository struct {
@@ -353,6 +354,10 @@ func TestStartQrInstanceRefreshesTheReservedWorker(t *testing.T) {
 	}
 	if client.webhookUrl != instance.Webhook {
 		t.Fatal("already-published worker kept its stale settings")
+	}
+	instance.ClientName = "synthetic-foreign-host"
+	if err := service.StartQrInstance(id); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("an exact ID cannot reload an instance on a foreign host: %v", err)
 	}
 }
 
