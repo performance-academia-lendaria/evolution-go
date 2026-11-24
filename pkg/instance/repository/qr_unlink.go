@@ -49,3 +49,30 @@ func (i *instanceRepository) IsQRDeviceAssigned(ctx context.Context, jid string)
 	err := i.db.WithContext(ctx).Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE jid = ?)", jid).Scan(&assigned).Error
 	return assigned, err
 }
+
+var ErrQRDeviceUnlinkPending = errors.New("companion device unlink pending")
+
+func lockQRDevice(tx *gorm.DB, jid string) error {
+	return tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 7808121))", jid).Error
+}
+
+func (i *instanceRepository) updateQRDeviceAssignment(id, jid string, fields map[string]interface{}) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+		if jid != "" {
+			if err := lockQRDevice(tx, jid); err != nil {
+				return err
+			}
+			var pending bool
+			if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM qr_instance_commands WHERE unlink_jid = ? AND unlink_due_at IS NOT NULL)", jid).
+				Scan(&pending).Error; err != nil {
+				return err
+			}
+			if pending {
+				return ErrQRDeviceUnlinkPending
+			}
+		}
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(fields))
+	})
+}

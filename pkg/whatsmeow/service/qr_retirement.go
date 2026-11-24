@@ -37,6 +37,40 @@ func (mycli *MyClient) callQRGuardedWebhook(queue string, data []byte) {
 	}
 }
 
+func (w *whatsmeowService) lockQRInstance(ctx context.Context, id string) error {
+	for !w.lifecycles.TryLock(id) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		w.lifecycles.Unlock(id)
+		return err
+	}
+	return nil
+}
+
+func (w *whatsmeowService) WithQRInstanceLifecycle(ctx context.Context, id string, run func() error) error {
+	if err := w.lockQRInstance(ctx, id); err != nil {
+		return err
+	}
+	defer w.lifecycles.Unlock(id)
+	return run()
+}
+
+func (w *whatsmeowService) QRInstanceWorkerReserved(id string) bool {
+	value, found := w.starts.Load(id)
+	return found && value.(*clientRun).ctx.Err() == nil
+}
+
+func (mycli *MyClient) sendQRGuardedGlobal(event string, data []byte) {
+	if mycli.waitForQRRemoval() {
+		mycli.service.SendToGlobalQueues(event, data, mycli.userID)
+	}
+}
+
 func (w *whatsmeowService) QRRetirementScheduled(id string) bool {
 	_, scheduled := w.qrRetirements.Load(id)
 	return scheduled
@@ -68,12 +102,8 @@ func (w *whatsmeowService) qrRemovalWorker(ctx context.Context, id string) (bool
 }
 
 func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, force bool, commit func(func() bool) (string, *instance_model.Instance, error)) error {
-	for !w.lifecycles.TryLock(id) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
+	if err := w.lockQRInstance(ctx, id); err != nil {
+		return err
 	}
 	handedOff := false
 	defer func() {
@@ -180,8 +210,8 @@ func terminalQRRemoval(outcome string) bool {
 
 func (w *whatsmeowService) finishQRRetirement(id string, force bool, removed *instance_model.Instance, writes *instanceWrites) {
 	defer w.qrRetirements.Delete(id)
-	if force {
-		w.logoutRemovedClient(id)
+	if force && removed != nil && removed.Jid != "" {
+		w.logoutRemovedClient(id, removed.Jid)
 	}
 	w.retireClient(id)
 	if writes != nil {
@@ -194,14 +224,19 @@ func (w *whatsmeowService) finishQRRetirement(id string, force bool, removed *in
 	}
 }
 
-func (w *whatsmeowService) logoutRemovedClient(id string) {
+func (w *whatsmeowService) logoutRemovedClient(id, jid string) {
 	client := w.clientPointer.Get(id)
 	if client == nil || !client.IsConnected() || !client.IsLoggedIn() {
 		return
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := client.Logout(ctx)
+		assigned, err := w.instanceRepository.IsQRDeviceAssigned(ctx, jid)
+		if err != nil || assigned {
+			cancel()
+			return
+		}
+		err = client.Logout(ctx)
 		cancel()
 		if err == nil {
 			w.completeQRUnlink(id)
@@ -219,5 +254,22 @@ func (w *whatsmeowService) completeQRUnlink(id string) {
 	defer cancel()
 	if err := w.instanceRepository.CompleteQRUnlink(ctx, id); err != nil {
 		w.loggerWrapper.GetLogger(id).LogWarn("[%s] Could not confirm device unlink", id)
+	}
+}
+
+func (mycli *MyClient) retryQRPairingPersistence(jid string) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-mycli.run.ctx.Done():
+			return
+		case <-ticker.C:
+			err := mycli.instanceRepository.UpdatePairing(mycli.userID, jid)
+			if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+				mycli.run.pairingCommit.Store(false)
+				return
+			}
+		}
 	}
 }

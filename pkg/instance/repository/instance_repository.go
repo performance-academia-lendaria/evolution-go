@@ -190,12 +190,12 @@ func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.I
 }
 
 func (i *instanceRepository) UpdatePairing(id, jid string) error {
-	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(map[string]interface{}{
+	return i.updateQRDeviceAssignment(id, jid, map[string]interface{}{
 		"qrcode":            "",
 		"connected":         true,
 		"disconnect_reason": "",
 		"jid":               jid,
-	}))
+	})
 }
 
 func (i *instanceRepository) UpdateConnected(userId string, status bool, disconnectReason string) error {
@@ -211,7 +211,7 @@ func (i *instanceRepository) UpdateProxy(userId string, proxy string) error {
 }
 
 func (i *instanceRepository) UpdateJid(userId string, jid string) error {
-	return i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).Update("jid", jid).Error
+	return i.updateQRDeviceAssignment(userId, jid, map[string]interface{}{"jid": jid})
 }
 
 func (i *instanceRepository) GetAllConnectedInstances() ([]*instance_model.Instance, error) {

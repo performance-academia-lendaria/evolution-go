@@ -79,6 +79,9 @@ func (i *instanceHandler) ReadQRCreate(ctx *gin.Context) {
 	if json.Unmarshal([]byte(instance.Proxy), &proxy) == nil {
 		if hash := i.proxyFingerprint(proxy.Host, proxy.Port, proxy.Username, proxy.Password, proxy.Protocol); hash != "" {
 			reply["proxyFingerprint"] = hash
+			if proxy.Required {
+				reply["proxyRequired"] = true
+			}
 		}
 	}
 	ctx.JSON(http.StatusOK, gin.H{"data": reply})

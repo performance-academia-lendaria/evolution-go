@@ -134,8 +134,7 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 					return ErrQRCommandConflict
 				}
 				if !required {
-					if recordErr == nil || current.Connected || current.Jid != "" || current.Qrcode != "" ||
-						(current.Webhook != "" && current.Webhook != "disabled") || pin.HasWorker() {
+					if current.Connected || current.Jid != "" || current.Qrcode != "" || pin.HasWorker() {
 						return ErrQRCommandConflict
 					}
 					if matchesDefault, _ := pin.Match(requested.Proxy); !matchesDefault {
@@ -147,6 +146,9 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 				}
 			}
 			if recordErr == nil {
+				if pin != nil && receipt.Fingerprint != fingerprint {
+					return tx.Model(&receipt).Update("fingerprint", fingerprint).Error
+				}
 				return nil
 			}
 		} else {
@@ -251,6 +253,11 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 			if command.Cancel || (!command.Force && (current.Connected || isLive())) {
 				outcome = QRKept
 			} else {
+				if command.Force && current.Jid != "" {
+					if err := lockQRDevice(tx, current.Jid); err != nil {
+						return err
+					}
+				}
 				if err := deleteInstance(tx, command.InstanceID); err != nil {
 					return err
 				}

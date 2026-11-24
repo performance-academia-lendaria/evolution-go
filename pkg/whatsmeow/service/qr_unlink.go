@@ -80,8 +80,13 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		return err
 	}
 	device, err := container.GetDevice(ctx, jid)
-	if err != nil || device == nil {
-		return errors.New("saved companion credentials unavailable")
+	if err != nil {
+		return err
+	}
+	if device == nil {
+		// Logout removes the device from the auth store before the result is
+		// written back. A successful lookup with no credentials is terminal.
+		return nil
 	}
 	client := whatsmeow.NewClient(device, nil)
 	client.EnableAutoReconnect = false

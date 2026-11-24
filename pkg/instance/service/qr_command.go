@@ -68,12 +68,23 @@ func (i instances) CreateQR(ctx context.Context, data *CreateStruct, expectedPro
 	}
 	instance.Proxy = string(stored)
 	digest = sha256.Sum256(append(append(body, 0), []byte(expectedProxy)...))
-	return i.instanceRepository.CreateQR(ctx, instance, hex.EncodeToString(digest[:]), false,
-		instance_repository.QRProxyPin{
-			LegacyFingerprint: legacyFingerprint,
-			Match:             matchProxy,
-			HasWorker:         func() bool { return i.whatsmeowService.HasQRWorker(instance.Id) },
-		})
+	hasWorker := i.whatsmeowService.HasQRWorker
+	persist := func() error {
+		return i.instanceRepository.CreateQR(ctx, instance, hex.EncodeToString(digest[:]), false,
+			instance_repository.QRProxyPin{
+				LegacyFingerprint: legacyFingerprint,
+				Match:             matchProxy,
+				HasWorker:         func() bool { return hasWorker(instance.Id) },
+			})
+	}
+	if runtime, ok := i.whatsmeowService.(interface {
+		WithQRInstanceLifecycle(context.Context, string, func() error) error
+		QRInstanceWorkerReserved(string) bool
+	}); ok {
+		hasWorker = runtime.QRInstanceWorkerReserved
+		return runtime.WithQRInstanceLifecycle(ctx, instance.Id, persist)
+	}
+	return persist()
 }
 
 func (i instances) ReadQRDelete(ctx context.Context, instanceID, operationID string) (string, error) {

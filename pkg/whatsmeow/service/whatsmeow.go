@@ -960,7 +960,7 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 			if values, err := json.Marshal(postMap); err == nil {
 				go mycli.callQRGuardedWebhook(queueName, values)
 				if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
-					go mycli.service.SendToGlobalQueues("QRCode", values, instanceID)
+					go mycli.sendQRGuardedGlobal("QRCode", values)
 				}
 			} else {
 				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to marshal JSON for queue", instanceID)
@@ -1034,7 +1034,7 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	if values, err := json.Marshal(postMap); err == nil {
 		go mycli.callQRGuardedWebhook(queueName, values)
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
-			go mycli.service.SendToGlobalQueues("QRTimeout", values, instanceID)
+			go mycli.sendQRGuardedGlobal("QRTimeout", values)
 		}
 	}
 
@@ -1178,6 +1178,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating paired instance: %s", mycli.userID, err)
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return
+			}
+			if mycli.run != nil {
+				go mycli.retryQRPairingPersistence(jid)
 			}
 		} else if mycli.run != nil {
 			mycli.run.pairingCommit.Store(false)
