@@ -262,9 +262,16 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 }
 
 func migrate(db *gorm.DB) {
-	err := db.AutoMigrate(&instance_model.Instance{}, &message_model.Message{}, &label_model.Label{})
-
-	if err != nil {
+	if err := db.AutoMigrate(&instance_model.Instance{}, &message_model.Message{}, &label_model.Label{}); err != nil {
+		log.Fatal(err)
+	}
+	// Multiple hosts can share the Evolution Go database and start together.
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0))").Error; err != nil {
+			return err
+		}
+		return tx.AutoMigrate(&instance_model.QRCommand{})
+	}); err != nil {
 		log.Fatal(err)
 	}
 }
