@@ -98,14 +98,18 @@ func deviceFingerprint(device *store.Device) string {
 	return hex.EncodeToString(hash[:])
 }
 
-// A structured database rejection can be checked after the statement has
-// finished. A transport error cannot establish when the server stopped.
-func canCheckRejectedCredentialWrite(err error) bool {
+// A rejected PostgreSQL statement is atomic. Connection failures and
+// client-side deadlines carry no such proof.
+func postgresCredentialWriteRejected(err error) bool {
 	var postgresError interface{ SQLState() string }
 	if errors.As(err, &postgresError) {
 		state := postgresError.SQLState()
 		return state == "25006" || strings.HasPrefix(state, "23") || strings.HasPrefix(state, "42")
 	}
+	return false
+}
+
+func canCheckSQLiteCredentialWrite(err error) bool {
 	var sqliteError *sqlite.Error
 	if errors.As(err, &sqliteError) {
 		switch sqliteError.Code() & 0xff {
@@ -178,7 +182,9 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 				}
 				writeMayHaveCommitted = true
 				if err := put(writeCtx, device); err != nil {
-					if canCheckRejectedCredentialWrite(err) {
+					if postgresCredentialWriteRejected(err) {
+						writeMayHaveCommitted = false
+					} else if canCheckSQLiteCredentialWrite(err) {
 						// SQLite may retain an insert when a trigger reports
 						// a constraint error. Verify the actual store first.
 						persisted, readErr := devices.GetDevice(writeCtx, jid)

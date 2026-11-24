@@ -222,13 +222,14 @@ func TestQRPairingReleasesAReservedAttemptWithoutTouchingTheAuthStore(t *testing
 }
 
 type failingPairingDeviceLookup struct {
-	err   error
-	calls int
+	err        error
+	calls      int
+	successful int
 }
 
 func (s *failingPairingDeviceLookup) GetDevice(context.Context, types.JID) (*store.Device, error) {
 	s.calls++
-	if s.calls == 1 {
+	if s.calls <= s.successful {
 		return nil, nil
 	}
 	return nil, s.err
@@ -244,7 +245,7 @@ func TestFirstPairingSaveReleasesItsMarkerWhenItNeverInvokesTheWrite(t *testing.
 	if !w.reserveQRPairing(run, "fixture", cfg.ClientName, "", jid) {
 		t.Fatal("could not reserve pairing")
 	}
-	lookup := &failingPairingDeviceLookup{err: errors.New("auth store failed before write")}
+	lookup := &failingPairingDeviceLookup{err: errors.New("auth store failed before write"), successful: 1}
 	save := w.guardFirstQRDeviceSave(run, "fixture", cfg.ClientName, lookup, func(context.Context, *store.Device) error {
 		t.Error("the auth write ran despite the storage error")
 		return nil
@@ -287,7 +288,8 @@ func TestFirstPairingSaveDistinguishesAWriteRejectionFromAnUncertainResult(t *te
 			defer devices.Close()
 			device := devices.NewDevice()
 			device.ID = &jid
-			save := w.guardFirstQRDeviceSave(run, "fixture", cfg.ClientName, devices,
+			lookup := &failingPairingDeviceLookup{err: errors.New("auth store lookup unavailable after write"), successful: 2}
+			save := w.guardFirstQRDeviceSave(run, "fixture", cfg.ClientName, lookup,
 				func(context.Context, *store.Device) error { return scenario.err })
 			if err := save(ctx, device); !errors.Is(err, scenario.err) {
 				t.Fatalf("unexpected result from the first credential save: %v", err)
@@ -331,7 +333,7 @@ func TestFirstPairingSaveKeepsACredentialRetainedDespiteAnSQLiteError(t *testing
 		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
 	}
 	save := w.guardFirstQRDeviceSave(run, "fixture", cfg.ClientName, devices, devices.PutDevice)
-	if err := save(ctx, device); !canCheckRejectedCredentialWrite(err) {
+	if err := save(ctx, device); !canCheckSQLiteCredentialWrite(err) {
 		t.Fatalf("expected a constraint error from the credential write: %v", err)
 	}
 	persisted, err := devices.GetDevice(ctx, jid)
