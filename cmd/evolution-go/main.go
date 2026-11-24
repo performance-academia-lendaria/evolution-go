@@ -263,19 +263,17 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 	return r
 }
 
-func migrate(db *gorm.DB) {
-	if err := db.AutoMigrate(&instance_model.Instance{}, &message_model.Message{}, &label_model.Label{}); err != nil {
-		log.Fatal(err)
-	}
+func migrate(db *gorm.DB) error {
 	// Multiple hosts can share the Evolution Go database and start together.
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0))").Error; err != nil {
 			return err
 		}
-		return tx.AutoMigrate(&instance_model.QRCommand{})
+		return tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{})
 	}); err != nil {
-		log.Fatal(err)
+		return err
 	}
+	return db.AutoMigrate(&message_model.Message{}, &label_model.Label{})
 }
 
 func initAuthDB(config *config.Config) (*sql.DB, string, error) {
@@ -394,7 +392,9 @@ func main() {
 		defer sqliteDB.Close()
 	}
 
-	migrate(db)
+	if err := migrate(db); err != nil {
+		log.Fatal(err)
+	}
 
 	// Include instance-specific proxies without exposing their credentials in logs.
 	go whatsmeow_service.RetryWAVersionInitialization(versionCtx, cfg, func(ctx context.Context) ([]string, error) {
