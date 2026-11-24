@@ -182,7 +182,10 @@ func TestPairingRetryDeliversAfterTheSingleSuccessfulWrite(t *testing.T) {
 		run: run, WAClient: whatsmeow.NewClient(&store.Device{}, nil), instanceRepository: repo,
 		service: receiver, config: cfg, Instance: &instance_model.Instance{}, passkeyCeremony: ceremony.NewStore(),
 		loggerWrapper: logger_wrapper.NewLoggerManager(cfg), userInfoCache: cache.New(cache.NoExpiration, 0),
+		userID: "fixture", token: "fixture-token",
 	}
+	originalInfo := Values{map[string]string{"Id": client.userID, "Token": client.token}}
+	client.userInfoCache.Set(client.token, originalInfo, cache.NoExpiration)
 	run.pairingRetry.Store(true)
 	client.retryQRPairingPersistence(value, &events.PairSuccess{ID: jid}, &run.pairingRetry)
 	select {
@@ -192,6 +195,10 @@ func TestPairingRetryDeliversAfterTheSingleSuccessfulWrite(t *testing.T) {
 	}
 	if repo.confirmed != 1 {
 		t.Fatalf("notification tried to persist the same pairing %d times", repo.confirmed)
+	}
+	info, ok := client.userInfoCache.Get(client.token)
+	if !ok || info.(Values).Get("Jid") != value || originalInfo.Get("Jid") != "" {
+		t.Fatal("the cache must retain the recovered JID without mutating an active reader's snapshot")
 	}
 	run.pairedJID.Store(nil) // A recorded remote logout overtook a deferred notification.
 	client.handleEvent(&events.PairSuccess{ID: jid}, value)

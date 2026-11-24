@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"image/png"
+	"maps"
 	"math/rand"
 	"os"
 	"strconv"
@@ -2409,7 +2410,9 @@ func (mycli *MyClient) updateCachedPairingJID(jid string) {
 	}
 	cached := info.(Values)
 	if cached.Get("Id") == mycli.userID {
-		mycli.userInfoCache.Set(mycli.token, utils.UpdateUserInfo(info, "Jid", jid), cache.NoExpiration)
+		updated := maps.Clone(cached.m)
+		updated["Jid"] = jid
+		mycli.userInfoCache.Set(mycli.token, Values{updated}, cache.NoExpiration)
 	}
 }
 
