@@ -140,6 +140,20 @@ definitions:
       websocketEnable:
         type: string
     type: object
+  github_com_evolution-foundation_evolution-go_pkg_instance_service.QRDeleteBody:
+    properties:
+      agent:
+        type: string
+      mode:
+        enum:
+        - disconnected
+        - force
+        - cancel
+        type: string
+    required:
+    - agent
+    - mode
+    type: object
   github_com_EvolutionAPI_evolution-go_pkg_instance_service.CreateStruct:
     properties:
       advancedSettings:
@@ -8326,6 +8340,132 @@ paths:
           schema:
             $ref: '#/definitions/gin.H'
       summary: Get instance QR code
+      tags:
+      - Instance
+  /instance/qr-create/{instanceId}:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Host administration key
+        in: header
+        name: apikey
+        required: true
+        type: string
+      - description: Reserved instance UUID
+        in: path
+        name: instanceId
+        required: true
+        type: string
+      - description: Instance settings
+        in: body
+        name: instance
+        required: true
+        schema:
+          $ref: '#/definitions/github_com_EvolutionAPI_evolution-go_pkg_instance_service.CreateStruct'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/gin.H'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/gin.H'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/gin.H'
+        "410":
+          description: Gone
+          schema:
+            $ref: '#/definitions/gin.H'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/gin.H'
+      summary: Create a QR connection with a durable result
+      tags:
+      - Instance
+  /instance/qr-delete/{instanceId}/{operationId}:
+    get:
+      parameters:
+      - description: Host administration key
+        in: header
+        name: apikey
+        required: true
+        type: string
+      - description: Exact instance UUID
+        in: path
+        name: instanceId
+        required: true
+        type: string
+      - description: Deletion command UUID
+        in: path
+        name: operationId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/gin.H'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/gin.H'
+      summary: Read a durable QR deletion outcome
+      tags:
+      - Instance
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: Host administration key
+        in: header
+        name: apikey
+        required: true
+        type: string
+      - description: Exact instance UUID
+        in: path
+        name: instanceId
+        required: true
+        type: string
+      - description: Deletion command UUID
+        in: path
+        name: operationId
+        required: true
+        type: string
+      - description: Agent and deletion mode
+        in: body
+        name: command
+        required: true
+        schema:
+          $ref: '#/definitions/github_com_evolution-foundation_evolution-go_pkg_instance_service.QRDeleteBody'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/gin.H'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/gin.H'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/gin.H'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/gin.H'
+      summary: Execute or cancel an exact QR deletion command
       tags:
       - Instance
   /instance/qr-provisioning:

@@ -20,6 +20,9 @@ import (
 )
 
 type InstanceHandler interface {
+	CreateQR(ctx *gin.Context)
+	DeleteQR(ctx *gin.Context)
+	ReadQRDelete(ctx *gin.Context)
 	Create(ctx *gin.Context)
 	Connect(ctx *gin.Context)
 	ConnectByID(ctx *gin.Context)
@@ -65,47 +68,14 @@ func (i *instanceHandler) Create(ctx *gin.Context) {
 		return
 	}
 
-	if data.Name == "" {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": "name is required"})
+	if data == nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid create request"})
 		return
 	}
-
-	if data.Token == "" {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": "token is required"})
+	if err := validateCreate(data); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-
-	if data.Proxy != nil {
-		if data.Proxy.Port == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "proxy port is required"})
-			return
-		}
-
-		if data.Proxy.Password == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "proxy password is required"})
-			return
-		}
-
-		if data.Proxy.Username == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "proxy username is required"})
-			return
-		}
-
-		if data.Proxy.Host == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "proxy host is required"})
-			return
-		}
-	} else {
-		if i.config.ProxyHost != "" && i.config.ProxyPort != "" && i.config.ProxyUsername != "" && i.config.ProxyPassword != "" {
-			data.Proxy = &instance_service.ProxyConfig{
-				Host:     i.config.ProxyHost,
-				Port:     i.config.ProxyPort,
-				Username: i.config.ProxyUsername,
-				Password: i.config.ProxyPassword,
-			}
-		}
-	}
-
 	createdInstance, err := i.instanceService.Create(data)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -113,6 +83,27 @@ func (i *instanceHandler) Create(ctx *gin.Context) {
 	}
 
 	ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": createdInstance})
+}
+
+func validateCreate(data *instance_service.CreateStruct) error {
+	switch {
+	case data.Name == "":
+		return errors.New("name is required")
+	case data.Token == "":
+		return errors.New("token is required")
+	case data.Proxy == nil:
+		return nil
+	case data.Proxy.Port == "":
+		return errors.New("proxy port is required")
+	case data.Proxy.Password == "":
+		return errors.New("proxy password is required")
+	case data.Proxy.Username == "":
+		return errors.New("proxy username is required")
+	case data.Proxy.Host == "":
+		return errors.New("proxy host is required")
+	default:
+		return nil
+	}
 }
 
 // Connect to instance
@@ -215,6 +206,7 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, gin.H{"data": gin.H{
 		"exactConnect": true,
+		"qrCommands":   1,
 		"ready":        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
 	}})
 }

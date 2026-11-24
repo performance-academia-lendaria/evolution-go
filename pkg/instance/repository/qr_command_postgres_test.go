@@ -1,0 +1,119 @@
+package instance_repository
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+)
+
+func TestQRCommandsOnPostgres(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	ctx := context.Background()
+	repo := NewInstanceRepository(db)
+	id := uuid.NewString()
+	fingerprint := strings.Repeat("a", 64)
+	requested := instance_model.Instance{Id: id, Name: id, Token: id, ClientName: "synthetic-host"}
+	command := func() QRDelete {
+		return QRDelete{
+			InstanceID: id, OperationID: uuid.NewString(), ClientName: requested.ClientName,
+			Agent: id, Fingerprint: fingerprint,
+		}
+	}
+	notLive := func() bool { return false }
+
+	// A failing receipt INSERT must roll back the creation.
+	if err := repo.CreateQR(ctx, requested, fingerprint+"a"); err == nil {
+		t.Fatal("invalid receipt unexpectedly committed")
+	}
+	if _, err := repo.GetInstanceByID(id); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("instance committed without its receipt: %v", err)
+	}
+
+	// The callers use different pool connections and lose the first response.
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- repo.CreateQR(ctx, requested, fingerprint) }()
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count int64
+	if err := db.Model(&instance_model.QRCommand{}).
+		Where("instance_id = ?", id).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("concurrent creates produced %d receipts: %v", count, err)
+	}
+	if err := repo.CreateQR(ctx, requested, strings.Repeat("b", 64)); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("changed request did not conflict: %v", err)
+	}
+
+	if err := repo.UpdateConnected(id, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	protected := command()
+	outcome, _, err := repo.DeleteQR(ctx, protected, notLive)
+	if err != nil || outcome != QRKept {
+		t.Fatalf("connected instance must be kept: %q %v", outcome, err)
+	}
+	if err := repo.UpdateConnected(id, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	outcome, _, err = repo.DeleteQR(ctx, protected, notLive)
+	if err != nil || outcome != QRKept {
+		t.Fatalf("a delayed command overrode its stored cancellation: %q %v", outcome, err)
+	}
+	if outcome, err := repo.ReadQRDelete(ctx, id, protected.OperationID, "foreign-host"); outcome != "" || !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("foreign host obtained a deletion receipt: %q %v", outcome, err)
+	}
+
+	broken := command()
+	broken.Fingerprint += "a"
+	if _, _, err := repo.DeleteQR(ctx, broken, notLive); err == nil {
+		t.Fatal("invalid deletion receipt unexpectedly committed")
+	}
+	if _, err := repo.GetInstanceByID(id); err != nil {
+		t.Fatalf("failed receipt did not roll back deletion: %v", err)
+	}
+
+	removal := command()
+	outcome, _, err = repo.DeleteQR(ctx, removal, notLive)
+	if err != nil || outcome != QRDeleted {
+		t.Fatalf("disconnected instance not deleted: %q %v", outcome, err)
+	}
+	// A new repository instance represents a restarted process.
+	peer := NewInstanceRepository(db.Session(&gorm.Session{NewDB: true}))
+	if outcome, err := peer.ReadQRDelete(ctx, id, removal.OperationID, requested.ClientName); err != nil || outcome != QRDeleted {
+		t.Fatalf("deleted receipt did not survive restart: %q %v", outcome, err)
+	}
+	if err := peer.CreateQR(ctx, requested, fingerprint); !errors.Is(err, ErrQRInstanceRetired) {
+		t.Fatalf("delayed create revived the old UUID: %v", err)
+	}
+	if _, err := peer.Create(requested); !errors.Is(err, ErrQRInstanceRetired) {
+		t.Fatalf("legacy create revived a retired coordinated UUID: %v", err)
+	}
+}
+
+func TestQRDeletionCanRetireAnAbsentUUID(t *testing.T) {
+	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	ctx := context.Background()
+	id := uuid.NewString()
+	agent := uuid.NewString()
+	fingerprint := strings.Repeat("a", 64)
+	command := QRDelete{
+		InstanceID: id, OperationID: uuid.NewString(), ClientName: "synthetic-host",
+		Agent: agent, Fingerprint: fingerprint,
+	}
+	outcome, _, err := repo.DeleteQR(ctx, command, func() bool { return false })
+	if err != nil || outcome != QRAbsent {
+		t.Fatalf("initial absence must be durable: %q %v", outcome, err)
+	}
+	if err := repo.CreateQR(ctx, instance_model.Instance{Id: id, Name: agent, Token: agent, ClientName: command.ClientName}, fingerprint); !errors.Is(err, ErrQRInstanceRetired) {
+		t.Fatalf("old create reached the producer after confirmed removal: %v", err)
+	}
+}

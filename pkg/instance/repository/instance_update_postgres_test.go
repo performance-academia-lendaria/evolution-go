@@ -15,7 +15,8 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestExactConnectionSettingsOnPostgres(t *testing.T) {
+func newQRPostgresTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
 	dsn := os.Getenv("EVOLUTION_QR_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set EVOLUTION_QR_TEST_DATABASE_URL to run with disposable PostgreSQL")
@@ -31,11 +32,15 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&instance_model.Instance{}, &label_model.Label{}, &message_model.Message{}); err != nil {
+	if err := db.AutoMigrate(&instance_model.Instance{}, &label_model.Label{}, &message_model.Message{}, &instance_model.QRCommand{}); err != nil {
 		t.Fatal(err)
 	}
 
-	repository := NewInstanceRepository(db)
+	return db
+}
+
+func TestExactConnectionSettingsOnPostgres(t *testing.T) {
+	repository := NewInstanceRepository(newQRPostgresTestDB(t))
 	id := uuid.NewString()
 	stale := instance_model.Instance{Id: id, Name: id, Token: id, ClientName: "synthetic-host", Webhook: "disabled"}
 	if _, err := repository.Create(stale); err != nil {

@@ -413,11 +413,22 @@ func TestReconnectRetiresWorkerStillInitializingStore(t *testing.T) {
 }
 
 func TestStartClientWaitsForRetiringReservation(t *testing.T) {
+	t.Run("canceled", func(t *testing.T) { checkStartWaitsForRetirement(t, false) })
+	t.Run("QR timeout", func(t *testing.T) { checkStartWaitsForRetirement(t, true) })
+}
+
+func checkStartWaitsForRetirement(t *testing.T, qrTimeout bool) {
+	t.Helper()
 	resetWAVersionInitializationForTest()
 	t.Cleanup(resetWAVersionInitializationForTest)
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	defer cancel()
 	old := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{})}
+	if qrTimeout {
+		old.qrEnding.Store(true)
+	} else {
+		cancel()
+	}
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	w := &whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg)}
 	w.starts.Store("test", old)

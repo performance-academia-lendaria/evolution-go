@@ -27,6 +27,9 @@ import (
 )
 
 type InstanceService interface {
+	CreateQR(context.Context, *CreateStruct) error
+	DeleteQR(context.Context, string, string, QRDeleteBody) (string, error)
+	ReadQRDelete(context.Context, string, string) (string, error)
 	Create(data *CreateStruct) (*instance_model.Instance, error)
 	Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error)
 	ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error)
@@ -167,20 +170,23 @@ func (i *instances) ensureClientConnected(instanceId string) (*whatsmeow.Client,
 	return client, nil
 }
 
-func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) {
-	if data.Proxy != nil {
-		data.Proxy.Protocol = utils.NormalizeProxyProtocol(data.Proxy.Protocol, data.Proxy.Port)
+func (i instances) newInstance(data *CreateStruct) (instance_model.Instance, error) {
+	proxy := data.Proxy
+	if proxy == nil && i.config.ProxyHost != "" && i.config.ProxyPort != "" && i.config.ProxyUsername != "" && i.config.ProxyPassword != "" {
+		proxy = &ProxyConfig{
+			Host: i.config.ProxyHost, Port: i.config.ProxyPort,
+			Username: i.config.ProxyUsername, Password: i.config.ProxyPassword,
+		}
+	}
+	if proxy != nil {
+		normalized := *proxy
+		normalized.Protocol = utils.NormalizeProxyProtocol(proxy.Protocol, proxy.Port)
+		proxy = &normalized
 	}
 
-	proxyJson, err := json.Marshal(data.Proxy)
+	proxyJson, err := json.Marshal(proxy)
 	if err != nil {
-		return nil, err
-	}
-
-	findInstance, _ := i.instanceRepository.GetInstanceByName(data.Name)
-
-	if findInstance != nil {
-		return nil, fmt.Errorf("instance already exists")
+		return instance_model.Instance{}, err
 	}
 
 	instance := instance_model.Instance{
@@ -203,12 +209,21 @@ func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) 
 		instance.IgnoreStatus = data.AdvancedSettings.IgnoreStatus
 	}
 
-	createdInstance, err := i.instanceRepository.Create(instance)
+	return instance, nil
+}
+
+func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) {
+	instance, err := i.newInstance(data)
 	if err != nil {
 		return nil, err
 	}
+	findInstance, _ := i.instanceRepository.GetInstanceByName(data.Name)
 
-	return createdInstance, nil
+	if findInstance != nil {
+		return nil, fmt.Errorf("instance already exists")
+	}
+
+	return i.instanceRepository.Create(instance)
 }
 
 func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error) {

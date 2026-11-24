@@ -1,6 +1,7 @@
 package instance_repository
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -17,6 +18,9 @@ import (
 )
 
 type InstanceRepository interface {
+	CreateQR(context.Context, instance_model.Instance, string) error
+	DeleteQR(context.Context, QRDelete, func() bool) (string, *instance_model.Instance, error)
+	ReadQRDelete(context.Context, string, string, string) (string, error)
 	Create(instance instance_model.Instance) (*instance_model.Instance, error)
 	GetInstanceByID(instanceId string) (*instance_model.Instance, error)
 	GetConnectedInstanceByID(instanceId string) (*instance_model.Instance, error)
@@ -46,7 +50,29 @@ type instanceRepository struct {
 }
 
 func (i *instanceRepository) Create(instance instance_model.Instance) (*instance_model.Instance, error) {
-	if err := i.db.Create(&instance).Error; err != nil {
+	var err error
+	if instance.Id == "" {
+		err = i.db.Create(&instance).Error
+	} else {
+		id, parseErr := uuid.Parse(instance.Id)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		instance.Id = id.String()
+		err = i.withQRInstance(context.Background(), instance.Id, func(tx *gorm.DB) error {
+			if err := checkQRRetirement(tx, instance.Id); err != nil {
+				return err
+			}
+			if _, err := qrReceipt(tx, instance.Id, "create", instance.Id); !errors.Is(err, gorm.ErrRecordNotFound) {
+				if err != nil {
+					return err
+				}
+				return ErrQRCommandConflict
+			}
+			return tx.Create(&instance).Error
+		})
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &instance, nil
@@ -201,23 +227,27 @@ func (i *instanceRepository) GetAll(clientName string) ([]*instance_model.Instan
 
 func (i *instanceRepository) Delete(instanceId string) error {
 	return i.db.Transaction(func(tx *gorm.DB) error {
-		// Deleta todas as labels associadas à instância
-		if err := tx.Where("instance_id = ?", instanceId).Delete(&label_model.Label{}).Error; err != nil {
-			return fmt.Errorf("erro ao deletar labels: %v", err)
-		}
-
-		// Deleta todas as mensagens associadas à instância
-		if err := tx.Where("source = ?", instanceId).Delete(&message_model.Message{}).Error; err != nil {
-			return fmt.Errorf("erro ao deletar mensagens: %v", err)
-		}
-
-		// Deleta a instância
-		if err := tx.Where("id = ?", instanceId).Delete(&instance_model.Instance{}).Error; err != nil {
-			return fmt.Errorf("erro ao deletar instância: %v", err)
-		}
-
-		return nil
+		return deleteInstance(tx, instanceId)
 	})
+}
+
+func deleteInstance(tx *gorm.DB, instanceId string) error {
+	// Deleta todas as labels associadas à instância
+	if err := tx.Where("instance_id = ?", instanceId).Delete(&label_model.Label{}).Error; err != nil {
+		return fmt.Errorf("erro ao deletar labels: %v", err)
+	}
+
+	// Deleta todas as mensagens associadas à instância
+	if err := tx.Where("source = ?", instanceId).Delete(&message_model.Message{}).Error; err != nil {
+		return fmt.Errorf("erro ao deletar mensagens: %v", err)
+	}
+
+	// Deleta a instância
+	if err := tx.Where("id = ?", instanceId).Delete(&instance_model.Instance{}).Error; err != nil {
+		return fmt.Errorf("erro ao deletar instância: %v", err)
+	}
+
+	return nil
 }
 
 func (i *instanceRepository) GetAdvancedSettings(instanceId string) (*instance_model.AdvancedSettings, error) {

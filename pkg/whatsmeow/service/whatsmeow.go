@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/image/webp"
@@ -57,6 +58,7 @@ type WhatsmeowService interface {
 	StartQrInstance(instanceId, webhook string) error
 	ReconnectClient(instanceId string) error
 	ClearInstanceCache(instanceId string, token string) error
+	RemoveQRInstance(context.Context, string, bool, func(func() bool) (string, *instance_model.Instance, error)) error
 	CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte)
 	SendToGlobalQueues(event string, jsonData []byte, userId string)
 	ForceUpdateJid(instanceId string, number string) error
@@ -99,6 +101,7 @@ type whatsmeowService struct {
 }
 
 type MyClient struct {
+	run                *clientRun
 	service            WhatsmeowService
 	ctx                context.Context
 	cancel             context.CancelFunc
@@ -137,11 +140,12 @@ type MyClient struct {
 
 // clientRun is published before asynchronous store/connection initialization.
 type clientRun struct {
-	dataMu  sync.Mutex
-	data    *ClientData
-	ctx     context.Context
-	cancel  context.CancelFunc
-	stopped chan struct{}
+	qrEnding atomic.Bool
+	dataMu   sync.Mutex
+	data     *ClientData
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopped  chan struct{}
 }
 
 type reconnectResult struct {
@@ -381,7 +385,7 @@ func (w *whatsmeowService) startClient(cd *ClientData) {
 			break
 		}
 		old := previous.(*clientRun)
-		if old.ctx.Err() == nil {
+		if old.ctx.Err() == nil && !old.qrEnding.Load() {
 			old.dataMu.Lock()
 			old.data = cd
 			if current := w.myClientPointer[cd.Instance.Id]; current != nil && (current.ctx == nil || current.ctx.Err() == nil) {
@@ -563,6 +567,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		client.AutoTrustIdentity = true
 
 		mycli = &MyClient{
+			run:                run,
 			service:            w,
 			ctx:                clientCtx,
 			cancel:             cancelClient,
@@ -945,6 +950,9 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 // If reason is non-empty it is included in the QRTimeout payload (max-count path).
 func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	if mycli.ctx != nil && mycli.ctx.Err() != nil {
+		return
+	}
+	if mycli.run != nil && !mycli.run.qrEnding.CompareAndSwap(false, true) {
 		return
 	}
 	instanceID := mycli.userID
@@ -2864,6 +2872,43 @@ func (w *whatsmeowService) UpdateInstanceAdvancedSettings(instanceId string) err
 	myClient.Instance = instance
 
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Advanced settings updated in runtime successfully", instanceId)
+	return nil
+}
+
+func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, force bool, commit func(func() bool) (string, *instance_model.Instance, error)) error {
+	unlock := w.lockLifecycle(id)
+	defer unlock()
+
+	isLive := func() bool {
+		current := w.runtimeClient(id)
+		if current != nil && current.WAClient != nil {
+			return current.WAClient.IsLoggedIn() || current.WAClient.IsConnected()
+		}
+		running, exists := w.starts.Load(id)
+		if !exists {
+			return false
+		}
+		run := running.(*clientRun)
+		return run.ctx.Err() == nil && !run.qrEnding.Load()
+	}
+	outcome, removed, err := commit(isLive)
+	if err != nil || (outcome != instance_repository.QRDeleted && outcome != instance_repository.QRAbsent) {
+		return err
+	}
+	// Once the receipt is committed the deleted ID can never be recreated.
+	// Retire its runtime before releasing the lock to any exact start.
+	if current := w.runtimeClient(id); force && current != nil && current.WAClient != nil &&
+		current.WAClient.IsConnected() && current.WAClient.IsLoggedIn() {
+		if err := current.WAClient.Logout(ctx); err != nil {
+			w.loggerWrapper.GetLogger(id).LogWarn("[%s] Logout of retired instance failed: %v", id, err)
+		}
+	}
+	w.retireClient(id)
+	if removed != nil {
+		if info, found := w.userInfoCache.Get(removed.Token); found && info.(Values).Get("Id") == id {
+			w.userInfoCache.Delete(removed.Token)
+		}
+	}
 	return nil
 }
 
