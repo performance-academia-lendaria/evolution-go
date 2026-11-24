@@ -7,6 +7,7 @@ import (
 	"os"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	gorm_logger "gorm.io/gorm/logger"
@@ -119,6 +120,10 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 				return err
 			}
 			if err := tx.Create(&requested).Error; err != nil {
+				var pgError *pgconn.PgError
+				if errors.Is(err, gorm.ErrDuplicatedKey) || (errors.As(err, &pgError) && pgError.Code == "23505") {
+					return ErrQRCommandConflict
+				}
 				return err
 			}
 		}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -61,6 +62,14 @@ func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string,
 		var removed *instance_model.Instance
 		var err error
 		outcome, removed, err = i.instanceRepository.DeleteQR(ctx, command, isLive)
+		if err != nil && !errors.Is(err, instance_repository.ErrQRCommandConflict) {
+			readCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer stop()
+			saved, readErr := i.ReadQRDelete(readCtx, instanceID, operationID)
+			if readErr == nil {
+				outcome, err = saved, nil
+			}
+		}
 		return outcome, removed, err
 	})
 	return outcome, err

@@ -1,6 +1,9 @@
 package instance_handler
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -204,11 +207,20 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 // @Failure 401 {object} gin.H
 // @Router /instance/qr-provisioning [get]
 func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
-	ctx.JSON(http.StatusOK, gin.H{"data": gin.H{
+	data := gin.H{
 		"exactConnect": true,
 		"qrCommands":   1,
 		"ready":        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
-	}})
+	}
+	cfg := i.config
+	if cfg.ProxyHost != "" && cfg.ProxyPort != "" && cfg.ProxyUsername != "" && cfg.ProxyPassword != "" {
+		digest := hmac.New(sha256.New, []byte(cfg.GlobalApiKey))
+		digest.Write([]byte(strings.Join([]string{
+			cfg.ProxyHost, cfg.ProxyPort, cfg.ProxyUsername, cfg.ProxyPassword,
+		}, "\x00")))
+		data["proxyFingerprint"] = hex.EncodeToString(digest.Sum(nil))
+	}
+	ctx.JSON(http.StatusOK, gin.H{"data": data})
 }
 
 func respondConnect(ctx *gin.Context, instance *instance_model.Instance, jid, eventString string, err error) {

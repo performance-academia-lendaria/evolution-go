@@ -20,6 +20,7 @@ import (
 	"golang.org/x/image/webp"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	_ "github.com/lib/pq"
 	"github.com/patrickmn/go-cache"
 	"github.com/skip2/go-qrcode"
@@ -78,6 +79,7 @@ type WhatsmeowService interface {
 type whatsmeowService struct {
 	reconnects         singleflight.Group
 	starts             sync.Map
+	instanceWrites     sync.Map
 	lifecycles         exsync.KeyedMutex[string]
 	deviceStore        deviceStoreInitializer
 	instanceRepository instance_repository.InstanceRepository
@@ -86,10 +88,10 @@ type whatsmeowService struct {
 	labelRepository    label_repository.LabelRepository
 	pollService        poll_service.PollService // NOVO: Serviço de enquetes
 	config             *config.Config
-	killChannel        map[string](chan bool)
+	killChannel        *runtime_registry.Map[chan bool]
 	userInfoCache      *cache.Cache
-	clientPointer      map[string]*whatsmeow.Client
-	myClientPointer    map[string]*MyClient
+	clientPointer      *runtime_registry.Map[*whatsmeow.Client]
+	myClientPointer    *runtime_registry.Map[*MyClient]
 	rabbitmqProducer   producer_interfaces.Producer
 	webhookProducer    producer_interfaces.Producer
 	websocketProducer  producer_interfaces.Producer
@@ -123,9 +125,7 @@ type MyClient struct {
 	messageRepository  message_repository.MessageRepository
 	labelRepository    label_repository.LabelRepository
 	pollService        poll_service.PollService // NOVO: Serviço de enquetes
-	clientPointer      map[string]*whatsmeow.Client
-	myClientPointer    map[string]*MyClient
-	killChannel        map[string](chan bool)
+	killChannel        *runtime_registry.Map[chan bool]
 	userInfoCache      *cache.Cache
 	config             *config.Config
 	historySyncID      int32
@@ -143,13 +143,17 @@ type MyClient struct {
 // clientRun is published before asynchronous store/connection initialization.
 type clientRun struct {
 	qrEnding atomic.Bool
-	writes   sync.RWMutex
-	retired  bool
+	writes   *instanceWrites
 	dataMu   sync.Mutex
 	data     *ClientData
 	ctx      context.Context
 	cancel   context.CancelFunc
 	stopped  chan struct{}
+}
+
+type instanceWrites struct {
+	mu      sync.RWMutex
+	retired bool
 }
 
 type reconnectResult struct {
@@ -172,10 +176,11 @@ func (mycli *MyClient) persistMessageAsync(message message_model.Message) {
 }
 
 func (mycli *MyClient) writeInstanceData(write func() error) error {
-	if mycli.run != nil {
-		mycli.run.writes.RLock()
-		defer mycli.run.writes.RUnlock()
-		if mycli.run.retired {
+	if mycli.run != nil && mycli.run.writes != nil {
+		writes := mycli.run.writes
+		writes.mu.RLock()
+		defer writes.mu.RUnlock()
+		if writes.retired || mycli.run.ctx.Err() != nil {
 			return nil
 		}
 	}
@@ -219,7 +224,7 @@ func (w *whatsmeowService) runtimeClient(id string) *MyClient {
 		run.dataMu.Lock()
 		defer run.dataMu.Unlock()
 	}
-	return w.myClientPointer[id]
+	return w.myClientPointer.Get(id)
 }
 
 func (w *whatsmeowService) ReconnectClient(instanceId string) error {
@@ -235,14 +240,14 @@ func (w *whatsmeowService) reconnectClient(instanceId string, expected *whatsmeo
 		value, err, _ := w.reconnects.Do(instanceId, func() (interface{}, error) {
 			unlock := w.lockLifecycle(instanceId)
 			defer unlock()
-			current := w.clientPointer[instanceId]
+			current := w.clientPointer.Get(instanceId)
 			if expected != nil && current != expected {
 				return reconnectResult{}, nil
 			}
 			return reconnectResult{executed: true, retired: current}, w.restartClient(instanceId)
 		})
 		result := value.(reconnectResult)
-		if expected != nil && result.retired != expected && w.clientPointer[instanceId] == expected {
+		if expected != nil && result.retired != expected && w.clientPointer.Get(instanceId) == expected {
 			// Joining another generation's job did not recover this device.
 			continue
 		}
@@ -295,18 +300,19 @@ func (w *whatsmeowService) retireClient(instanceId string) {
 		<-run.stopped
 	}
 
-	previous := w.myClientPointer[instanceId]
+	previous := w.myClientPointer.Get(instanceId)
 	if previous != nil && previous.cancel != nil {
 		previous.cancel()
 	}
 	// Disconnect also drains a closed socket's handler queue in current whatsmeow.
 	// Remove handlers and stop the previous worker before starting a replacement.
-	if client := w.clientPointer[instanceId]; client != nil {
+	client := w.clientPointer.Get(instanceId)
+	if client != nil {
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Disconnecting existing client", instanceId)
 		client.Disconnect()
 		client.RemoveEventHandlers()
 	}
-	if previous != nil && previous.WAClient != nil && previous.WAClient != w.clientPointer[instanceId] {
+	if previous != nil && previous.WAClient != nil && previous.WAClient != client {
 		previous.WAClient.Disconnect()
 		previous.WAClient.RemoveEventHandlers()
 	}
@@ -318,9 +324,9 @@ func (w *whatsmeowService) retireClient(instanceId string) {
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Cleaning up resources", instanceId)
 
 	// Remover das estruturas
-	delete(w.clientPointer, instanceId)
-	delete(w.myClientPointer, instanceId)
-	delete(w.killChannel, instanceId)
+	w.clientPointer.Delete(instanceId)
+	w.myClientPointer.Delete(instanceId)
+	w.killChannel.Delete(instanceId)
 
 }
 
@@ -409,6 +415,9 @@ func (w *whatsmeowService) StartStoredClient(cd *ClientData) error {
 	if err != nil {
 		return err
 	}
+	if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
+		return gorm.ErrRecordNotFound
+	}
 	cd.Instance = instance
 	w.startClient(cd)
 	return nil
@@ -416,7 +425,8 @@ func (w *whatsmeowService) StartStoredClient(cd *ClientData) error {
 
 func (w *whatsmeowService) startClient(cd *ClientData) {
 	ctx, cancel := context.WithCancel(context.Background())
-	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: cd}
+	value, _ := w.instanceWrites.LoadOrStore(cd.Instance.Id, &instanceWrites{})
+	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: cd, writes: value.(*instanceWrites)}
 	for {
 		previous, running := w.starts.LoadOrStore(cd.Instance.Id, run)
 		if !running {
@@ -426,7 +436,7 @@ func (w *whatsmeowService) startClient(cd *ClientData) {
 		if old.ctx.Err() == nil && !old.qrEnding.Load() {
 			old.dataMu.Lock()
 			old.data = cd
-			if current := w.myClientPointer[cd.Instance.Id]; current != nil && (current.ctx == nil || current.ctx.Err() == nil) {
+			if current := w.myClientPointer.Get(cd.Instance.Id); current != nil && (current.ctx == nil || current.ctx.Err() == nil) {
 				w.applyClientSettings(current, cd)
 			}
 			old.dataMu.Unlock()
@@ -451,10 +461,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	var deviceStore *store.Device
 	var err error
 
-	if w.clientPointer[cd.Instance.Id] != nil {
-		if w.clientPointer[cd.Instance.Id].IsConnected() {
-			return
-		}
+	if client := w.clientPointer.Get(cd.Instance.Id); client != nil && client.IsConnected() {
+		return
 	}
 
 	// Global registration state becomes immutable before any client starts.
@@ -543,7 +551,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		client.BackgroundEventCtx = clientCtx
 		// A replacement owns a different channel; never consume its stop signal.
 		killChan = make(chan bool)
-		w.killChannel[cd.Instance.Id] = killChan
+		w.killChannel.Set(cd.Instance.Id, killChan)
 		// The library's registration properties are global. Copy the payload and
 		// set the instance-specific name without mutating shared state.
 		osName := cd.Instance.OsName
@@ -551,7 +559,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			return payloadWithDeviceOS(deviceStore.GetClientPayload(), osName)
 		}
 
-		w.clientPointer[cd.Instance.Id] = client
+		w.clientPointer.Set(cd.Instance.Id, client)
 
 		if cd.IsProxy {
 			var proxyConfig ProxyConfig
@@ -626,8 +634,6 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			labelRepository:    w.labelRepository,
 			pollService:        w.pollService, // NOVO: Serviço de enquetes
 			userInfoCache:      w.userInfoCache,
-			clientPointer:      w.clientPointer,
-			myClientPointer:    w.myClientPointer,
 			killChannel:        w.killChannel,
 			config:             w.config,
 			historySyncID:      0,
@@ -645,7 +651,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
 
 		// Armazena o MyClient no map para permitir atualizações posteriores
-		w.myClientPointer[cd.Instance.Id] = mycli
+		w.myClientPointer.Set(cd.Instance.Id, mycli)
 
 		return true
 	}()
@@ -742,8 +748,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			client.RemoveEventHandlers()
 
 			run.dataMu.Lock()
-			delete(w.clientPointer, cd.Instance.Id)
-			delete(w.myClientPointer, cd.Instance.Id)
+			w.clientPointer.Delete(cd.Instance.Id)
+			w.myClientPointer.Delete(cd.Instance.Id)
 			run.dataMu.Unlock()
 
 			// Limpar cache de userInfo para esta instância
@@ -975,17 +981,9 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 	}()
 }
 
-// teardownQR clears the QR state and emits a QRTimeout event, then signals the
-// kill channel so StartClient's select loop performs the actual disconnect and
-// map cleanup. IMPORTANT: this method must NOT delete from the shared
-// clientPointer/myClientPointer/killChannel maps itself — those are unsynchronized
-// service-wide maps and this runs in the handleQRCodes goroutine; doing the
-// delete()s here (concurrent with other instances' goroutines and the whatsmeow
-// dispatch) risks a `fatal error: concurrent map writes`. The kill-channel send
-// is blocking (like the original GetQRChannel timeout branch) so the signal is
-// never dropped and the socket can't be orphaned. Cleanup happens in the
-// StartClient goroutine, the single writer of those maps for this instance.
-// If reason is non-empty it is included in the QRTimeout payload (max-count path).
+// teardownQR clears the code, then lets its worker own the disconnect and
+// retirement of that generation's pointers. The stop signal cannot move to
+// another worker for the same instance.
 func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	if mycli.ctx != nil && mycli.ctx.Err() != nil {
 		return
@@ -1041,7 +1039,7 @@ func (mycli *MyClient) signalStop() {
 	killChan := mycli.killSignal
 	if killChan == nil && mycli.ctx == nil {
 		// Legacy fixtures without a generation context still use the map.
-		killChan = mycli.killChannel[mycli.userID]
+		killChan = mycli.killChannel.Get(mycli.userID)
 	}
 	if killChan != nil {
 		select {
@@ -1105,7 +1103,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 			// jid, ok := utils.ParseJID(mycli.WAClient.Store.ID.ToNonAD().User)
 			// if ok {
-			// 	profilePicUrl, err := mycli.clientPointer[mycli.userID].GetProfilePictureInfo(jid, &whatsmeow.GetProfilePictureParams{
+			// 	profilePicUrl, err := mycli.WAClient.GetProfilePictureInfo(jid, &whatsmeow.GetProfilePictureParams{
 			// 		Preview: false,
 			// 	})
 			// 	if err != nil {
@@ -1454,7 +1452,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		referral := extractReferralFromMessage(evt.Message)
 
-		if evt.Message.GetPollUpdateMessage() != nil {
+		if evt.Message.GetPollUpdateMessage() != nil && mycli.WAClient != nil {
 			fmt.Printf("[POLL DEBUG] 🎯 PollUpdateMessage detected!\n")
 			fmt.Printf("[POLL DEBUG] � BEFORE accessing evt.Info - Sender: %s, Server: %s\n", evt.Info.Sender.String(), evt.Info.Sender.Server)
 			fmt.Printf("[POLL DEBUG] 📍 BEFORE accessing evt.Info - SenderAlt: %s\n", evt.Info.SenderAlt.String())
@@ -1463,7 +1461,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				fmt.Printf("[POLL DEBUG] ✅ mycli.WAClient is initialized: %s\n", mycli.WAClient.Store.ID)
 			}
 
-			decrypted, err := mycli.clientPointer[mycli.userID].DecryptPollVote(context.Background(), evt)
+			decrypted, err := mycli.WAClient.DecryptPollVote(context.Background(), evt)
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to decrypt vote: %v", mycli.userID, err)
 			} else {
@@ -2909,7 +2907,7 @@ func (w *whatsmeowService) UpdateInstanceAdvancedSettings(instanceId string) err
 	}
 
 	// Verifica se o MyClient existe
-	myClient, exists := w.myClientPointer[instanceId]
+	myClient, exists := w.myClientPointer.Lookup(instanceId)
 	if !exists {
 		w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] MyClient not found in runtime, instance may not be connected", instanceId)
 		return fmt.Errorf("instance %s not found in runtime", instanceId)
@@ -2930,33 +2928,48 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 		if w.HasQRWorker(id) {
 			return true
 		}
+		if _, running := w.starts.Load(id); !running {
+			return false
+		}
 		current := w.runtimeClient(id)
 		return current != nil && current.WAClient != nil &&
 			(current.WAClient.IsLoggedIn() || current.WAClient.IsConnected())
 	}
-	value, hasRun := w.starts.Load(id)
-	var run *clientRun
-	if hasRun {
-		run = value.(*clientRun)
-		run.writes.Lock()
+	var writes *instanceWrites
+	if value, found := w.instanceWrites.Load(id); found {
+		writes = value.(*instanceWrites)
+		// An old generation may still have an in-flight write. Use the
+		// command's deadline while waiting for the lock shared by all generations.
+		for !writes.mu.TryLock() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 	}
 	outcome, removed, err := commit(isLive)
 	retired := err == nil && (outcome == instance_repository.QRDeleted || outcome == instance_repository.QRAbsent)
-	if run != nil {
+	if writes != nil {
 		if retired {
-			run.retired = true
+			writes.retired = true
+			w.instanceWrites.CompareAndDelete(id, writes)
 		}
-		run.writes.Unlock()
+		writes.mu.Unlock()
 	}
 	if !retired {
 		return err
 	}
 	// Once the receipt is committed the deleted ID can never be recreated.
 	// Retire its runtime before releasing the lock to any exact start.
-	if current := w.runtimeClient(id); force && current != nil && current.WAClient != nil &&
-		current.WAClient.IsConnected() && current.WAClient.IsLoggedIn() {
-		if err := current.WAClient.Logout(ctx); err != nil {
-			w.loggerWrapper.GetLogger(id).LogWarn("[%s] Logout of retired instance failed: %v", id, err)
+	if _, running := w.starts.Load(id); running {
+		if force {
+			current := w.runtimeClient(id)
+			if current != nil && current.WAClient != nil && current.WAClient.IsConnected() && current.WAClient.IsLoggedIn() {
+				if err := current.WAClient.Logout(ctx); err != nil {
+					w.loggerWrapper.GetLogger(id).LogWarn("[%s] Logout of retired instance failed: %v", id, err)
+				}
+			}
 		}
 	}
 	w.retireClient(id)
@@ -2989,8 +3002,8 @@ func NewWhatsmeowService(
 	messageRepository message_repository.MessageRepository,
 	labelRepository label_repository.LabelRepository,
 	config *config.Config,
-	killChannel map[string](chan bool),
-	clientPointer map[string]*whatsmeow.Client,
+	killChannel *runtime_registry.Map[chan bool],
+	clientPointer *runtime_registry.Map[*whatsmeow.Client],
 	rabbitmqProducer producer_interfaces.Producer,
 	webhookProducer producer_interfaces.Producer,
 	websocketProducer producer_interfaces.Producer,
@@ -3013,7 +3026,7 @@ func NewWhatsmeowService(
 		killChannel:        killChannel,
 		userInfoCache:      cache.New(5*time.Minute, 10*time.Minute),
 		clientPointer:      clientPointer,
-		myClientPointer:    make(map[string]*MyClient),
+		myClientPointer:    new(runtime_registry.Map[*MyClient]),
 		rabbitmqProducer:   rabbitmqProducer,
 		webhookProducer:    webhookProducer,
 		websocketProducer:  websocketProducer,
@@ -3041,7 +3054,7 @@ func (w *whatsmeowService) PasskeyCeremonyStore() *ceremony.Store {
 // SubmitPasskeyResponse forwards the browser's WebAuthn assertion to WhatsApp
 // for the given instance. Called by POST /passkey-ceremony/{token}/response.
 func (w *whatsmeowService) SubmitPasskeyResponse(instanceId string, resp *types.WebAuthnResponse) error {
-	client, ok := w.clientPointer[instanceId]
+	client, ok := w.clientPointer.Lookup(instanceId)
 	if !ok || client == nil {
 		return fmt.Errorf("no active client for instance %s", instanceId)
 	}
@@ -3060,7 +3073,7 @@ func (w *whatsmeowService) SubmitPasskeyResponse(instanceId string, resp *types.
 // ConfirmPasskey finishes the pairing after the user verified the code.
 // Called by POST /passkey-ceremony/{token}/confirm.
 func (w *whatsmeowService) ConfirmPasskey(instanceId string) error {
-	client, ok := w.clientPointer[instanceId]
+	client, ok := w.clientPointer.Lookup(instanceId)
 	if !ok || client == nil {
 		return fmt.Errorf("no active client for instance %s", instanceId)
 	}

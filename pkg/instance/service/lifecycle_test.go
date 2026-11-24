@@ -10,6 +10,7 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
@@ -61,7 +62,7 @@ func TestDeleteRetiresWorkerBeforeDiscardingItsChannel(t *testing.T) {
 		return nil
 	}}
 	svc := instances{instanceRepository: &lifecycleRepository{}, whatsmeowService: service,
-		killChannel: map[string]chan bool{"test": kill}}
+		killChannel: runtime_registry.NewMap(map[string]chan bool{"test": kill})}
 	if err := svc.Delete("test"); err != nil {
 		t.Fatal(err)
 	}
@@ -84,8 +85,8 @@ func TestForceReconnectUsesSerializedLifecycle(t *testing.T) {
 	want := errors.New("serialized lifecycle reached")
 	service := &lifecycleService{reconnect: func() error { return want }}
 	svc := instances{instanceRepository: &lifecycleRepository{}, whatsmeowService: service, config: &config.Config{},
-		clientPointer: map[string]*whatsmeow.Client{"test": whatsmeow.NewClient(&store.Device{}, nil)},
-		killChannel:   map[string]chan bool{"test": make(chan bool, 1)}}
+		clientPointer: runtime_registry.NewMap(map[string]*whatsmeow.Client{"test": whatsmeow.NewClient(&store.Device{}, nil)}),
+		killChannel:   runtime_registry.NewMap(map[string]chan bool{"test": make(chan bool, 1)})}
 	err := svc.ForceReconnect("test", "synthetic")
 	if !errors.Is(err, want) || service.directStarts != 0 {
 		t.Fatalf("force reconnect bypassed serialized retirement: error=%v direct_starts=%d", err, service.directStarts)
@@ -97,7 +98,7 @@ func TestDisconnectAcknowledgesOnlyAfterWorkerRetirement(t *testing.T) {
 	stopReceived, finishCleanup := make(chan struct{}), make(chan struct{})
 	go func() { <-kill; close(stopReceived) }()
 	service := &lifecycleService{clear: func() error { <-finishCleanup; return nil }}
-	svc := instances{killChannel: map[string]chan bool{"test": kill}, whatsmeowService: service}
+	svc := instances{killChannel: runtime_registry.NewMap(map[string]chan bool{"test": kill}), whatsmeowService: service}
 	returned := make(chan error, 1)
 	go func() { returned <- svc.stopAndWait(&instance_model.Instance{Id: "test"}) }()
 	<-stopReceived

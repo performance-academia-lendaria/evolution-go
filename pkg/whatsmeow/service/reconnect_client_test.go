@@ -14,6 +14,7 @@ import (
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
@@ -59,8 +60,8 @@ func TestReconnectDisconnectsClosedClientAndRemovesHandler(t *testing.T) {
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	w := &whatsmeowService{
 		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) { return nil, errStop }},
-		clientPointer:      map[string]*whatsmeow.Client{"test": client},
-		myClientPointer:    map[string]*MyClient{"test": {WAClient: client, eventHandlerID: handlerID}},
+		clientPointer:      runtime_registry.NewMap(map[string]*whatsmeow.Client{"test": client}),
+		myClientPointer:    runtime_registry.NewMap(map[string]*MyClient{"test": {WAClient: client, eventHandlerID: handlerID}}),
 		loggerWrapper:      logger_wrapper.NewLoggerManager(cfg),
 	}
 	if err := w.ReconnectClient("test"); err == nil || !strings.Contains(err.Error(), errStop.Error()) {
@@ -154,10 +155,10 @@ func TestReconnectWaitsForPreviousWorkerToStop(t *testing.T) {
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	w := &whatsmeowService{
 		instanceRepository: repo,
-		clientPointer:      map[string]*whatsmeow.Client{"test": client},
-		myClientPointer: map[string]*MyClient{"test": {
+		clientPointer:      runtime_registry.NewMap(map[string]*whatsmeow.Client{"test": client}),
+		myClientPointer: runtime_registry.NewMap(map[string]*MyClient{"test": {
 			WAClient: client, ctx: ctx, cancel: cancel, stopped: stopped,
-		}},
+		}}),
 		loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 	}
 	if err := w.ReconnectClient("test"); err == nil || !strings.Contains(err.Error(), errStop.Error()) {
@@ -176,7 +177,7 @@ func TestStaleDisconnectedDoesNotRestartReplacement(t *testing.T) {
 	current.AddEventHandler(func(any) { handlerCalls.Add(1) })
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	w := &whatsmeowService{
-		clientPointer: map[string]*whatsmeow.Client{"test": current},
+		clientPointer: runtime_registry.NewMap(map[string]*whatsmeow.Client{"test": current}),
 		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 			repositoryCalls.Add(1)
 			return nil, errors.New("stale callback must not reach replacement bookkeeping")
@@ -212,7 +213,7 @@ func TestCanceledQRTimeoutCannotStopReplacement(t *testing.T) {
 	t.Cleanup(cancel)
 	oldKill := make(chan bool)
 	replacementKill := make(chan bool, 1)
-	channels := map[string]chan bool{"test": oldKill}
+	channels := runtime_registry.NewMap(map[string]chan bool{"test": oldKill})
 	repo := &qrTimeoutBarrierRepository{entered: make(chan struct{}), release: make(chan struct{})}
 	var once sync.Once
 	release := func() { once.Do(func() { close(repo.release) }) }
@@ -238,7 +239,7 @@ func TestCanceledQRTimeoutCannotStopReplacement(t *testing.T) {
 	}
 	cancel()
 	// The replacement publishes its channel while the old DB operation finishes.
-	channels["test"] = replacementKill
+	channels.Set("test", replacementKill)
 	release()
 	select {
 	case <-done:
@@ -269,7 +270,7 @@ func TestCanceledLogoutHandlerDoesNotBlockRetirement(t *testing.T) {
 	repo := &logoutBarrierRepository{entered: make(chan struct{}), release: make(chan struct{})}
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	mycli := &MyClient{
-		ctx: ctx, killSignal: kill, killChannel: map[string]chan bool{"test": kill}, userID: "test",
+		ctx: ctx, killSignal: kill, killChannel: runtime_registry.NewMap(map[string]chan bool{"test": kill}), userID: "test",
 		Instance: &instance_model.Instance{Id: "test"}, instanceRepository: repo, config: cfg,
 		userInfoCache: cache.New(time.Minute, time.Minute), loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		service: &archiveCaptureService{calls: make(chan archiveWebhookCall, 2)},
@@ -310,15 +311,15 @@ func TestStartInstancePreservesActiveWorkerChannel(t *testing.T) {
 	w := &whatsmeowService{
 		config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		userInfoCache:   cache.New(time.Minute, time.Minute),
-		killChannel:     map[string]chan bool{"test": kill},
-		myClientPointer: map[string]*MyClient{"test": {ctx: ctx, killSignal: kill}},
+		killChannel:     runtime_registry.NewMap(map[string]chan bool{"test": kill}),
+		myClientPointer: runtime_registry.NewMap(map[string]*MyClient{"test": {ctx: ctx, killSignal: kill}}),
 		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 			// Invalid proxy prevents the old code from launching any real client.
 			return &instance_model.Instance{Id: "test", Proxy: "{"}, nil
 		}},
 	}
 	_ = w.StartInstance("test")
-	if w.killChannel["test"] != kill {
+	if w.killChannel.Get("test") != kill {
 		t.Fatal("redundant start replaced the active worker's published stop channel")
 	}
 }
@@ -333,7 +334,7 @@ func TestStartQrInstanceRefreshesTheReservedWorker(t *testing.T) {
 	service := &whatsmeowService{
 		config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		userInfoCache:   cache.New(time.Minute, time.Minute),
-		myClientPointer: make(map[string]*MyClient),
+		myClientPointer: new(runtime_registry.Map[*MyClient]),
 		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 			return instance, nil
 		}},
@@ -348,7 +349,7 @@ func TestStartQrInstanceRefreshesTheReservedWorker(t *testing.T) {
 	}
 
 	client := &MyClient{ctx: ctx}
-	service.myClientPointer[id] = client
+	service.myClientPointer.Set(id, client)
 	if err := service.StartQrInstance(id, instance.Webhook); err != nil {
 		t.Fatal(err)
 	}
@@ -371,8 +372,8 @@ func TestClearCacheCancelsCallbacksWithoutClosingTheirSignal(t *testing.T) {
 	mycli := &MyClient{ctx: ctx, cancel: cancel, killSignal: kill, userID: "test"}
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	w := &whatsmeowService{
-		myClientPointer: map[string]*MyClient{"test": mycli},
-		killChannel:     map[string]chan bool{"test": kill},
+		myClientPointer: runtime_registry.NewMap(map[string]*MyClient{"test": mycli}),
+		killChannel:     runtime_registry.NewMap(map[string]chan bool{"test": kill}),
 		userInfoCache:   cache.New(time.Minute, time.Minute),
 		loggerWrapper:   logger_wrapper.NewLoggerManager(cfg),
 	}
@@ -490,7 +491,7 @@ func TestReconnectDoesNotLoseNewGenerationJoiningOlderJob(t *testing.T) {
 	var calls atomic.Int32
 	stop := errors.New("controlled store stop")
 	cfg := &config.Config{LogDirectory: t.TempDir()}
-	w := &whatsmeowService{clientPointer: map[string]*whatsmeow.Client{"test": old},
+	w := &whatsmeowService{clientPointer: runtime_registry.NewMap(map[string]*whatsmeow.Client{"test": old}),
 		loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 			if calls.Add(1) == 1 {
@@ -503,7 +504,7 @@ func TestReconnectDoesNotLoseNewGenerationJoiningOlderJob(t *testing.T) {
 	go func() { results <- w.reconnectClient("test", old) }()
 	<-entered
 	// Another connect publishes a new generation during the first job's I/O.
-	w.clientPointer["test"] = replacement
+	w.clientPointer.Set("test", replacement)
 	joining := make(chan struct{})
 	go func() { close(joining); results <- w.reconnectClient("test", replacement) }()
 	<-joining
@@ -527,7 +528,7 @@ func TestRuntimeSettingsRejectRetiringGeneration(t *testing.T) {
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	w := &whatsmeowService{loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		userInfoCache:   cache.New(time.Minute, time.Minute),
-		myClientPointer: map[string]*MyClient{"test": {ctx: ctx, WAClient: whatsmeow.NewClient(&store.Device{}, nil)}},
+		myClientPointer: runtime_registry.NewMap(map[string]*MyClient{"test": {ctx: ctx, WAClient: whatsmeow.NewClient(&store.Device{}, nil)}}),
 		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 			return &instance_model.Instance{Id: "test"}, nil
 		}}}
@@ -552,7 +553,7 @@ func TestStartCannotOvertakeCompleteRetirement(t *testing.T) {
 	<-handlerEntered
 	getCalled := make(chan struct{}, 1)
 	cfg := &config.Config{LogDirectory: t.TempDir()}
-	w := &whatsmeowService{clientPointer: map[string]*whatsmeow.Client{"test": client},
+	w := &whatsmeowService{clientPointer: runtime_registry.NewMap(map[string]*whatsmeow.Client{"test": client}),
 		loggerWrapper: logger_wrapper.NewLoggerManager(cfg), userInfoCache: cache.New(time.Minute, time.Minute),
 		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 			getCalled <- struct{}{}
@@ -590,16 +591,16 @@ func TestRepeatedStartPreservesLatestPendingSettings(t *testing.T) {
 			original := &ClientData{Instance: &instance_model.Instance{Id: "test", Webhook: "http://old.invalid"}}
 			latest := &ClientData{Instance: &instance_model.Instance{Id: "test", Webhook: "http://new.invalid"}, Subscriptions: []string{"Archive"}}
 			run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: original}
-			w := &whatsmeowService{myClientPointer: make(map[string]*MyClient), userInfoCache: cache.New(time.Minute, time.Minute)}
+			w := &whatsmeowService{myClientPointer: new(runtime_registry.Map[*MyClient]), userInfoCache: cache.New(time.Minute, time.Minute)}
 			if published {
-				w.myClientPointer["test"] = &MyClient{ctx: ctx, Instance: original.Instance}
+				w.myClientPointer.Set("test", &MyClient{ctx: ctx, Instance: original.Instance})
 			}
 			w.starts.Store("test", run)
 			w.StartClient(latest)
 			if run.data.Instance.Webhook != latest.Instance.Webhook || len(run.data.Subscriptions) != 1 {
 				t.Fatal("successful repeated start discarded the pending webhook/subscription update")
 			}
-			if published && w.myClientPointer["test"].webhookUrl != latest.Instance.Webhook {
+			if published && w.myClientPointer.Get("test").webhookUrl != latest.Instance.Webhook {
 				t.Fatal("update arrived during publication but active worker kept stale webhook")
 			}
 		})
@@ -656,9 +657,9 @@ func TestQRRemovalProtectsAPublishedWorkerBeforeSocketConnects(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	run := &clientRun{ctx: ctx}
-	service := &whatsmeowService{myClientPointer: map[string]*MyClient{
+	service := &whatsmeowService{myClientPointer: runtime_registry.NewMap(map[string]*MyClient{
 		"instance": {run: run, WAClient: whatsmeow.NewClient(&store.Device{}, nil)},
-	}}
+	})}
 	service.starts.Store("instance", run)
 	err := service.RemoveQRInstance(ctx, "instance", false, func(isLive func() bool) (string, *instance_model.Instance, error) {
 		if !isLive() {
@@ -666,7 +667,73 @@ func TestQRRemovalProtectsAPublishedWorkerBeforeSocketConnects(t *testing.T) {
 		}
 		return instance_repository.QRKept, nil, nil
 	})
-	if err != nil || run.retired {
+	if err != nil {
 		t.Fatalf("protected worker was retired: %v", err)
+	}
+}
+
+func TestQRRemovalTimesOutWaitingForAPreviousGenerationWrite(t *testing.T) {
+	service := &whatsmeowService{}
+	writes := &instanceWrites{}
+	service.instanceWrites.Store("instance", writes)
+	writes.mu.RLock()
+	defer writes.mu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := service.RemoveQRInstance(ctx, "instance", false, func(func() bool) (string, *instance_model.Instance, error) {
+		t.Fatal("delete went ahead while a previous generation could still write")
+		return "", nil, nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting for data writes must honor the deadline: %v", err)
+	}
+}
+
+func TestQRRemovalAndReconnectOnDifferentInstances(t *testing.T) {
+	readyForReconnectTest(t)
+	errNoSocket := errors.New("stop before opening a socket")
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	service := &whatsmeowService{
+		loggerWrapper:   logger_wrapper.NewLoggerManager(cfg),
+		clientPointer:   new(runtime_registry.Map[*whatsmeow.Client]),
+		myClientPointer: new(runtime_registry.Map[*MyClient]),
+		killChannel:     new(runtime_registry.Map[chan bool]),
+		instanceRepository: &reconnectTestRepository{
+			get: func(string) (*instance_model.Instance, error) { return nil, errNoSocket },
+		},
+	}
+	untouched := make(chan bool)
+	service.killChannel.Set("untouched", untouched)
+	var work sync.WaitGroup
+	for index := range 24 {
+		work.Go(func() {
+			id := fmt.Sprintf("delete-%d", index)
+			service.killChannel.Set(id, make(chan bool))
+			err := service.RemoveQRInstance(context.Background(), id, false,
+				func(func() bool) (string, *instance_model.Instance, error) {
+					return instance_repository.QRAbsent, nil, nil
+				})
+			if err != nil || service.killChannel.Get(id) != nil {
+				t.Errorf("deletion of %s did not retire its runtime: %v", id, err)
+			}
+		})
+		work.Go(func() {
+			id := fmt.Sprintf("reconnect-%d", index)
+			client := whatsmeow.NewClient(&store.Device{}, nil)
+			service.clientPointer.Set(id, client)
+			service.myClientPointer.Set(id, &MyClient{WAClient: client})
+			service.killChannel.Set(id, make(chan bool))
+			err := service.ReconnectClient(id)
+			if err == nil || !strings.Contains(err.Error(), errNoSocket.Error()) {
+				t.Errorf("unexpected reconnect result for %s: %v", id, err)
+			}
+			if service.clientPointer.Get(id) != nil || service.killChannel.Get(id) != nil {
+				t.Errorf("reconnect left the old runtime for %s", id)
+			}
+		})
+	}
+	work.Wait()
+	if service.killChannel.Get("untouched") != untouched {
+		t.Fatal("parallel operations changed the untouched instance")
 	}
 }

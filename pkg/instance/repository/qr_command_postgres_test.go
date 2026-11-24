@@ -147,3 +147,32 @@ func TestQRCreateSerializesTheNameAcrossDifferentIDs(t *testing.T) {
 		t.Fatalf("concurrent same-name commands: %d created, %d conflicts", successes, conflicts)
 	}
 }
+
+func TestQRStartupSelectionKeepsSavedConnectionsOnTheirHost(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	before := NewInstanceRepository(db)
+	host := "synthetic-startup-" + uuid.NewString()
+	other := host + "-other"
+	newConnection := func(client string, connected bool) string {
+		id := uuid.NewString()
+		row := instance_model.Instance{Id: id, Name: id, Token: id, ClientName: client, Connected: connected}
+		if _, err := before.Create(row); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	active := map[string]bool{newConnection(host, true): true, newConnection(host, true): true}
+	newConnection(host, false)
+	newConnection(other, true)
+
+	after := NewInstanceRepository(db.Session(&gorm.Session{NewDB: true}))
+	rows, err := after.GetAllConnectedInstancesByClientName(host)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("restart selection: %d rows, %v", len(rows), err)
+	}
+	for _, row := range rows {
+		if !active[row.Id] {
+			t.Fatalf("startup picked a disconnected or foreign instance: %s", row.Id)
+		}
+	}
+}
