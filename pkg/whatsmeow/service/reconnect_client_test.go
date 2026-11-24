@@ -340,7 +340,7 @@ func TestStartQrInstanceRefreshesTheReservedWorker(t *testing.T) {
 	}
 	run := &clientRun{ctx: ctx, data: &ClientData{Instance: &instance_model.Instance{Id: id}}}
 	service.starts.Store(id, run)
-	if err := service.StartQrInstance(id); err != nil {
+	if err := service.StartQrInstance(id, instance.Webhook); err != nil {
 		t.Fatal(err)
 	}
 	if run.data.Instance.Webhook != instance.Webhook {
@@ -349,14 +349,17 @@ func TestStartQrInstanceRefreshesTheReservedWorker(t *testing.T) {
 
 	client := &MyClient{ctx: ctx}
 	service.myClientPointer[id] = client
-	if err := service.StartQrInstance(id); err != nil {
+	if err := service.StartQrInstance(id, instance.Webhook); err != nil {
 		t.Fatal(err)
 	}
 	if client.webhookUrl != instance.Webhook {
 		t.Fatal("already-published worker kept its stale settings")
 	}
+	if err := service.StartQrInstance(id, "https://different.example.test/webhook"); !errors.Is(err, instance_repository.ErrInstanceWebhookConflict) {
+		t.Fatalf("the worker must reject a changed webhook claim: %v", err)
+	}
 	instance.ClientName = "synthetic-foreign-host"
-	if err := service.StartQrInstance(id); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := service.StartQrInstance(id, instance.Webhook); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("an exact ID cannot reload an instance on a foreign host: %v", err)
 	}
 }

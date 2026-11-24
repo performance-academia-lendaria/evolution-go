@@ -271,7 +271,7 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	}
 
 	if preserveWebhook {
-		if err := i.whatsmeowService.StartQrInstance(instance.Id); err != nil {
+		if err := i.whatsmeowService.StartQrInstance(instance.Id, instance.Webhook); err != nil {
 			return nil, "", "", err
 		}
 		return instance, instance.Jid, eventString, nil

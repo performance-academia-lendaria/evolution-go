@@ -54,7 +54,7 @@ type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
 	ConnectOnStartup(clientName string)
 	StartInstance(instanceId string) error
-	StartQrInstance(instanceId string) error
+	StartQrInstance(instanceId, webhook string) error
 	ReconnectClient(instanceId string) error
 	ClearInstanceCache(instanceId string, token string) error
 	CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte)
@@ -262,7 +262,7 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 
 	// Passo 5: Iniciar nova instância como se fosse a primeira vez
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting fresh instance", instanceId)
-	return w.startInstance(instanceId, false)
+	return w.startInstance(instanceId, "")
 }
 
 // retireClient cancels callbacks and waits for the old worker before removing its
@@ -2468,20 +2468,20 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 func (w *whatsmeowService) StartInstance(instanceId string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, false)
+	return w.startInstance(instanceId, "")
 }
 
-func (w *whatsmeowService) StartQrInstance(instanceId string) error {
+func (w *whatsmeowService) StartQrInstance(instanceId, webhook string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, true)
+	return w.startInstance(instanceId, webhook)
 }
 
-func (w *whatsmeowService) startInstance(instanceId string, refreshSettings bool) error {
+func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string) error {
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
 	}
-	if !refreshSettings {
+	if expectedWebhook == "" {
 		if current := w.runtimeClient(instanceId); current != nil && current.ctx != nil && current.ctx.Err() == nil {
 			return nil
 		}
@@ -2491,8 +2491,13 @@ func (w *whatsmeowService) startInstance(instanceId string, refreshSettings bool
 		return err
 	}
 
-	if refreshSettings && instance.ClientName != w.config.ClientName {
-		return gorm.ErrRecordNotFound
+	if expectedWebhook != "" {
+		if instance.ClientName != w.config.ClientName {
+			return gorm.ErrRecordNotFound
+		}
+		if instance.Webhook != expectedWebhook {
+			return instance_repository.ErrInstanceWebhookConflict
+		}
 	}
 
 	if instance.Proxy == "" && w.config.ProxyHost != "" && w.config.ProxyPort != "" && w.config.ProxyUsername != "" && w.config.ProxyPassword != "" {
