@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +43,13 @@ func TestAuthMigrationSQLite(t *testing.T) {
 	})
 	t.Run("existing companion credential", func(t *testing.T) {
 		testAuthUpgrade(t, openTestSQLite(t), "sqlite")
+	})
+	t.Run("existing UTF-16 store", func(t *testing.T) {
+		db := openTestSQLite(t)
+		if _, err := db.ExecContext(t.Context(), "PRAGMA encoding = 'UTF-16'"); err != nil {
+			t.Fatal(err)
+		}
+		testAuthUpgrade(t, db, "sqlite")
 	})
 }
 
@@ -169,7 +177,14 @@ func TestAuthMigrationPostgres(t *testing.T) {
 		testAuthUpgrade(t, openSchema(t), "postgres")
 	})
 	t.Run("timeout removes server waiter", func(t *testing.T) {
-		testPostgresMigrationLockTimeout(t, admin, dsn)
+		target := url.URL{
+			Scheme:   "postgresql",
+			User:     url.UserPassword(cfg.User, cfg.Password),
+			Host:     fmt.Sprintf("127.0.0.1:%d", cfg.Port),
+			Path:     "/" + cfg.Database,
+			RawQuery: "sslmode=disable",
+		}
+		testPostgresMigrationLockTimeout(t, admin, target.String())
 	})
 }
 
@@ -192,8 +207,12 @@ func testPostgresMigrationLockTimeout(t *testing.T, admin *sql.DB, dsn string) {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	var pid int
-	if err := db.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+	var database string
+	if err := db.QueryRowContext(ctx, "SELECT pg_backend_pid(), current_database()").Scan(&pid, &database); err != nil {
 		t.Fatal(err)
+	}
+	if database != "evolution_qr_test" {
+		t.Fatal("migration connection is outside the disposable test database")
 	}
 	waiting := func() bool {
 		var found bool
@@ -316,6 +335,9 @@ func assertAuthConstraints(t *testing.T, db *sql.DB) {
 	fingerprint := strings.Repeat("a", 64)
 	if _, err := db.ExecContext(t.Context(), addAttempt, "invalid-id", generation, fingerprint, "reserved"); err == nil {
 		t.Fatal("stored a non-UUID attempt")
+	}
+	if _, err := db.ExecContext(t.Context(), addAttempt, attempt+"\x00junk", generation, fingerprint, "reserved"); err == nil {
+		t.Fatal("stored a UUID followed by an embedded NUL")
 	}
 	if _, err := db.ExecContext(t.Context(), addAttempt, attempt, generation, fingerprint, "invalid"); err == nil {
 		t.Fatal("stored an unknown receipt state")
