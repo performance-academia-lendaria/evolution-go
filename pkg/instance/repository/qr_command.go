@@ -118,6 +118,9 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 			if current.ClientName != requested.ClientName || current.Name != requested.Name || current.Token != requested.Token {
 				return ErrQRCommandConflict
 			}
+			if recordErr == nil && receipt.Fingerprint == fingerprint {
+				return nil
+			}
 			if recordErr != nil &&
 				(current.AlwaysOnline != requested.AlwaysOnline || current.RejectCall != requested.RejectCall ||
 					current.MsgRejectCall != requested.MsgRejectCall || current.ReadMessages != requested.ReadMessages ||

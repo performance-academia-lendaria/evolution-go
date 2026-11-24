@@ -293,24 +293,8 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 		return instance, instance.Jid, eventString, nil
 	}
 
-	// Sincroniza as configurações na instância em execução (se já estiver conectada)
-	err = i.whatsmeowService.UpdateInstanceSettings(instance.Id)
-	isInstanceRunning := err == nil
-	if err != nil {
-		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance not in runtime yet, will be updated when connected", instance.Id)
-	} else {
-		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance settings updated successfully in runtime", instance.Id)
-	}
-
-	// Se a instância não estiver rodando, inicia uma nova
-	if !isInstanceRunning {
-		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Starting new client instance", instance.Id)
-
-		if err := i.whatsmeowService.StartInstance(instance.Id); err != nil {
-			return nil, "", "", err
-		}
-	} else {
-		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance already running, settings updated without restarting client", instance.Id)
+	if err := i.whatsmeowService.StartConfiguredInstance(instance.Id); err != nil {
+		return nil, "", "", err
 	}
 
 	return instance, instance.Jid, eventString, nil
@@ -634,7 +618,7 @@ func (i instances) Delete(id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
-		return instance_repository.QRDeleted, instance, i.instanceRepository.Delete(ctx, instance)
+		return i.instanceRepository.Delete(ctx, instance)
 	})
 }
 
@@ -657,10 +641,6 @@ func (i instances) SetProxy(id string, proxyConfig *ProxyConfig) error {
 		return fmt.Errorf("proxy port is required")
 	}
 
-	var previous ProxyConfig
-	if json.Unmarshal([]byte(instance.Proxy), &previous) == nil && previous.Required {
-		proxyConfig.Required = true
-	}
 	proxyConfig.Protocol = utils.NormalizeProxyProtocol(proxyConfig.Protocol, proxyConfig.Port)
 
 	// Convert proxy config to JSON
@@ -709,10 +689,6 @@ func (i instances) RemoveProxy(id string) error {
 		return err
 	}
 
-	var previous ProxyConfig
-	if json.Unmarshal([]byte(instance.Proxy), &previous) == nil && previous.Required {
-		return fmt.Errorf("required proxy cannot be removed")
-	}
 	instance.Proxy = ""
 
 	err = i.instanceRepository.UpdateProxy(id, instance.Proxy)

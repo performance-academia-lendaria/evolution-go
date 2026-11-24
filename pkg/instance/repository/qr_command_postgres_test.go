@@ -228,3 +228,39 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 		t.Fatalf("completed unlink retained sensitive inputs or lost the receipt: %v", err)
 	}
 }
+
+func TestRequiredProxySurvivesUpdatesAndReceiptReplay(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	repo := NewInstanceRepository(db)
+	ctx := context.Background()
+	id := uuid.NewString()
+	requested := instance_model.Instance{
+		Id: id, Name: id, Token: id, ClientName: "synthetic-host",
+		Proxy: `{"host":"old-proxy.test","required":true}`,
+	}
+	fingerprint := strings.Repeat("a", 64)
+	pin := QRProxyPin{
+		Match: func(proxy string) (bool, bool) {
+			return strings.Contains(proxy, "old-proxy.test"), strings.Contains(proxy, `"required":true`)
+		},
+	}
+	if err := repo.CreateQR(ctx, requested, fingerprint, false, pin); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateProxy(id, ""); !errors.Is(err, ErrRequiredProxyRemoval) {
+		t.Fatalf("removing the pinned proxy returned %v", err)
+	}
+	if err := repo.UpdateProxy(id, `{"host":"new-proxy.test"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CreateQR(ctx, requested, fingerprint, false, pin); err != nil {
+		t.Fatalf("identical command lost its receipt after proxy rotation: %v", err)
+	}
+	current, err := repo.GetInstanceByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(current.Proxy, `"required":true`) || !strings.Contains(current.Proxy, "new-proxy.test") {
+		t.Fatalf("proxy refresh did not retain required state: %s", current.Proxy)
+	}
+}

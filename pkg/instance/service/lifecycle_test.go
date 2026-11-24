@@ -25,7 +25,9 @@ type lifecycleRepository struct {
 func (*lifecycleRepository) GetInstanceByID(id string) (*instance_model.Instance, error) {
 	return &instance_model.Instance{Id: id}, nil
 }
-func (*lifecycleRepository) Delete(context.Context, *instance_model.Instance) error { return nil }
+func (*lifecycleRepository) Delete(context.Context, *instance_model.Instance) (string, *instance_model.Instance, error) {
+	return instance_repository.QRDeleted, nil, nil
+}
 
 type lifecycleService struct {
 	whatsmeow_service.WhatsmeowService

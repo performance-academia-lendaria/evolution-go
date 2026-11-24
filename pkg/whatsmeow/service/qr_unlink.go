@@ -66,6 +66,25 @@ func (w *whatsmeowService) resumeQRUnlink(ctx context.Context, job *instance_mod
 	w.completeQRUnlink(job.InstanceID)
 }
 
+func (w *whatsmeowService) effectiveProxy(proxy ProxyConfig) ProxyConfig {
+	if proxy.Host == "" {
+		proxy.Host = w.config.ProxyHost
+	}
+	if proxy.Port == "" {
+		proxy.Port = w.config.ProxyPort
+	}
+	if proxy.Protocol == "" {
+		proxy.Protocol = w.config.ProxyProtocol
+	}
+	if proxy.Username == "" {
+		proxy.Username = w.config.ProxyUsername
+	}
+	if proxy.Password == "" {
+		proxy.Password = w.config.ProxyPassword
+	}
+	return proxy
+}
+
 func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance_model.QRCommand) error {
 	jid, ok := utils.ParseJID(*job.UnlinkJID)
 	if !ok || jid.Device == 0 {
@@ -91,19 +110,20 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	client := whatsmeow.NewClient(device, nil)
 	client.EnableAutoReconnect = false
 	client.BackgroundEventCtx = ctx
+	var proxy ProxyConfig
 	if job.UnlinkProxy != nil {
-		var proxy ProxyConfig
 		if err := json.Unmarshal([]byte(*job.UnlinkProxy), &proxy); err != nil {
 			return err
 		}
-		if proxy.Host != "" {
-			address, err := utils.BuildProxyAddress(proxy.Protocol, proxy.Host, proxy.Port, proxy.Username, proxy.Password)
-			if err != nil {
-				return err
-			}
-			if err := client.SetProxyAddress(address); err != nil {
-				return err
-			}
+	}
+	proxy = w.effectiveProxy(proxy)
+	if proxy.Host != "" {
+		address, err := utils.BuildProxyAddress(proxy.Protocol, proxy.Host, proxy.Port, proxy.Username, proxy.Password)
+		if err != nil {
+			return err
+		}
+		if err := client.SetProxyAddress(address); err != nil {
+			return err
 		}
 	}
 

@@ -57,6 +57,7 @@ type WhatsmeowService interface {
 	ConnectOnStartup(clientName string)
 	ResumeQRUnlinks(context.Context, string)
 	StartInstance(instanceId string) error
+	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
 	ReconnectClient(instanceId string) error
 	ClearInstanceCache(instanceId string, token string) error
@@ -145,6 +146,7 @@ type clientRun struct {
 	qrEnding        atomic.Bool
 	connectFinished atomic.Bool
 	pairingCommit   atomic.Bool
+	pairingWrite    sync.Mutex
 	socket          atomic.Pointer[whatsmeow.Client]
 	writes          *instanceWrites
 	dataMu          sync.Mutex
@@ -299,7 +301,7 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 
 	// Passo 5: Iniciar nova instância como se fosse a primeira vez
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting fresh instance", instanceId)
-	return w.startInstance(instanceId, "")
+	return w.startInstance(instanceId, "", false)
 }
 
 // retireClient cancels callbacks and waits for the old worker before removing its
@@ -400,6 +402,7 @@ func (w *whatsmeowService) ForceUpdateJid(instanceId string, number string) erro
 			err = w.instanceRepository.UpdateJid(instanceId, latestJid)
 			if err != nil {
 				w.loggerWrapper.GetLogger(instanceId).LogError("[%s] Error updating instance: %v", instanceId, err)
+				return err
 			}
 			w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Updated instance with latest JID: %s (session: %d)", instanceId, latestJid, latestSession)
 		}
@@ -521,10 +524,15 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	var killChan chan bool
 	var proxyRequired bool
 	defer func() {
-		cancelClient()
+		run.stopPairingWrites()
 		if client != nil {
 			client.Disconnect()
 			client.RemoveEventHandlers()
+			w.clientPointer.DeleteIf(cd.Instance.Id, client)
+			w.killChannel.DeleteIf(cd.Instance.Id, killChan)
+		}
+		if mycli != nil {
+			w.myClientPointer.DeleteIf(cd.Instance.Id, mycli)
 		}
 	}()
 	published := func() bool {
@@ -579,33 +587,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			}
 
 			proxyRequired = proxyConfig.Required
-			proxyProtocol := proxyConfig.Protocol
-			proxyHost := proxyConfig.Host
-			proxyPort := proxyConfig.Port
-			proxyUsername := proxyConfig.Username
-			proxyPassword := proxyConfig.Password
-
-			if proxyConfig.Host == "" {
-				proxyHost = w.config.ProxyHost
-			}
-
-			if proxyConfig.Port == "" {
-				proxyPort = w.config.ProxyPort
-			}
-
-			if proxyConfig.Protocol == "" {
-				proxyProtocol = w.config.ProxyProtocol
-			}
-
-			if proxyConfig.Username == "" {
-				proxyUsername = w.config.ProxyUsername
-			}
-
-			if proxyConfig.Password == "" {
-				proxyPassword = w.config.ProxyPassword
-			}
-
-			proxyAddress, err := utils.BuildProxyAddress(proxyProtocol, proxyHost, proxyPort, proxyUsername, proxyPassword)
+			proxyConfig = w.effectiveProxy(proxyConfig)
+			proxyAddress, err := utils.BuildProxyAddress(proxyConfig.Protocol, proxyConfig.Host, proxyConfig.Port, proxyConfig.Username, proxyConfig.Password)
 			if err == nil {
 				err = client.SetProxyAddress(proxyAddress)
 			}
@@ -616,7 +599,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 				}
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy error, continuing without proxy: %v", cd.Instance.Id, err)
 			} else {
-				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Proxy enabled (%s)", cd.Instance.Id, utils.NormalizeProxyProtocol(proxyProtocol, proxyPort))
+				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Proxy enabled (%s)", cd.Instance.Id, utils.NormalizeProxyProtocol(proxyConfig.Protocol, proxyConfig.Port))
 			}
 		}
 
@@ -753,7 +736,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			return
 		case <-killChan:
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Received kill signal for user '%s'", cd.Instance.Id)
-			cancelClient()
+			run.stopPairingWrites()
 			client.Disconnect()
 			client.RemoveEventHandlers()
 
@@ -1174,7 +1157,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("QR Pair Success for user '%s' with JID '%s' - '%s'", mycli.userID, evt.ID.String(), mycli.WAClient.Store.ID.String())
 
 		jid := mycli.WAClient.Store.ID.String()
-		if err := mycli.instanceRepository.UpdatePairing(mycli.userID, jid); err != nil {
+		if err := mycli.persistQRPairing(jid); err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating paired instance: %s", mycli.userID, err)
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return
@@ -2536,16 +2519,22 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 func (w *whatsmeowService) StartInstance(instanceId string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, "")
+	return w.startInstance(instanceId, "", false)
+}
+
+func (w *whatsmeowService) StartConfiguredInstance(instanceId string) error {
+	unlock := w.lockLifecycle(instanceId)
+	defer unlock()
+	return w.startInstance(instanceId, "", true)
 }
 
 func (w *whatsmeowService) StartQrInstance(instanceId, webhook string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, webhook)
+	return w.startInstance(instanceId, webhook, true)
 }
 
-func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string) error {
+func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, refreshPublished bool) error {
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
 	}
@@ -2649,7 +2638,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string) err
 		}
 	}
 
-	w.startClient(clientData, expectedWebhook != "")
+	w.startClient(clientData, refreshPublished)
 
 	return nil
 }

@@ -56,8 +56,8 @@ func lockQRDevice(tx *gorm.DB, jid string) error {
 	return tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 7808121))", jid).Error
 }
 
-func (i *instanceRepository) updateQRDeviceAssignment(id, jid string, fields map[string]interface{}) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func (i *instanceRepository) updateQRDeviceAssignment(ctx context.Context, id, jid string, fields map[string]interface{}) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
 		if jid != "" {

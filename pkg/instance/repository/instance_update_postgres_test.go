@@ -95,20 +95,20 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if err := repository.UpdateDisconnected(id, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.UpdatePairing(id, "synthetic-jid"); err != nil {
+	if err := repository.UpdatePairing(context.Background(), id, "synthetic-jid"); err != nil {
 		t.Fatal(err)
 	}
 	current, err = repository.GetInstanceByID(id)
 	if err != nil || current.Webhook != winner || current.Jid != "synthetic-jid" || current.Proxy != "synthetic-proxy" {
 		t.Fatal("a stale pairing callback must preserve the claimed webhook")
 	}
-	if err := repository.Delete(context.Background(), current); err != nil {
+	if _, _, err := repository.Delete(context.Background(), current); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := repository.Create(*current); !errors.Is(err, ErrQRInstanceRetired) {
 		t.Fatalf("legacy deletion allowed a previous runtime's UUID to be reused: %v", err)
 	}
-	if err := repository.UpdatePairing(id, "late-jid"); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repository.UpdatePairing(context.Background(), id, "late-jid"); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("a stale update must not reinsert the deleted instance: %v", err)
 	}
 }

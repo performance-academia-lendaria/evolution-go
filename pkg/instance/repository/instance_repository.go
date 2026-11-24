@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -35,7 +36,7 @@ type InstanceRepository interface {
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
-	UpdatePairing(id, jid string) error
+	UpdatePairing(ctx context.Context, id, jid string) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error
 	UpdateProxy(userId string, proxy string) error
@@ -43,7 +44,7 @@ type InstanceRepository interface {
 	GetAllConnectedInstances() ([]*instance_model.Instance, error)
 	GetAllConnectedInstancesByClientName(clientName string) ([]*instance_model.Instance, error)
 	GetAll(clientName string) ([]*instance_model.Instance, error)
-	Delete(ctx context.Context, instance *instance_model.Instance) error
+	Delete(ctx context.Context, instance *instance_model.Instance) (string, *instance_model.Instance, error)
 	GetAdvancedSettings(instanceId string) (*instance_model.AdvancedSettings, error)
 	UpdateAdvancedSettings(instanceId string, settings *instance_model.AdvancedSettings) error
 }
@@ -189,8 +190,8 @@ func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.I
 	return nil
 }
 
-func (i *instanceRepository) UpdatePairing(id, jid string) error {
-	return i.updateQRDeviceAssignment(id, jid, map[string]interface{}{
+func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid string) error {
+	return i.updateQRDeviceAssignment(ctx, id, jid, map[string]interface{}{
 		"qrcode":            "",
 		"connected":         true,
 		"disconnect_reason": "",
@@ -206,12 +207,35 @@ func (i *instanceRepository) UpdateQrcode(userId string, qr string) error {
 	return i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).Update("qrcode", qr).Error
 }
 
-func (i *instanceRepository) UpdateProxy(userId string, proxy string) error {
-	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).Update("proxy", proxy))
+func (i *instanceRepository) UpdateProxy(userID string, proxy string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return i.withQRInstance(ctx, userID, func(tx *gorm.DB) error {
+		var instance instance_model.Instance
+		if err := tx.Select("id", "proxy").Where("id = ?", userID).Take(&instance).Error; err != nil {
+			return err
+		}
+		var previous struct{ Required bool }
+		if json.Unmarshal([]byte(instance.Proxy), &previous) == nil && previous.Required {
+			var replacement map[string]json.RawMessage
+			if json.Unmarshal([]byte(proxy), &replacement) != nil || replacement == nil {
+				return ErrRequiredProxyRemoval
+			}
+			replacement["required"] = json.RawMessage("true")
+			saved, err := json.Marshal(replacement)
+			if err != nil {
+				return err
+			}
+			proxy = string(saved)
+		}
+		return updateExistingInstance(tx.Model(&instance).Update("proxy", proxy))
+	})
 }
 
+var ErrRequiredProxyRemoval = errors.New("required proxy cannot be removed")
+
 func (i *instanceRepository) UpdateJid(userId string, jid string) error {
-	return i.updateQRDeviceAssignment(userId, jid, map[string]interface{}{"jid": jid})
+	return i.updateQRDeviceAssignment(context.Background(), userId, jid, map[string]interface{}{"jid": jid})
 }
 
 func (i *instanceRepository) GetAllConnectedInstances() ([]*instance_model.Instance, error) {
@@ -244,7 +268,7 @@ func (i *instanceRepository) GetAll(clientName string) ([]*instance_model.Instan
 	return instances, nil
 }
 
-func (i *instanceRepository) Delete(ctx context.Context, instance *instance_model.Instance) error {
+func (i *instanceRepository) Delete(ctx context.Context, instance *instance_model.Instance) (string, *instance_model.Instance, error) {
 	// Use a separate deterministic command ID for the legacy endpoint. A
 	// durable tombstone prevents an old runtime from writing into a reused ID.
 	commandID := LegacyQRDeleteOperationID(instance.Id)
@@ -254,23 +278,7 @@ func (i *instanceRepository) Delete(ctx context.Context, instance *instance_mode
 		InstanceID: instance.Id, OperationID: commandID, ClientName: instance.ClientName,
 		Agent: instance.Name, Fingerprint: digest, Force: true, Legacy: true,
 	}
-	outcome, _, err := i.DeleteQR(ctx, command, nil)
-	if err == nil {
-		if outcome != QRDeleted && outcome != QRAbsent {
-			return ErrQRCommandConflict
-		}
-		return nil
-	}
-	if errors.Is(err, ErrQRCommandConflict) {
-		return err
-	}
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
-	outcome, confirm := i.ReadQRDelete(readCtx, instance.Id, commandID, instance.ClientName, digest)
-	if confirm == nil && (outcome == QRDeleted || outcome == QRAbsent) {
-		return nil
-	}
-	return err
+	return i.DeleteQR(ctx, command, nil)
 }
 
 func LegacyQRDeleteOperationID(instanceId string) string {

@@ -226,7 +226,7 @@ func (w *whatsmeowService) finishQRRetirement(id string, force bool, removed *in
 
 func (w *whatsmeowService) logoutRemovedClient(id, jid string) {
 	client := w.clientPointer.Get(id)
-	if client == nil || !client.IsConnected() || !client.IsLoggedIn() {
+	if client == nil || !client.IsConnected() || !client.IsLoggedIn() || client.Store.GetJID().String() != jid {
 		return
 	}
 	for attempt := 0; attempt < 2; attempt++ {
@@ -257,6 +257,24 @@ func (w *whatsmeowService) completeQRUnlink(id string) {
 	}
 }
 
+func (run *clientRun) stopPairingWrites() {
+	run.cancel()
+	run.pairingWrite.Lock()
+	run.pairingWrite.Unlock()
+}
+
+func (mycli *MyClient) persistQRPairing(jid string) error {
+	if mycli.run == nil {
+		return mycli.instanceRepository.UpdatePairing(context.Background(), mycli.userID, jid)
+	}
+	mycli.run.pairingWrite.Lock()
+	defer mycli.run.pairingWrite.Unlock()
+	if err := mycli.run.ctx.Err(); err != nil {
+		return err
+	}
+	return mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid)
+}
+
 func (mycli *MyClient) retryQRPairingPersistence(jid string) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -265,7 +283,7 @@ func (mycli *MyClient) retryQRPairingPersistence(jid string) {
 		case <-mycli.run.ctx.Done():
 			return
 		case <-ticker.C:
-			err := mycli.instanceRepository.UpdatePairing(mycli.userID, jid)
+			err := mycli.persistQRPairing(jid)
 			if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
 				mycli.run.pairingCommit.Store(false)
 				return
