@@ -1673,6 +1673,51 @@ const docTemplate = `{
             }
         },
         "/instance/qr-create/{instanceId}": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Instance"
+                ],
+                "summary": "Read a durable QR creation outcome",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Host administration key",
+                        "name": "apikey",
+                        "in": "header",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Exact instance UUID",
+                        "name": "instanceId",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/gin.H"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/gin.H"
+                        }
+                    },
+                    "410": {
+                        "description": "Gone",
+                        "schema": {
+                            "$ref": "#/definitions/gin.H"
+                        }
+                    }
+                }
+            },
             "post": {
                 "consumes": [
                     "application/json"
@@ -1698,6 +1743,12 @@ const docTemplate = `{
                         "name": "instanceId",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Required host proxy fingerprint",
+                        "name": "X-Evolution-QR-Proxy",
+                        "in": "header"
                     },
                     {
                         "description": "Instance settings",

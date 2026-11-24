@@ -92,7 +92,8 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrQRInstanceRetired
 			}
-			if current.ClientName != requested.ClientName || current.Name != requested.Name || current.Token != requested.Token {
+			if current.ClientName != requested.ClientName || current.Name != requested.Name || current.Token != requested.Token ||
+				(!useHostProxy && current.Proxy != requested.Proxy) {
 				return ErrQRCommandConflict
 			}
 			return nil
@@ -134,7 +135,7 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 	})
 }
 
-func (i *instanceRepository) ReadQRDelete(ctx context.Context, instanceID, operationID, clientName string) (string, error) {
+func (i *instanceRepository) ReadQRDelete(ctx context.Context, instanceID, operationID, clientName, fingerprint string) (string, error) {
 	receipt, err := qrReceipt(i.db.WithContext(ctx), instanceID, "delete", operationID)
 	if err != nil {
 		return "", err
@@ -142,7 +143,27 @@ func (i *instanceRepository) ReadQRDelete(ctx context.Context, instanceID, opera
 	if receipt.ClientName != clientName {
 		return "", gorm.ErrRecordNotFound
 	}
+	if fingerprint != "" && receipt.Fingerprint != fingerprint {
+		return "", ErrQRCommandConflict
+	}
 	return receipt.Outcome, nil
+}
+
+func (i *instanceRepository) ReadQRCreate(ctx context.Context, id, clientName string) (*instance_model.Instance, error) {
+	db := i.db.WithContext(ctx)
+	receipt, err := qrReceipt(db, id, "create", id)
+	if err != nil {
+		return nil, err
+	}
+	if receipt.ClientName != clientName {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var instance instance_model.Instance
+	err = db.Where("id = ? AND client_name = ?", id, clientName).Take(&instance).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrQRInstanceRetired
+	}
+	return &instance, err
 }
 
 func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isLive func() bool) (string, *instance_model.Instance, error) {

@@ -142,13 +142,15 @@ type MyClient struct {
 
 // clientRun is published before asynchronous store/connection initialization.
 type clientRun struct {
-	qrEnding atomic.Bool
-	writes   *instanceWrites
-	dataMu   sync.Mutex
-	data     *ClientData
-	ctx      context.Context
-	cancel   context.CancelFunc
-	stopped  chan struct{}
+	qrEnding        atomic.Bool
+	connectFinished atomic.Bool
+	socket          atomic.Pointer[whatsmeow.Client]
+	writes          *instanceWrites
+	dataMu          sync.Mutex
+	data            *ClientData
+	ctx             context.Context
+	cancel          context.CancelFunc
+	stopped         chan struct{}
 }
 
 type instanceWrites struct {
@@ -180,7 +182,7 @@ func (mycli *MyClient) writeInstanceData(write func() error) error {
 		writes := mycli.run.writes
 		writes.mu.RLock()
 		defer writes.mu.RUnlock()
-		if writes.retired || mycli.run.ctx.Err() != nil {
+		if writes.retired {
 			return nil
 		}
 	}
@@ -404,8 +406,18 @@ func (w *whatsmeowService) HasQRWorker(id string) bool {
 	if !found {
 		return false
 	}
-	run := value.(*clientRun)
-	return run.ctx.Err() == nil && !run.qrEnding.Load()
+	return value.(*clientRun).live()
+}
+
+func (run *clientRun) live() bool {
+	if run.ctx.Err() != nil || run.qrEnding.Load() {
+		return false
+	}
+	if !run.connectFinished.Load() {
+		return true
+	}
+	client := run.socket.Load()
+	return client != nil && client.IsConnected()
 }
 
 func (w *whatsmeowService) StartStoredClient(cd *ClientData) error {
@@ -433,7 +445,7 @@ func (w *whatsmeowService) startClient(cd *ClientData) {
 			break
 		}
 		old := previous.(*clientRun)
-		if old.ctx.Err() == nil && !old.qrEnding.Load() {
+		if old.live() {
 			old.dataMu.Lock()
 			old.data = cd
 			if current := w.myClientPointer.Get(cd.Instance.Id); current != nil && (current.ctx == nil || current.ctx.Err() == nil) {
@@ -442,6 +454,9 @@ func (w *whatsmeowService) startClient(cd *ClientData) {
 			old.dataMu.Unlock()
 			cancel()
 			return
+		}
+		if old.ctx.Err() == nil && !old.qrEnding.Load() {
+			w.retireClient(cd.Instance.Id)
 		}
 		<-old.stopped
 	}
@@ -560,6 +575,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 
 		w.clientPointer.Set(cd.Instance.Id, client)
+		run.socket.Store(client)
 
 		if cd.IsProxy {
 			var proxyConfig ProxyConfig
@@ -735,8 +751,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 	}
 
-	// Removed auto-reconnect logic to prevent infinite loops
-
+	run.connectFinished.Store(true)
 	for {
 		select {
 		case <-clientCtx.Done():
@@ -2527,16 +2542,17 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string) err
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
 	}
-	if expectedWebhook == "" {
-		if current := w.runtimeClient(instanceId); current != nil && current.ctx != nil && current.ctx.Err() == nil {
-			return nil
-		}
+	if expectedWebhook == "" && w.HasQRWorker(instanceId) {
+		return nil
 	}
 	instance, err := w.instanceRepository.GetInstanceByID(instanceId)
 	if err != nil {
 		return err
 	}
 
+	if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
+		return gorm.ErrRecordNotFound
+	}
 	if expectedWebhook != "" {
 		if instance.ClientName != w.config.ClientName {
 			return gorm.ErrRecordNotFound
@@ -2546,7 +2562,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string) err
 		}
 	}
 
-	if expectedWebhook != "" && instance.Qrcode != "" && !w.HasQRWorker(instanceId) {
+	if instance.Qrcode != "" && !w.HasQRWorker(instanceId) {
 		if err := w.instanceRepository.UpdateQrcode(instanceId, ""); err != nil {
 			return err
 		}
@@ -2921,8 +2937,17 @@ func (w *whatsmeowService) UpdateInstanceAdvancedSettings(instanceId string) err
 }
 
 func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, force bool, commit func(func() bool) (string, *instance_model.Instance, error)) error {
-	unlock := w.lockLifecycle(id)
-	defer unlock()
+	for !w.lifecycles.TryLock(id) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	defer w.lifecycles.Unlock(id)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	isLive := func() bool {
 		if w.HasQRWorker(id) {
@@ -2933,7 +2958,7 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 		}
 		current := w.runtimeClient(id)
 		return current != nil && current.WAClient != nil &&
-			(current.WAClient.IsLoggedIn() || current.WAClient.IsConnected())
+			current.WAClient.IsConnected()
 	}
 	var writes *instanceWrites
 	if value, found := w.instanceWrites.Load(id); found {
@@ -2962,13 +2987,10 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 	}
 	// Once the receipt is committed the deleted ID can never be recreated.
 	// Retire its runtime before releasing the lock to any exact start.
-	if _, running := w.starts.Load(id); running {
-		if force {
-			current := w.runtimeClient(id)
-			if current != nil && current.WAClient != nil && current.WAClient.IsConnected() && current.WAClient.IsLoggedIn() {
-				if err := current.WAClient.Logout(ctx); err != nil {
-					w.loggerWrapper.GetLogger(id).LogWarn("[%s] Logout of retired instance failed: %v", id, err)
-				}
+	if force {
+		if client := w.clientPointer.Get(id); client != nil && client.IsConnected() && client.IsLoggedIn() {
+			if err := client.Logout(ctx); err != nil {
+				w.loggerWrapper.GetLogger(id).LogWarn("[%s] Logout of retired instance failed: %v", id, err)
 			}
 		}
 	}

@@ -18,7 +18,7 @@ type QRDeleteBody struct {
 	Mode  string `json:"mode" binding:"required,oneof=disconnected force cancel"`
 }
 
-func (i instances) CreateQR(ctx context.Context, data *CreateStruct) error {
+func (i instances) CreateQR(ctx context.Context, data *CreateStruct, requireDefaultProxy bool) error {
 	if strings.TrimSpace(i.config.ClientName) == "" {
 		return ErrQRHostIdentityRequired
 	}
@@ -26,21 +26,21 @@ func (i instances) CreateQR(ctx context.Context, data *CreateStruct) error {
 	if err != nil {
 		return err
 	}
-	// Bind the receipt to the stable wire request. A host proxy fallback
-	// is applied when the worker starts and is independent of the request.
+	// Bind the receipt to the stable request. If the caller pins the
+	// default proxy, the repository also checks the saved instance.
 	body, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
 	digest := sha256.Sum256(body)
-	return i.instanceRepository.CreateQR(ctx, instance, hex.EncodeToString(digest[:]), data.Proxy == nil)
+	return i.instanceRepository.CreateQR(ctx, instance, hex.EncodeToString(digest[:]), data.Proxy == nil && !requireDefaultProxy)
 }
 
 func (i instances) ReadQRDelete(ctx context.Context, instanceID, operationID string) (string, error) {
 	if strings.TrimSpace(i.config.ClientName) == "" {
 		return "", ErrQRHostIdentityRequired
 	}
-	return i.instanceRepository.ReadQRDelete(ctx, instanceID, operationID, i.config.ClientName)
+	return i.instanceRepository.ReadQRDelete(ctx, instanceID, operationID, i.config.ClientName, "")
 }
 
 func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string, data QRDeleteBody) (string, error) {
@@ -65,7 +65,7 @@ func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string,
 		if err != nil && !errors.Is(err, instance_repository.ErrQRCommandConflict) {
 			readCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 			defer stop()
-			saved, readErr := i.ReadQRDelete(readCtx, instanceID, operationID)
+			saved, readErr := i.instanceRepository.ReadQRDelete(readCtx, instanceID, operationID, i.config.ClientName, command.Fingerprint)
 			if readErr == nil {
 				outcome, err = saved, nil
 			}
@@ -73,4 +73,11 @@ func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string,
 		return outcome, removed, err
 	})
 	return outcome, err
+}
+
+func (i instances) ReadQRCreate(ctx context.Context, id string) (*instance_model.Instance, error) {
+	if strings.TrimSpace(i.config.ClientName) == "" {
+		return nil, ErrQRHostIdentityRequired
+	}
+	return i.instanceRepository.ReadQRCreate(ctx, id, i.config.ClientName)
 }

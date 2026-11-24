@@ -8343,6 +8343,36 @@ paths:
       tags:
       - Instance
   /instance/qr-create/{instanceId}:
+    get:
+      parameters:
+      - description: Host administration key
+        in: header
+        name: apikey
+        required: true
+        type: string
+      - description: Exact instance UUID
+        in: path
+        name: instanceId
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/gin.H'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/gin.H'
+        "410":
+          description: Gone
+          schema:
+            $ref: '#/definitions/gin.H'
+      summary: Read a durable QR creation outcome
+      tags:
+      - Instance
     post:
       consumes:
       - application/json
@@ -8356,6 +8386,10 @@ paths:
         in: path
         name: instanceId
         required: true
+        type: string
+      - description: Required host proxy fingerprint
+        in: header
+        name: X-Evolution-QR-Proxy
         type: string
       - description: Instance settings
         in: body

@@ -24,6 +24,7 @@ import (
 
 type InstanceHandler interface {
 	CreateQR(ctx *gin.Context)
+	ReadQRCreate(ctx *gin.Context)
 	DeleteQR(ctx *gin.Context)
 	ReadQRDelete(ctx *gin.Context)
 	Create(ctx *gin.Context)
@@ -212,15 +213,24 @@ func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 		"qrCommands":   1,
 		"ready":        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
 	}
-	cfg := i.config
-	if cfg.ProxyHost != "" && cfg.ProxyPort != "" && cfg.ProxyUsername != "" && cfg.ProxyPassword != "" {
-		digest := hmac.New(sha256.New, []byte(cfg.GlobalApiKey))
-		digest.Write([]byte(strings.Join([]string{
-			cfg.ProxyHost, cfg.ProxyPort, cfg.ProxyUsername, cfg.ProxyPassword,
-		}, "\x00")))
-		data["proxyFingerprint"] = hex.EncodeToString(digest.Sum(nil))
+	if fingerprint := i.defaultProxyFingerprint(); fingerprint != "" {
+		data["proxyFingerprint"] = fingerprint
 	}
 	ctx.JSON(http.StatusOK, gin.H{"data": data})
+}
+
+func (i *instanceHandler) defaultProxyFingerprint() string {
+	cfg := i.config
+	return i.proxyFingerprint(cfg.ProxyHost, cfg.ProxyPort, cfg.ProxyUsername, cfg.ProxyPassword)
+}
+
+func (i *instanceHandler) proxyFingerprint(host, port, user, password string) string {
+	if host == "" || port == "" || user == "" || password == "" {
+		return ""
+	}
+	digest := hmac.New(sha256.New, []byte(i.config.GlobalApiKey))
+	digest.Write([]byte(strings.Join([]string{host, port, user, password}, "\x00")))
+	return hex.EncodeToString(digest.Sum(nil))
 }
 
 func respondConnect(ctx *gin.Context, instance *instance_model.Instance, jid, eventString string, err error) {

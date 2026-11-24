@@ -20,7 +20,8 @@ import (
 type InstanceRepository interface {
 	CreateQR(context.Context, instance_model.Instance, string, bool) error
 	DeleteQR(context.Context, QRDelete, func() bool) (string, *instance_model.Instance, error)
-	ReadQRDelete(context.Context, string, string, string) (string, error)
+	ReadQRDelete(context.Context, string, string, string, string) (string, error)
+	ReadQRCreate(context.Context, string, string) (*instance_model.Instance, error)
 	Create(instance instance_model.Instance) (*instance_model.Instance, error)
 	GetInstanceByID(instanceId string) (*instance_model.Instance, error)
 	GetConnectedInstanceByID(instanceId string) (*instance_model.Instance, error)

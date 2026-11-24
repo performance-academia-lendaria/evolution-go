@@ -1,6 +1,7 @@
 package instance_handler
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -17,6 +18,7 @@ import (
 // @Produce json
 // @Param apikey header string true "Host administration key"
 // @Param instanceId path string true "Reserved instance UUID"
+// @Param X-Evolution-QR-Proxy header string false "Required host proxy fingerprint"
 // @Param instance body instance_service.CreateStruct true "Instance settings"
 // @Success 200 {object} gin.H
 // @Failure 400 {object} gin.H
@@ -44,7 +46,43 @@ func (i *instanceHandler) CreateQR(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	respondQRCommand(ctx, instance_repository.QRCreated, i.instanceService.CreateQR(ctx.Request.Context(), &data))
+	expected := ctx.GetHeader("X-Evolution-QR-Proxy")
+	if expected != "" &&
+		(data.Proxy != nil || expected != i.defaultProxyFingerprint()) {
+		respondQRCommand(ctx, "", instance_repository.ErrQRCommandConflict)
+		return
+	}
+	respondQRCommand(ctx, instance_repository.QRCreated, i.instanceService.CreateQR(ctx.Request.Context(), &data, expected != ""))
+}
+
+// @Summary Read a durable QR creation outcome
+// @Tags Instance
+// @Produce json
+// @Param apikey header string true "Host administration key"
+// @Param instanceId path string true "Exact instance UUID"
+// @Success 200 {object} gin.H
+// @Failure 404 {object} gin.H
+// @Failure 410 {object} gin.H
+// @Router /instance/qr-create/{instanceId} [get]
+func (i *instanceHandler) ReadQRCreate(ctx *gin.Context) {
+	id, err := uuid.Parse(ctx.Param("instanceId"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid instance ID"})
+		return
+	}
+	instance, err := i.instanceService.ReadQRCreate(ctx.Request.Context(), id.String())
+	if err != nil {
+		respondQRCommand(ctx, "", err)
+		return
+	}
+	reply := gin.H{"outcome": instance_repository.QRCreated}
+	var proxy instance_service.ProxyConfig
+	if json.Unmarshal([]byte(instance.Proxy), &proxy) == nil {
+		if hash := i.proxyFingerprint(proxy.Host, proxy.Port, proxy.Username, proxy.Password); hash != "" {
+			reply["proxyFingerprint"] = hash
+		}
+	}
+	ctx.JSON(http.StatusOK, gin.H{"data": reply})
 }
 
 // @Summary Execute or cancel an exact QR deletion command

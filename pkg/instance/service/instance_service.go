@@ -22,13 +22,15 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
+	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 	"gorm.io/gorm"
 )
 
 type InstanceService interface {
-	CreateQR(context.Context, *CreateStruct) error
+	CreateQR(context.Context, *CreateStruct, bool) error
+	ReadQRCreate(context.Context, string) (*instance_model.Instance, error)
 	DeleteQR(context.Context, string, string, QRDeleteBody) (string, error)
 	ReadQRDelete(context.Context, string, string) (string, error)
 	Create(data *CreateStruct) (*instance_model.Instance, error)
@@ -175,7 +177,7 @@ func (i instances) newInstance(data *CreateStruct) (instance_model.Instance, err
 	proxy := data.Proxy
 	if proxy == nil && i.config.ProxyHost != "" && i.config.ProxyPort != "" && i.config.ProxyUsername != "" && i.config.ProxyPassword != "" {
 		proxy = &ProxyConfig{
-			Host: i.config.ProxyHost, Port: i.config.ProxyPort,
+			Protocol: i.config.ProxyProtocol, Host: i.config.ProxyHost, Port: i.config.ProxyPort,
 			Username: i.config.ProxyUsername, Password: i.config.ProxyPassword,
 		}
 	}
@@ -639,25 +641,14 @@ func (i instances) Delete(id string) error {
 		return err
 	}
 
-	if client := i.clientPointer.Get(instance.Id); client != nil && client.IsConnected() {
-		if client.IsLoggedIn() {
-			client.Logout(context.Background())
-		}
-		client.Disconnect()
+	if instance.ClientName != "" && instance.ClientName != i.config.ClientName {
+		return gorm.ErrRecordNotFound
 	}
-
-	// Limpar cache via whatsmeow service
-	err = i.whatsmeowService.ClearInstanceCache(instance.Id, instance.Token)
-	if err != nil {
-		i.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Failed to clear instance cache: %v", instance.Id, err)
-	}
-
-	err = i.instanceRepository.Delete(id)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
+		return instance_repository.QRDeleted, instance, i.instanceRepository.Delete(instance.Id)
+	})
 }
 
 func (i instances) SetProxy(id string, proxyConfig *ProxyConfig) error {
@@ -742,6 +733,9 @@ func (i instances) RemoveProxy(id string) error {
 }
 
 func (i instances) ForceReconnect(instanceId string, number string) error {
+	if id, err := uuid.Parse(instanceId); err == nil {
+		instanceId = id.String()
+	}
 	if !whatsmeow_service.WAVersionReady() {
 		return whatsmeow_service.ErrWAVersionNotReady
 	}

@@ -737,3 +737,52 @@ func TestQRRemovalAndReconnectOnDifferentInstances(t *testing.T) {
 		t.Fatal("parallel operations changed the untouched instance")
 	}
 }
+
+func TestStartInstanceRejectsAnotherHostsRow(t *testing.T) {
+	readyForReconnectTest(t)
+	w := &whatsmeowService{
+		instanceRepository: &reconnectTestRepository{get: func(id string) (*instance_model.Instance, error) {
+			return &instance_model.Instance{Id: id, ClientName: "other-host"}, nil
+		}},
+		config: &config.Config{ClientName: "local-host"},
+	}
+	if err := w.StartInstance("other-host-id"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("start accepted another host's session: %v", err)
+	}
+}
+
+func TestQRWorkerStopsProtectingInstanceAfterSocketCloses(t *testing.T) {
+	w := &whatsmeowService{}
+	run := &clientRun{ctx: context.Background()}
+	w.starts.Store("pairing", run)
+	if !w.HasQRWorker("pairing") {
+		t.Fatal("worker must be protected while starting")
+	}
+	run.socket.Store(whatsmeow.NewClient(&store.Device{}, nil))
+	run.connectFinished.Store(true)
+	if w.HasQRWorker("pairing") {
+		t.Fatal("worker with no live socket must not block cleanup")
+	}
+}
+
+func TestQRRemovalDeadlineWhileLifecycleLocked(t *testing.T) {
+	w := &whatsmeowService{}
+	unlock := w.lockLifecycle("busy")
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- w.RemoveQRInstance(ctx, "busy", false, func(func() bool) (string, *instance_model.Instance, error) {
+			return "", nil, errors.New("delete ran after deadline")
+		})
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected the deletion deadline, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("delete remained blocked while acquiring the lifecycle lock")
+	}
+}

@@ -1,6 +1,7 @@
 package instance_service
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -31,6 +32,14 @@ type lifecycleService struct {
 	clear        func() error
 	reconnect    func() error
 	directStarts int
+}
+
+func (s *lifecycleService) RemoveQRInstance(_ context.Context, _ string, _ bool, commit func(func() bool) (string, *instance_model.Instance, error)) error {
+	_, _, err := commit(func() bool { return false })
+	if err != nil {
+		return err
+	}
+	return s.clear()
 }
 
 func (s *lifecycleService) ClearInstanceCache(string, string) error   { return s.clear() }

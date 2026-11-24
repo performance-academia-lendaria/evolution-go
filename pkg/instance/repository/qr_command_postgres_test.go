@@ -68,7 +68,7 @@ func TestQRCommandsOnPostgres(t *testing.T) {
 	if err != nil || outcome != QRKept {
 		t.Fatalf("a delayed command overrode its stored cancellation: %q %v", outcome, err)
 	}
-	if outcome, err := repo.ReadQRDelete(ctx, id, protected.OperationID, "foreign-host"); outcome != "" || !errors.Is(err, gorm.ErrRecordNotFound) {
+	if outcome, err := repo.ReadQRDelete(ctx, id, protected.OperationID, "foreign-host", ""); outcome != "" || !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("foreign host obtained a deletion receipt: %q %v", outcome, err)
 	}
 
@@ -88,7 +88,7 @@ func TestQRCommandsOnPostgres(t *testing.T) {
 	}
 	// A new repository instance represents a restarted process.
 	peer := NewInstanceRepository(db.Session(&gorm.Session{NewDB: true}))
-	if outcome, err := peer.ReadQRDelete(ctx, id, removal.OperationID, requested.ClientName); err != nil || outcome != QRDeleted {
+	if outcome, err := peer.ReadQRDelete(ctx, id, removal.OperationID, requested.ClientName, ""); err != nil || outcome != QRDeleted {
 		t.Fatalf("deleted receipt did not survive restart: %q %v", outcome, err)
 	}
 	if err := peer.CreateQR(ctx, requested, fingerprint, false); !errors.Is(err, ErrQRInstanceRetired) {
