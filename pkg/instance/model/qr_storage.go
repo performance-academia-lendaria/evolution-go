@@ -6,6 +6,21 @@ import (
 	"github.com/google/uuid"
 )
 
+// QRInstanceState maps columns installed by the explicit QR migration.
+type QRInstanceState struct {
+	ID                      string     `gorm:"type:uuid;primaryKey"`
+	QRAuthStoreID           *uuid.UUID `gorm:"type:uuid"`
+	QRAuthGeneration        *uuid.UUID `gorm:"type:uuid"`
+	QRCredentialFingerprint *string    `gorm:"type:text"`
+	QRLeaseOwner            *uuid.UUID `gorm:"type:uuid"`
+	QRLeaseGeneration       int64      `gorm:"not null;default:0"`
+	QRLeaseExpiresAt        *time.Time
+}
+
+func (QRInstanceState) TableName() string {
+	return "instances"
+}
+
 // QRAuthStoreBinding records the authorized generation outside the device store.
 type QRAuthStoreBinding struct {
 	StoreID    uuid.UUID  `gorm:"type:uuid;primaryKey"`

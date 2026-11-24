@@ -36,7 +36,7 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := migrate(db); err != nil {
+	if err := migrateInstanceTables(db, true); err != nil {
 		t.Fatal(err)
 	}
 	// Use the previous physical layout of the instance table in this fixture.
@@ -66,9 +66,15 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if err := db.Raw("SELECT xmin::text || to_jsonb(i)::text FROM instances i WHERE id = ?", id).Scan(&before).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if db.Migrator().HasColumn("instances", "qr_lease_generation") {
+		t.Fatal("ordinary startup changed the instance result shape before the explicit QR migration")
+	}
 	results := make(chan error, 2)
 	for range 2 {
-		go func() { results <- migrate(db) }()
+		go func() { results <- migrateInstanceTables(db, true) }()
 	}
 	for range 2 {
 		if err := <-results; err != nil {
@@ -102,8 +108,12 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if before == "" || before != after || persisted.PendingPairingJID != nil || persisted.PendingPairingCheckpoint != nil {
 		t.Fatal("migration changed the existing instance or rewrote its row")
 	}
-	if persisted.QRAuthStoreID != nil || persisted.QRAuthGeneration != nil || persisted.QRCredentialFingerprint != nil ||
-		persisted.QRLeaseOwner != nil || persisted.QRLeaseGeneration != 0 || persisted.QRLeaseExpiresAt != nil {
+	var qrState instance_model.QRInstanceState
+	if err := db.First(&qrState, "id = ?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if qrState.QRAuthStoreID != nil || qrState.QRAuthGeneration != nil || qrState.QRCredentialFingerprint != nil ||
+		qrState.QRLeaseOwner != nil || qrState.QRLeaseGeneration != 0 || qrState.QRLeaseExpiresAt != nil {
 		t.Fatal("migration assigned credentials or a lease to an existing instance")
 	}
 	assertQRStorageMigration(t, db, id)
