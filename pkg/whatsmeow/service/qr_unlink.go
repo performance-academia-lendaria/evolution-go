@@ -200,6 +200,15 @@ type confirmedLogoutStore struct {
 	beforeDelete func(context.Context, *store.Device) error
 }
 
+func (s confirmedLogoutStore) PutDevice(ctx context.Context, device *store.Device) error {
+	err := s.DeviceContainer.PutDevice(ctx, device)
+	// sqlstore replaces the container when it initializes a new device.
+	if _, wrapped := device.Container.(confirmedLogoutStore); !wrapped {
+		device.Container = s
+	}
+	return err
+}
+
 func (s confirmedLogoutStore) DeleteDevice(ctx context.Context, device *store.Device) error {
 	if err := s.beforeDelete(ctx, device); err != nil {
 		return err
