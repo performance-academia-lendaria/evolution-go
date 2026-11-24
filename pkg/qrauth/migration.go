@@ -18,13 +18,17 @@ func DeviceStoreConnection(postgresDSN, basePath string) (driver, dsn string) {
 }
 
 // SQLiteMigrationDSN targets the runtime file without implicitly creating it.
-func SQLiteMigrationDSN(dsn string, create bool) string {
+func SQLiteMigrationDSN(basePath string, create bool) (string, error) {
+	if strings.Contains(basePath, "?") {
+		return "", fmt.Errorf("SQLite device store directory %q contains an ambiguous URI query delimiter", basePath)
+	}
+	_, dsn := DeviceStoreConnection("", basePath)
 	path, parameters, _ := strings.Cut(dsn, "?")
 	path, _, _ = strings.Cut(path, "#")
 	if !create {
 		parameters = strings.Replace(parameters, "&mode=rwc&", "&mode=rw&", 1)
 	}
-	return path + "?" + parameters + "&_pragma=busy_timeout(5000)"
+	return path + "?" + parameters + "&_pragma=busy_timeout(5000)", nil
 }
 
 //go:embed postgres.sql

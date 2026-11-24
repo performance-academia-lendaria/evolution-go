@@ -65,8 +65,12 @@ func TestSQLiteMigrationUsesLegacyDeviceStore(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			driver, dsn := DeviceStoreConnection("", basePath)
-			db, err := sql.Open(driver, SQLiteMigrationDSN(dsn, false))
+			dsn, err := SQLiteMigrationDSN(basePath, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const driver = "sqlite"
+			db, err := sql.Open(driver, dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,8 +94,12 @@ func TestSQLiteMigrationRefusesImplicitStoreCreation(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(basePath, "dbdata"), 0751); err != nil {
 		t.Fatal(err)
 	}
-	driver, dsn := DeviceStoreConnection("", basePath)
-	db, err := sql.Open(driver, SQLiteMigrationDSN(dsn, false))
+	dsn, err := SQLiteMigrationDSN(basePath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const driver = "sqlite"
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +109,12 @@ func TestSQLiteMigrationRefusesImplicitStoreCreation(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "Release")); !os.IsNotExist(err) {
 		t.Fatalf("migration created or accessed an unexpected SQLite store: %v", err)
+	}
+}
+
+func TestSQLiteMigrationRejectsAmbiguousPaths(t *testing.T) {
+	if _, err := SQLiteMigrationDSN("Release?a=1#build&", false); err == nil {
+		t.Fatal("migration accepted an executable path that can hide SQLite's opening mode")
 	}
 }
 

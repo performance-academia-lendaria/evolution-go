@@ -20,7 +20,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/joho/godotenv"
-	"github.com/lib/pq"
 	"go.mau.fi/whatsmeow"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -337,61 +336,47 @@ func installPairingCheckpointGuard(tx *gorm.DB) error {
 }
 
 func installQRAuthSchema(ctx context.Context, postgresDSN string, createSQLite bool) error {
-	var basePath string
-	if postgresDSN == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		basePath = filepath.Dir(exe)
-		if createSQLite {
-			if err := os.MkdirAll(filepath.Join(basePath, "dbdata"), 0751); err != nil {
-				return err
-			}
-		}
-	}
-	driver, dsn := qrauth.DeviceStoreConnection(postgresDSN, basePath)
-	if driver == "sqlite" {
-		dsn = qrauth.SQLiteMigrationDSN(dsn, createSQLite)
-	} else {
+	if postgresDSN != "" {
 		if createSQLite {
 			return fmt.Errorf("SQLite initialization requires POSTGRES_AUTH_DB to be unset")
 		}
-		if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-			var err error
-			dsn, err = pq.ParseURL(dsn)
-			if err != nil {
-				return fmt.Errorf("invalid PostgreSQL device store configuration")
-			}
+		db, err := qrauth.OpenPostgresMigration(ctx, postgresDSN)
+		if err != nil {
+			return err
 		}
-		// lib/pq applies connect_timeout to both the dial and startup handshake.
-		seconds := 30
-		if deadline, ok := ctx.Deadline(); ok {
-			seconds = max(1, int(time.Until(deadline)/time.Second))
-		}
-		dsn = fmt.Sprintf("%s connect_timeout=%d", dsn, seconds)
-	}
-	db, err := sql.Open(driver, dsn)
-	if err != nil {
-		if driver == "postgres" {
-			return fmt.Errorf("invalid PostgreSQL device store configuration")
+		defer db.Close()
+		err = qrauth.Migrate(ctx, db, "postgres")
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
 		return err
 	}
-	defer db.Close()
-	if driver == "sqlite" {
-		var sequence int
-		var name, path string
-		if err := db.QueryRowContext(ctx, "PRAGMA database_list").Scan(&sequence, &name, &path); err != nil {
-			return fmt.Errorf("open SQLite device store next to %q: %w", basePath, err)
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	basePath := filepath.Dir(exe)
+	dsn, err := qrauth.SQLiteMigrationDSN(basePath, createSQLite)
+	if err != nil {
+		return err
+	}
+	if createSQLite {
+		if err := os.MkdirAll(filepath.Join(basePath, "dbdata"), 0751); err != nil {
+			return err
 		}
-		log.Printf("SQLite device store: %s", path)
 	}
-	err = qrauth.Migrate(ctx, db, driver)
-	if err != nil && ctx.Err() != nil {
-		return ctx.Err()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return err
 	}
-	return err
+	defer db.Close()
+	var sequence int
+	var name, path string
+	if err := db.QueryRowContext(ctx, "PRAGMA database_list").Scan(&sequence, &name, &path); err != nil {
+		return fmt.Errorf("open SQLite device store next to %q: %w", basePath, err)
+	}
+	log.Printf("SQLite device store: %s", path)
+	return qrauth.Migrate(ctx, db, "sqlite")
 }
 
 func installQRInstanceSchema(ctx context.Context, dsn string) error {
