@@ -150,6 +150,7 @@ type clientRun struct {
 	pairedJID       atomic.Pointer[string]
 	pairingGate     sync.Mutex
 	pairingWrite    sync.Mutex
+	pairingWriteJID string // protected by pairingWrite
 	socket          atomic.Pointer[whatsmeow.Client]
 	writes          *instanceWrites
 	dataMu          sync.Mutex
@@ -603,18 +604,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		deviceStore.Container = confirmedLogoutStore{
 			DeviceContainer: deviceStore.Container,
 			beforeDelete: func(_ context.Context, device *store.Device) error {
-				run.pairingWrite.Lock()
-				defer run.pairingWrite.Unlock()
-				jid := device.GetJID().String()
-				err := w.instanceRepository.UpdateLoggedOut(id, jid, "")
-				saved := run.pairedJID.Load()
-				// The SDK also deletes a new device to roll back pairing.
-				// Let it clear an unassigned device, but keep credentials
-				// if an established assignment disappeared before logout.
-				if errors.Is(err, gorm.ErrRecordNotFound) && (saved == nil || *saved != jid) {
-					return nil
-				}
-				return err
+				return w.recordClientLogout(run, id, device.GetJID().String())
 			},
 		}
 		client = whatsmeow.NewClient(deviceStore, clientLog)

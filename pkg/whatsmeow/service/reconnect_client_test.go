@@ -1042,3 +1042,29 @@ func TestRestartDoesNotWaitForAnUnrelatedInstanceDataWrite(t *testing.T) {
 		t.Fatal("restart waited behind an unrelated data write")
 	}
 }
+
+type confirmedLogoutTestRepository struct {
+	instance_repository.InstanceRepository
+	calls int
+	err   error
+}
+
+func (r *confirmedLogoutTestRepository) UpdateLoggedOut(string, string, string) error {
+	r.calls++
+	return r.err
+}
+
+func TestFailedFirstPairingRollbackDoesNotRequireInstanceDatabase(t *testing.T) {
+	dbUnavailable := errors.New("instance database unavailable")
+	repo := &confirmedLogoutTestRepository{err: dbUnavailable}
+	w := &whatsmeowService{instanceRepository: repo}
+	run := &clientRun{}
+	const jid = "15551234567:42@s.whatsapp.net"
+	if err := w.recordClientLogout(run, "fixture", jid); err != nil || repo.calls != 0 {
+		t.Fatalf("first pairing rollback unexpectedly needed the instance database: %v", err)
+	}
+	run.pairingWriteJID = jid
+	if err := w.recordClientLogout(run, "fixture", jid); !errors.Is(err, dbUnavailable) || repo.calls != 1 {
+		t.Fatalf("ambiguous pairing write did not preserve credentials: %v", err)
+	}
+}

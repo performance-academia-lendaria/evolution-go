@@ -242,6 +242,23 @@ func (run *clientRun) stopPairingWrites() {
 	run.pairingWrite.Unlock()
 }
 
+func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid string) error {
+	run.pairingWrite.Lock()
+	defer run.pairingWrite.Unlock()
+	saved := run.pairedJID.Load()
+	established := saved != nil && *saved == jid
+	// The SDK can roll back a failed first pairing before it emits
+	// PairSuccess. That cleanup must be independent of the instance DB.
+	if !established && run.pairingWriteJID != jid {
+		return nil
+	}
+	err := w.instanceRepository.UpdateLoggedOut(id, jid, "")
+	if errors.Is(err, gorm.ErrRecordNotFound) && !established {
+		return nil
+	}
+	return err
+}
+
 func (mycli *MyClient) persistQRPairing(jid string) error {
 	if mycli.run == nil {
 		return mycli.instanceRepository.UpdatePairing(context.Background(), mycli.userID, jid)
@@ -251,6 +268,7 @@ func (mycli *MyClient) persistQRPairing(jid string) error {
 	if err := mycli.run.ctx.Err(); err != nil {
 		return err
 	}
+	mycli.run.pairingWriteJID = jid
 	err := mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid)
 	if err == nil {
 		mycli.run.pairedJID.Store(&jid)
