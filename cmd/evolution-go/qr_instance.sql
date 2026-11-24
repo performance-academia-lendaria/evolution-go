@@ -1,10 +1,13 @@
 DO $qr_instance_schema$
+DECLARE
+    target_schema name := current_schema();
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0));
 
-    IF to_regclass('instances') IS NULL THEN
-        RAISE EXCEPTION 'initialize the base Evolution Go instance schema before installing the QR schema';
+    IF to_regclass(format('%I.instances', target_schema)) IS NULL THEN
+        RAISE EXCEPTION 'initialize the base Evolution Go instance schema in % before installing the QR schema', target_schema;
     END IF;
+    PERFORM set_config('search_path', quote_ident(target_schema), true);
 
     ALTER TABLE instances
         ADD COLUMN IF NOT EXISTS qr_auth_store_id uuid,

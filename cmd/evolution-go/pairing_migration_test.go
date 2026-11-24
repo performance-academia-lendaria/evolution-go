@@ -41,6 +41,7 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if err := migrate(db); err != nil {
 		t.Fatal(err)
 	}
+	assertQRMigrationRejectsFallbackSchema(t, target, db)
 	if err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema); err != nil {
 		t.Fatal(err)
 	}
@@ -160,6 +161,27 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 		if err := db.Exec(statement, pendingID).Error; err == nil {
 			t.Fatalf("an old writer bypassed an active checkpoint: %s", statement)
 		}
+	}
+}
+
+func assertQRMigrationRejectsFallbackSchema(t *testing.T, base *pgx.ConnConfig, db *gorm.DB) {
+	t.Helper()
+	baseSchema := base.RuntimeParams["search_path"]
+	emptySchema := "qr_empty_" + uuid.NewString()[:8]
+	if err := db.Exec("CREATE SCHEMA " + emptySchema).Error; err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec("DROP SCHEMA " + emptySchema + " CASCADE")
+
+	target := base.Copy()
+	target.RuntimeParams["search_path"] = emptySchema + "," + baseSchema
+	connection := stdlib.OpenDB(*target)
+	defer connection.Close()
+	if err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema); err == nil {
+		t.Fatal("migration accepted an instances table from a fallback schema")
+	}
+	if db.Migrator().HasColumn("instances", "qr_lease_generation") {
+		t.Fatal("migration changed the fallback instance table")
 	}
 }
 

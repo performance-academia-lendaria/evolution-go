@@ -73,9 +73,9 @@ import (
 )
 
 var devMode = flag.Bool("dev", false, "Enable development mode")
-var migrateQRAuthSchema = flag.Bool("migrate-qr-auth-schema", false, "Install the QR proof tables in the configured device store and exit")
+var migrateQRAuthSchema = flag.Bool("migrate-qr-auth-schema", false, "Install the QR proof tables in the configured device store and exit (SQLite requires offline maintenance)")
 var migrateQRInstanceSchema = flag.Bool("migrate-qr-instance-schema", false, "Install the QR proof schema on an initialized instance database after all serving pools are drained, then exit")
-var qrInstancePoolsDrained = flag.Bool("qr-instance-pools-drained", false, "Confirm that all serving pools on the instance database have been drained")
+var qrStoreOffline = flag.Bool("qr-store-offline", false, "Confirm that all Evolution Go processes using the target instance database or SQLite file have stopped")
 var initializeQRAuthSQLite = flag.Bool("initialize-qr-auth-sqlite", false, "Allow the QR auth migration to create a fresh SQLite device store")
 
 //go:embed qr_instance.sql
@@ -461,12 +461,6 @@ func main() {
 	if *migrateQRAuthSchema && *migrateQRInstanceSchema {
 		log.Fatal("run the QR schema migrations separately")
 	}
-	if *migrateQRInstanceSchema && !*qrInstancePoolsDrained {
-		log.Fatal("drain all serving pools on the instance database before using -migrate-qr-instance-schema with -qr-instance-pools-drained")
-	}
-	if *qrInstancePoolsDrained && !*migrateQRInstanceSchema {
-		log.Fatal("-qr-instance-pools-drained requires -migrate-qr-instance-schema")
-	}
 	if *initializeQRAuthSQLite && !*migrateQRAuthSchema {
 		log.Fatal("-initialize-qr-auth-sqlite requires -migrate-qr-auth-schema")
 	}
@@ -477,10 +471,19 @@ func main() {
 		}
 	}
 
+	postgresAuthDSN := os.Getenv(config_env.POSTGRES_AUTH_DB)
+	needsOffline := *migrateQRInstanceSchema || (*migrateQRAuthSchema && postgresAuthDSN == "")
+	if needsOffline && !*qrStoreOffline {
+		log.Fatal("stop all Evolution Go processes using the target instance database or SQLite file before using -qr-store-offline")
+	}
+	if *qrStoreOffline && !*migrateQRInstanceSchema && !*migrateQRAuthSchema {
+		log.Fatal("-qr-store-offline requires a QR schema migration")
+	}
+
 	if *migrateQRAuthSchema {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := installQRAuthSchema(ctx, os.Getenv(config_env.POSTGRES_AUTH_DB), *initializeQRAuthSQLite); err != nil {
+		if err := installQRAuthSchema(ctx, postgresAuthDSN, *initializeQRAuthSQLite); err != nil {
 			log.Fatal(err)
 		}
 		return
