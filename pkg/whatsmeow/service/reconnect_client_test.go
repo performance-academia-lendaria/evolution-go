@@ -395,7 +395,7 @@ func TestReconnectRetiresWorkerStillInitializingStore(t *testing.T) {
 	readyForReconnectTest(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
-	run := &clientRun{ctx: ctx, cancel: cancel, stopped: stopped}
+	run := &clientRun{ctx: ctx, cancel: cancel, writes: &instanceWrites{}, stopped: stopped}
 	go func() { <-ctx.Done(); close(stopped) }()
 	t.Cleanup(func() { cancel(); <-stopped })
 	errStop := errors.New("stop before replacement")
@@ -424,7 +424,7 @@ func checkStartWaitsForRetirement(t *testing.T, qrTimeout bool) {
 	t.Cleanup(resetWAVersionInitializationForTest)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	old := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{})}
+	old := &clientRun{ctx: ctx, cancel: cancel, writes: &instanceWrites{}, stopped: make(chan struct{})}
 	if qrTimeout {
 		old.qrEnding.Store(true)
 	} else {
@@ -541,7 +541,7 @@ func TestStartCannotOvertakeCompleteRetirement(t *testing.T) {
 	readyForReconnectTest(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{})}
+	run := &clientRun{ctx: ctx, cancel: cancel, writes: &instanceWrites{}, stopped: make(chan struct{})}
 	client := whatsmeow.NewClient(&store.Device{}, nil)
 	handlerEntered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -590,7 +590,7 @@ func TestRepeatedStartPreservesLatestPendingSettings(t *testing.T) {
 			defer cancel()
 			original := &ClientData{Instance: &instance_model.Instance{Id: "test", Webhook: "http://old.invalid"}}
 			latest := &ClientData{Instance: &instance_model.Instance{Id: "test", Webhook: "http://new.invalid"}, Subscriptions: []string{"Archive"}}
-			run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: original}
+			run := &clientRun{ctx: ctx, cancel: cancel, writes: &instanceWrites{}, stopped: make(chan struct{}), data: original}
 			w := &whatsmeowService{myClientPointer: new(runtime_registry.Map[*MyClient]), userInfoCache: cache.New(time.Minute, time.Minute)}
 			if published {
 				w.myClientPointer.Set("test", &MyClient{ctx: ctx, Instance: original.Instance})
@@ -915,5 +915,21 @@ func TestUncertainQRRemovalFencesWorkerUntilDatabaseRecovers(t *testing.T) {
 	defer unlock()
 	if _, found := w.instanceWrites.Load(id); found {
 		t.Fatal("runtime was not retired after recovering the receipt")
+	}
+}
+
+func TestRestartKeepsPairingThatIsWaitingForPersistence(t *testing.T) {
+	w := &whatsmeowService{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), writes: &instanceWrites{}}
+	run.connectFinished.Store(true)
+	run.pairingCommit.Store(true)
+	w.starts.Store("synthetic", run)
+	if err := w.retireClientForRestart("synthetic"); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("restart did not wait for the paired device: %v", err)
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("restart canceled the pairing retry: %v", err)
 	}
 }

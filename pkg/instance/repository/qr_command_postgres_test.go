@@ -264,3 +264,30 @@ func TestRequiredProxySurvivesUpdatesAndReceiptReplay(t *testing.T) {
 		t.Fatalf("proxy refresh did not retain required state: %s", current.Proxy)
 	}
 }
+
+func TestQRCancelAllowsDelayedCreateAndAbsenceGuardsExistingDevice(t *testing.T) {
+	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	ctx := context.Background()
+	id := uuid.NewString()
+	fingerprint := strings.Repeat("a", 64)
+	command := QRDelete{
+		InstanceID: id, OperationID: uuid.NewString(), ClientName: "synthetic-host",
+		Agent: id, Fingerprint: fingerprint, Cancel: true,
+	}
+	outcome, _, err := repo.DeleteQR(ctx, command, nil)
+	if err != nil || outcome != QRKept {
+		t.Fatalf("cancel should not retire the absent UUID: %q %v", outcome, err)
+	}
+	instance := instance_model.Instance{Id: id, Name: id, Token: id, ClientName: command.ClientName}
+	if err := repo.CreateQR(ctx, instance, fingerprint, false); err != nil {
+		t.Fatalf("cancel retired a delayed create: %v", err)
+	}
+	command.Cancel, command.AbsentOnly, command.OperationID = false, true, uuid.NewString()
+	outcome, _, err = repo.DeleteQR(ctx, command, nil)
+	if err != nil || outcome != QRKept {
+		t.Fatalf("absence detection should not delete a present device: %q %v", outcome, err)
+	}
+	if _, err := repo.GetInstanceByID(id); err != nil {
+		t.Fatalf("absence confirmation removed an existing instance: %v", err)
+	}
+}

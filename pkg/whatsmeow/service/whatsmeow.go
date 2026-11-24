@@ -146,6 +146,7 @@ type clientRun struct {
 	qrEnding        atomic.Bool
 	connectFinished atomic.Bool
 	pairingCommit   atomic.Bool
+	pairingSaved    atomic.Bool
 	pairingWrite    sync.Mutex
 	socket          atomic.Pointer[whatsmeow.Client]
 	writes          *instanceWrites
@@ -269,11 +270,13 @@ func (w *whatsmeowService) reconnectClient(instanceId string, expected *whatsmeo
 func (w *whatsmeowService) restartClient(instanceId string) error {
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting reconnection process - simulating restart", instanceId)
 
-	w.retireClient(instanceId)
+	if err := w.retireClientForRestart(instanceId); err != nil {
+		return err
+	}
 
 	// Limpar cache de userInfo para esta instância
 	if instance, err := w.instanceRepository.GetInstanceByID(instanceId); err == nil {
-		if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
+		if w.config.ClientName != "" && instance.ClientName != "" && instance.ClientName != w.config.ClientName {
 			return gorm.ErrRecordNotFound
 		}
 		w.userInfoCache.Delete(instance.Token)
@@ -285,7 +288,7 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 	if err != nil {
 		return fmt.Errorf("failed to get instance: %v", err)
 	}
-	if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
+	if w.config.ClientName != "" && instance.ClientName != "" && instance.ClientName != w.config.ClientName {
 		return gorm.ErrRecordNotFound
 	}
 
@@ -302,6 +305,23 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 	// Passo 5: Iniciar nova instância como se fosse a primeira vez
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting fresh instance", instanceId)
 	return w.startInstance(instanceId, "", false)
+}
+
+var ErrQRPairingPending = errors.New("device pairing still being persisted")
+
+func (w *whatsmeowService) retireClientForRestart(instanceID string) error {
+	if value, found := w.starts.Load(instanceID); found {
+		run := value.(*clientRun)
+		run.writes.mu.Lock()
+		if run.pairingCommit.Load() && run.ctx.Err() == nil {
+			run.writes.mu.Unlock()
+			return ErrQRPairingPending
+		}
+		run.cancel()
+		run.writes.mu.Unlock()
+	}
+	w.retireClient(instanceID)
+	return nil
 }
 
 // retireClient cancels callbacks and waits for the old worker before removing its
@@ -414,7 +434,9 @@ func (w *whatsmeowService) ForceUpdateJid(instanceId string, number string) erro
 func (w *whatsmeowService) StartClient(cd *ClientData) {
 	unlock := w.lockLifecycle(cd.Instance.Id)
 	defer unlock()
-	w.startClient(cd, true)
+	if err := w.startClient(cd, true); err != nil {
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Client start pending: %v", cd.Instance.Id, err)
+	}
 }
 
 func (w *whatsmeowService) HasQRWorker(id string) bool {
@@ -436,7 +458,7 @@ func (run *clientRun) live() bool {
 	return client != nil && client.IsConnected()
 }
 
-func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) {
+func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	value, _ := w.instanceWrites.LoadOrStore(cd.Instance.Id, &instanceWrites{})
 	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: cd, writes: value.(*instanceWrites)}
@@ -455,14 +477,26 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) {
 			}
 			old.dataMu.Unlock()
 			cancel()
-			return
+			return nil
 		}
 		if old.ctx.Err() == nil && !old.qrEnding.Load() {
-			w.retireClient(cd.Instance.Id)
+			if err := w.retireClientForRestart(cd.Instance.Id); err != nil {
+				cancel()
+				return err
+			}
 		}
 		<-old.stopped
+		if old.pairingSaved.Load() {
+			latest, err := w.instanceRepository.GetInstanceByID(cd.Instance.Id)
+			if err != nil {
+				cancel()
+				return err
+			}
+			cd.Instance.Jid = latest.Jid
+		}
 	}
 	go w.runClient(cd, run)
+	return nil
 }
 
 func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
@@ -2543,7 +2577,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		return err
 	}
 
-	if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
+	if w.config.ClientName != "" && instance.ClientName != "" && instance.ClientName != w.config.ClientName {
 		return gorm.ErrRecordNotFound
 	}
 	if expectedWebhook != "" {
@@ -2638,9 +2672,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		}
 	}
 
-	w.startClient(clientData, refreshPublished)
-
-	return nil
+	return w.startClient(clientData, refreshPublished)
 }
 
 func (w *whatsmeowService) ConnectOnStartup(clientName string) {

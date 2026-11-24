@@ -17,7 +17,7 @@ import (
 
 type QRDeleteBody struct {
 	Agent string `json:"agent" binding:"required"`
-	Mode  string `json:"mode" binding:"required,oneof=disconnected force cancel"`
+	Mode  string `json:"mode" binding:"required,oneof=disconnected force cancel absent"`
 }
 
 func QRProxyFingerprint(adminKey string, proxy ProxyConfig) string {
@@ -102,7 +102,7 @@ func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string,
 	command := instance_repository.QRDelete{
 		InstanceID: instanceID, OperationID: operationID, ClientName: i.config.ClientName,
 		Agent: data.Agent, Fingerprint: hex.EncodeToString(digest[:]),
-		Force: data.Mode == "force", Cancel: data.Mode == "cancel",
+		Force: data.Mode == "force", Cancel: data.Mode == "cancel", AbsentOnly: data.Mode == "absent",
 	}
 	// A caller timing out can retry the command while this bounded attempt
 	// finishes. The receipt is authoritative for the database mutation.

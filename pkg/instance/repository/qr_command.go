@@ -8,6 +8,7 @@ import (
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -44,7 +45,7 @@ type QRDelete struct {
 	Fingerprint string
 	Force       bool
 	Cancel      bool
-	Legacy      bool
+	AbsentOnly  bool
 }
 
 var qrDBLogger = gorm_logger.New(log.New(os.Stderr, "", log.LstdFlags), gorm_logger.Config{
@@ -53,6 +54,9 @@ var qrDBLogger = gorm_logger.New(log.New(os.Stderr, "", log.LstdFlags), gorm_log
 
 // The lock also covers an absent row, including a create racing a retirement.
 func (i *instanceRepository) withQRInstance(ctx context.Context, id string, run func(*gorm.DB) error) error {
+	if parsed, err := uuid.Parse(id); err == nil {
+		id = parsed.String()
+	}
 	return i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 1299755))", id).Error; err != nil {
 			return err
@@ -137,13 +141,13 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 					return ErrQRCommandConflict
 				}
 				if !required {
-					if current.Connected || current.Jid != "" || current.Qrcode != "" || pin.HasWorker() {
+					if current.Connected || current.Jid != "" || pin.HasWorker() {
 						return ErrQRCommandConflict
 					}
 					if matchesDefault, _ := pin.Match(requested.Proxy); !matchesDefault {
 						return ErrQRCommandConflict
 					}
-					if err := tx.Model(&current).Update("proxy", requested.Proxy).Error; err != nil {
+					if err := tx.Model(&current).Updates(map[string]any{"proxy": requested.Proxy, "qrcode": ""}).Error; err != nil {
 						return err
 					}
 				}
@@ -249,11 +253,11 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 		err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", command.InstanceID).Take(&current).Error
 		switch {
 		case err == nil:
-			ownerMatches := current.ClientName == command.ClientName || (command.Legacy && current.ClientName == "")
+			ownerMatches := current.ClientName == command.ClientName || (command.Force && current.ClientName == "")
 			if !ownerMatches || current.Name != command.Agent {
 				return ErrQRCommandConflict
 			}
-			if command.Cancel || (!command.Force && (current.Connected || isLive())) {
+			if command.Cancel || command.AbsentOnly || (!command.Force && (current.Connected || isLive())) {
 				outcome = QRKept
 			} else {
 				if command.Force && current.Jid != "" {
@@ -268,9 +272,10 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 				outcome = QRDeleted
 			}
 		case errors.Is(err, gorm.ErrRecordNotFound):
-			// An absent target is terminal too. A delayed create of this ID
-			// cannot run after we confirm its absence to the caller.
 			outcome = QRAbsent
+			if command.Cancel {
+				outcome = QRKept
+			}
 		default:
 			return err
 		}

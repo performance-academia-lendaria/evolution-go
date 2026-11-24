@@ -134,7 +134,7 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 		}
 		if value, running := w.starts.Load(id); force && running && value.(*clientRun).pairingCommit.Load() {
 			writes.mu.Unlock()
-			return errors.New("device pairing still being persisted")
+			return ErrQRPairingPending
 		}
 		fence = &qrRemovalFence{done: make(chan struct{})}
 		writes.fence.Store(fence)
@@ -272,7 +272,11 @@ func (mycli *MyClient) persistQRPairing(jid string) error {
 	if err := mycli.run.ctx.Err(); err != nil {
 		return err
 	}
-	return mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid)
+	err := mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid)
+	if err == nil {
+		mycli.run.pairingSaved.Store(true)
+	}
+	return err
 }
 
 func (mycli *MyClient) retryQRPairingPersistence(jid string) {
