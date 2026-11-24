@@ -29,7 +29,7 @@ import (
 )
 
 type InstanceService interface {
-	CreateQR(context.Context, *CreateStruct, bool) error
+	CreateQR(context.Context, *CreateStruct, string) error
 	ReadQRCreate(context.Context, string) (*instance_model.Instance, error)
 	DeleteQR(context.Context, string, string, QRDeleteBody) (string, error)
 	ReadQRDelete(context.Context, string, string) (string, error)
@@ -627,6 +627,9 @@ func (i instances) Delete(id string) error {
 
 	if instance.ClientName != "" && instance.ClientName != i.config.ClientName {
 		return gorm.ErrRecordNotFound
+	}
+	if instance.ClientName == "" && i.config != nil {
+		instance.ClientName = i.config.ClientName
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -1,9 +1,6 @@
 package instance_handler
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -210,7 +207,7 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 	data := gin.H{
 		"exactConnect": true,
-		"qrCommands":   1,
+		"qrCommands":   2,
 		"ready":        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
 	}
 	if fingerprint := i.defaultProxyFingerprint(); fingerprint != "" {
@@ -225,12 +222,9 @@ func (i *instanceHandler) defaultProxyFingerprint() string {
 }
 
 func (i *instanceHandler) proxyFingerprint(host, port, user, password, protocol string) string {
-	if host == "" || port == "" || user == "" || password == "" {
-		return ""
-	}
-	digest := hmac.New(sha256.New, []byte(i.config.GlobalApiKey))
-	digest.Write([]byte(strings.Join([]string{host, port, user, password, utils.NormalizeProxyProtocol(protocol, port)}, "\x00")))
-	return hex.EncodeToString(digest.Sum(nil))
+	return instance_service.QRProxyFingerprint(i.config.GlobalApiKey, instance_service.ProxyConfig{
+		Host: host, Port: port, Username: user, Password: password, Protocol: protocol,
+	})
 }
 
 func respondConnect(ctx *gin.Context, instance *instance_model.Instance, jid, eventString string, err error) {

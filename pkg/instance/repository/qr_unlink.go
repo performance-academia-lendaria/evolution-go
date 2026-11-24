@@ -1,0 +1,51 @@
+package instance_repository
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// ClaimQRUnlink defers the next attempt before any network call. If the
+// process stops after claiming, another pass can pick up the same job.
+func (i *instanceRepository) ClaimQRUnlink(ctx context.Context, owner string, now time.Time) (*instance_model.QRCommand, error) {
+	var job instance_model.QRCommand
+	err := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("client_name = ? AND unlink_due_at <= ?", owner, now).
+			Order("unlink_due_at, instance_id").Take(&job).Error; err != nil {
+			return err
+		}
+		return qrUnlinkPending(tx, job.InstanceID).
+			Update("unlink_due_at", now.Add(time.Minute)).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
+func qrUnlinkPending(db *gorm.DB, instanceID string) *gorm.DB {
+	return db.Model(&instance_model.QRCommand{}).
+		Where("instance_id = ? AND action = 'delete' AND unlink_due_at IS NOT NULL", instanceID)
+}
+
+func (i *instanceRepository) CompleteQRUnlink(ctx context.Context, instanceID string) error {
+	return qrUnlinkPending(i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx), instanceID).
+		Updates(map[string]any{
+			"unlink_due_at": nil, "unlink_jid": nil, "unlink_proxy": nil, "unlink_completed_at": time.Now().UTC(),
+		}).Error
+}
+
+func (i *instanceRepository) IsQRDeviceAssigned(ctx context.Context, jid string) (bool, error) {
+	var assigned bool
+	err := i.db.WithContext(ctx).Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE jid = ?)", jid).Scan(&assigned).Error
+	return assigned, err
+}

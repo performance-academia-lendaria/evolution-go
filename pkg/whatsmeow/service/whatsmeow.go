@@ -30,7 +30,6 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waWa6"
 	"go.mau.fi/whatsmeow/store"
-	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -56,6 +55,7 @@ type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
 	HasQRWorker(instanceID string) bool
 	ConnectOnStartup(clientName string)
+	ResumeQRUnlinks(context.Context, string)
 	StartInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
 	ReconnectClient(instanceId string) error
@@ -79,6 +79,7 @@ type whatsmeowService struct {
 	reconnects         singleflight.Group
 	starts             sync.Map
 	instanceWrites     sync.Map
+	qrRetirements      sync.Map
 	lifecycles         exsync.KeyedMutex[string]
 	deviceStore        deviceStoreInitializer
 	instanceRepository instance_repository.InstanceRepository
@@ -154,6 +155,7 @@ type clientRun struct {
 }
 
 type instanceWrites struct {
+	fence   atomic.Pointer[qrRemovalFence]
 	mu      sync.RWMutex
 	retired bool
 }
@@ -483,24 +485,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		return
 	}
 
-	container, err := w.deviceStore.get(func() (*sqlstore.Container, error) {
-		if w.config.WaDebug != "" {
-			dbLog := waLog.Stdout("Database", w.config.WaDebug, true)
-			if w.config.PostgresAuthDB != "" {
-				return sqlstore.New(clientCtx, "postgres", w.config.PostgresAuthDB, dbLog)
-			} else {
-				dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
-				return sqlstore.New(clientCtx, "sqlite", dsn, dbLog)
-			}
-		} else {
-			if w.config.PostgresAuthDB != "" {
-				return sqlstore.New(clientCtx, "postgres", w.config.PostgresAuthDB, nil)
-			} else {
-				dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
-				return sqlstore.New(clientCtx, "sqlite", dsn, nil)
-			}
-		}
-	})
+	container, err := w.openDeviceStore(clientCtx)
 
 	if err != nil {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to create container: %v", cd.Instance.Id, err)
@@ -973,7 +958,7 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 			}
 			queueName := strings.ToLower(fmt.Sprintf("%s.%s", instanceID, "QRCode"))
 			if values, err := json.Marshal(postMap); err == nil {
-				go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+				go mycli.callQRGuardedWebhook(queueName, values)
 				if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 					go mycli.service.SendToGlobalQueues("QRCode", values, instanceID)
 				}
@@ -1047,7 +1032,7 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	}
 	queueName := strings.ToLower(fmt.Sprintf("%s.%s", instanceID, "QRTimeout"))
 	if values, err := json.Marshal(postMap); err == nil {
-		go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+		go mycli.callQRGuardedWebhook(queueName, values)
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 			go mycli.service.SendToGlobalQueues("QRTimeout", values, instanceID)
 		}
@@ -1075,6 +1060,9 @@ func (mycli *MyClient) signalStop() {
 }
 
 func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
+	if !mycli.waitForQRRemoval() {
+		return
+	}
 	userID := mycli.userID
 	postMap := make(map[string]interface{})
 	postMap["data"] = rawEvt
@@ -1935,7 +1923,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			buttonClickJSON, err := json.Marshal(buttonClickMap)
 			if err == nil {
 				buttonClickQueue := strings.ToLower(fmt.Sprintf("%s.buttonclick", userID))
-				go mycli.service.CallWebhook(mycli.Instance, buttonClickQueue, buttonClickJSON)
+				go mycli.callQRGuardedWebhook(buttonClickQueue, buttonClickJSON)
 				if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 					go mycli.service.SendToGlobalQueues("ButtonClick", buttonClickJSON, mycli.userID)
 				}
@@ -2097,7 +2085,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING LOGGEDOUT EVENT ===== Queue: %s", mycli.userID, queueName)
 
 			// Enviar para webhook/RabbitMQ
-			go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+			go mycli.callQRGuardedWebhook(queueName, values)
 
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending LoggedOut to global queues - AMQP: %v, NATS: %v", mycli.userID, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)
@@ -2317,7 +2305,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		dataSize := len(values)
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING WEBHOOK ===== Event: %s, Queue: %s, DataSize: %d bytes", mycli.userID, eventType, queueName, dataSize)
 
-		go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+		go mycli.callQRGuardedWebhook(queueName, values)
 
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending to global queues - Event: %s, AMQP: %v, NATS: %v", mycli.userID, eventType, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)
@@ -2947,107 +2935,6 @@ func (w *whatsmeowService) UpdateInstanceAdvancedSettings(instanceId string) err
 
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Advanced settings updated in runtime successfully", instanceId)
 	return nil
-}
-
-func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, force bool, commit func(func() bool) (string, *instance_model.Instance, error)) error {
-	for !w.lifecycles.TryLock(id) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	retiring := false
-	defer func() {
-		if !retiring {
-			w.lifecycles.Unlock(id)
-		}
-	}()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	isLive := func() bool {
-		if w.HasQRWorker(id) {
-			return true
-		}
-		value, running := w.starts.Load(id)
-		if !running {
-			return false
-		}
-		if value.(*clientRun).pairingCommit.Load() {
-			return true
-		}
-		current := w.runtimeClient(id)
-		return current != nil && current.WAClient != nil &&
-			current.WAClient.IsConnected()
-	}
-	var writes *instanceWrites
-	if value, found := w.instanceWrites.Load(id); found {
-		writes = value.(*instanceWrites)
-		// An old generation may still have an in-flight write. Use the
-		// command's deadline while waiting for the lock shared by all generations.
-		for !writes.mu.TryLock() {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
-	}
-	outcome, removed, err := commit(isLive)
-	retired := err == nil && (outcome == instance_repository.QRDeleted || outcome == instance_repository.QRAbsent)
-	if writes != nil {
-		if retired {
-			writes.retired = true
-			w.instanceWrites.CompareAndDelete(id, writes)
-		}
-		writes.mu.Unlock()
-	}
-	if !retired {
-		return err
-	}
-	// Finish retiring this generation under the lifecycle lock. Once the
-	// database commits, a stalled handler must not block the HTTP response.
-	retiring = true
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer w.lifecycles.Unlock(id)
-		if force {
-			w.logoutRemovedClient(id)
-		}
-		w.retireClient(id)
-		if removed != nil {
-			if info, found := w.userInfoCache.Get(removed.Token); found && info.(Values).Get("Id") == id {
-				w.userInfoCache.Delete(removed.Token)
-			}
-		}
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
-	}
-	return nil
-}
-
-func (w *whatsmeowService) logoutRemovedClient(id string) {
-	client := w.clientPointer.Get(id)
-	if client == nil || !client.IsConnected() || !client.IsLoggedIn() {
-		return
-	}
-	for attempt := 0; attempt < 2; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := client.Logout(ctx)
-		cancel()
-		if err == nil {
-			return
-		}
-		w.loggerWrapper.GetLogger(id).LogWarn("[%s] Logout of retired instance failed: %v", id, err)
-		if !client.IsConnected() {
-			return
-		}
-	}
 }
 
 func (w *whatsmeowService) ClearInstanceCache(instanceId string, token string) error {

@@ -21,7 +21,10 @@ import (
 )
 
 type InstanceRepository interface {
-	CreateQR(context.Context, instance_model.Instance, string, bool) error
+	ClaimQRUnlink(context.Context, string, time.Time) (*instance_model.QRCommand, error)
+	CompleteQRUnlink(context.Context, string) error
+	IsQRDeviceAssigned(context.Context, string) (bool, error)
+	CreateQR(context.Context, instance_model.Instance, string, bool, ...QRProxyPin) error
 	DeleteQR(context.Context, QRDelete, func() bool) (string, *instance_model.Instance, error)
 	ReadQRDelete(context.Context, string, string, string, string) (string, error)
 	ReadQRCreate(context.Context, string, string) (*instance_model.Instance, error)
@@ -249,7 +252,7 @@ func (i *instanceRepository) Delete(ctx context.Context, instance *instance_mode
 	digest := hex.EncodeToString(sum[:])
 	command := QRDelete{
 		InstanceID: instance.Id, OperationID: commandID, ClientName: instance.ClientName,
-		Agent: instance.Name, Fingerprint: digest, Force: true,
+		Agent: instance.Name, Fingerprint: digest, Force: true, Legacy: true,
 	}
 	outcome, _, err := i.DeleteQR(ctx, command, nil)
 	if err == nil {

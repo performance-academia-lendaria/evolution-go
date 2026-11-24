@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
@@ -174,5 +175,46 @@ func TestQRStartupSelectionKeepsSavedConnectionsOnTheirHost(t *testing.T) {
 		if !active[row.Id] {
 			t.Fatalf("startup picked a disconnected or foreign instance: %s", row.Id)
 		}
+	}
+}
+
+func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	first := NewInstanceRepository(db)
+	ctx := context.Background()
+	id := uuid.NewString()
+	jid := "15551234567:23@s.whatsapp.net"
+	proxy := `{"host":"proxy.example.test","required":true}`
+	instance := instance_model.Instance{Id: id, Jid: jid, Proxy: proxy, Name: id, Token: id, ClientName: "unlink-test-host"}
+	if _, err := first.Create(instance); err != nil {
+		t.Fatal(err)
+	}
+	command := QRDelete{InstanceID: id, OperationID: uuid.NewString(), Agent: id,
+		ClientName: instance.ClientName, Fingerprint: strings.Repeat("a", 64), Force: true}
+	if outcome, _, err := first.DeleteQR(ctx, command, func() bool { return true }); err != nil || outcome != QRDeleted {
+		t.Fatalf("force removal failed: %s %v", outcome, err)
+	}
+	restarted := NewInstanceRepository(db)
+	now := time.Now().UTC()
+	if job, err := restarted.ClaimQRUnlink(ctx, "other-host", now); err != nil || job != nil {
+		t.Fatalf("unrelated host claimed the job: %+v %v", job, err)
+	}
+	job, err := restarted.ClaimQRUnlink(ctx, instance.ClientName, now)
+	if err != nil || job == nil || job.UnlinkJID == nil || *job.UnlinkJID != jid || job.UnlinkProxy == nil || *job.UnlinkProxy != proxy {
+		t.Fatalf("unlink inputs were not made durable: %v", err)
+	}
+	if retry, err := restarted.ClaimQRUnlink(ctx, instance.ClientName, now); err != nil || retry != nil {
+		t.Fatalf("claim did not delay another attempt: %+v %v", retry, err)
+	}
+	if retry, err := restarted.ClaimQRUnlink(ctx, instance.ClientName, now.Add(2*time.Minute)); err != nil || retry == nil || retry.InstanceID != id {
+		t.Fatalf("claim could not resume after the previous worker stopped: %+v %v", retry, err)
+	}
+	if err := restarted.CompleteQRUnlink(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	var receipt instance_model.QRCommand
+	if err := db.Where("instance_id = ? AND action = 'delete'", id).Take(&receipt).Error; err != nil ||
+		receipt.UnlinkProxy != nil || receipt.UnlinkJID != nil || receipt.UnlinkCompletedAt == nil {
+		t.Fatalf("completed unlink retained sensitive inputs or lost the receipt: %v", err)
 	}
 }

@@ -867,3 +867,53 @@ func TestPairCommitKeepsInstanceWithoutAConnectedSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestUncertainQRRemovalFencesWorkerUntilDatabaseRecovers(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	w := &whatsmeowService{loggerWrapper: logger_wrapper.NewLoggerManager(cfg)}
+	writes := &instanceWrites{}
+	const id = "uncertain-delete"
+	w.instanceWrites.Store(id, writes)
+	confirmed := make(chan struct{})
+	unavailable := errors.New("database temporarily unavailable")
+	err := w.RemoveQRInstance(context.Background(), id, false,
+		func(func() bool) (string, *instance_model.Instance, error) {
+			return "", nil, &instance_repository.UncertainQRDelete{
+				Err: unavailable,
+				Resolve: func(ctx context.Context) (string, error) {
+					select {
+					case <-ctx.Done():
+						return "", unavailable
+					case <-confirmed:
+						return instance_repository.QRDeleted, nil
+					}
+				},
+			}
+		})
+	if !errors.Is(err, unavailable) {
+		t.Fatalf("initial outcome must remain uncertain: %v", err)
+	}
+
+	myClient := &MyClient{run: &clientRun{ctx: context.Background(), writes: writes}}
+	allowed := make(chan bool, 1)
+	go func() { allowed <- myClient.waitForQRRemoval() }()
+	select {
+	case <-allowed:
+		t.Error("worker processed an event while the deletion was unconfirmed")
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(confirmed)
+	select {
+	case accepted := <-allowed:
+		if accepted {
+			t.Error("worker accepted an event after the deletion was confirmed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker did not observe the recovered receipt")
+	}
+	unlock := w.lockLifecycle(id)
+	defer unlock()
+	if _, found := w.instanceWrites.Load(id); found {
+		t.Fatal("runtime was not retired after recovering the receipt")
+	}
+}

@@ -47,12 +47,11 @@ func (i *instanceHandler) CreateQR(ctx *gin.Context) {
 		return
 	}
 	expected := ctx.GetHeader("X-Evolution-QR-Proxy")
-	if expected != "" &&
-		(data.Proxy != nil || expected != i.defaultProxyFingerprint()) {
+	if expected != "" && data.Proxy != nil {
 		respondQRCommand(ctx, "", instance_repository.ErrQRCommandConflict)
 		return
 	}
-	respondQRCommand(ctx, instance_repository.QRCreated, i.instanceService.CreateQR(ctx.Request.Context(), &data, expected != ""))
+	respondQRCommand(ctx, instance_repository.QRCreated, i.instanceService.CreateQR(ctx.Request.Context(), &data, expected))
 }
 
 // @Summary Read a durable QR creation outcome

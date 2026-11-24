@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -25,6 +26,16 @@ const (
 	QRKept    = "kept"
 )
 
+// UncertainQRDelete means the transaction reached COMMIT but its outcome
+// could not be confirmed. Resolve observes the same database lock.
+type UncertainQRDelete struct {
+	Err     error
+	Resolve func(context.Context) (string, error)
+}
+
+func (e *UncertainQRDelete) Error() string { return e.Err.Error() }
+func (e *UncertainQRDelete) Unwrap() error { return e.Err }
+
 type QRDelete struct {
 	InstanceID  string
 	OperationID string
@@ -33,6 +44,7 @@ type QRDelete struct {
 	Fingerprint string
 	Force       bool
 	Cancel      bool
+	Legacy      bool
 }
 
 var qrDBLogger = gorm_logger.New(log.New(os.Stderr, "", log.LstdFlags), gorm_logger.Config{
@@ -71,7 +83,17 @@ func checkQRRetirement(tx *gorm.DB, id string) error {
 	return ErrQRInstanceRetired
 }
 
-func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_model.Instance, fingerprint string, useHostProxy bool) error {
+type QRProxyPin struct {
+	LegacyFingerprint string
+	Match             func(string) (matches, required bool)
+	HasWorker         func() bool
+}
+
+func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_model.Instance, fingerprint string, useHostProxy bool, pins ...QRProxyPin) error {
+	var pin *QRProxyPin
+	if len(pins) != 0 {
+		pin = &pins[0]
+	}
 	return i.withQRInstance(ctx, requested.Id, func(tx *gorm.DB) error {
 		if err := checkQRRetirement(tx, requested.Id); err != nil {
 			return err
@@ -80,7 +102,8 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 		if recordErr != nil && !errors.Is(recordErr, gorm.ErrRecordNotFound) {
 			return recordErr
 		}
-		if recordErr == nil && (receipt.ClientName != requested.ClientName || receipt.Fingerprint != fingerprint) {
+		if recordErr == nil && (receipt.ClientName != requested.ClientName ||
+			(receipt.Fingerprint != fingerprint && (pin == nil || receipt.Fingerprint != pin.LegacyFingerprint))) {
 			return ErrQRCommandConflict
 		}
 		var current instance_model.Instance
@@ -88,27 +111,50 @@ func (i *instanceRepository) CreateQR(ctx context.Context, requested instance_mo
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		if recordErr == nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrQRInstanceRetired
-			}
-			if current.ClientName != requested.ClientName || current.Name != requested.Name || current.Token != requested.Token ||
-				(!useHostProxy && current.Proxy != requested.Proxy) {
-				return ErrQRCommandConflict
-			}
-			return nil
+		if recordErr == nil && errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrQRInstanceRetired
 		}
 		if err == nil {
-			// Adopt an exact legacy creation that completed before the coordinated
-			// retry. Keep its live session fields and compare the creation inputs.
-			if current.ClientName != requested.ClientName || current.Name != requested.Name || current.Token != requested.Token ||
-				(!useHostProxy && current.Proxy != requested.Proxy) || current.AlwaysOnline != requested.AlwaysOnline ||
-				current.RejectCall != requested.RejectCall || current.MsgRejectCall != requested.MsgRejectCall ||
-				current.ReadMessages != requested.ReadMessages || current.IgnoreGroups != requested.IgnoreGroups ||
-				current.IgnoreStatus != requested.IgnoreStatus {
+			if current.ClientName != requested.ClientName || current.Name != requested.Name || current.Token != requested.Token {
 				return ErrQRCommandConflict
 			}
+			if recordErr != nil &&
+				(current.AlwaysOnline != requested.AlwaysOnline || current.RejectCall != requested.RejectCall ||
+					current.MsgRejectCall != requested.MsgRejectCall || current.ReadMessages != requested.ReadMessages ||
+					current.IgnoreGroups != requested.IgnoreGroups || current.IgnoreStatus != requested.IgnoreStatus) {
+				return ErrQRCommandConflict
+			}
+			if pin == nil {
+				if !useHostProxy && current.Proxy != requested.Proxy {
+					return ErrQRCommandConflict
+				}
+			} else {
+				matches, required := pin.Match(current.Proxy)
+				if !matches {
+					return ErrQRCommandConflict
+				}
+				if !required {
+					if recordErr == nil || current.Connected || current.Jid != "" || current.Qrcode != "" ||
+						(current.Webhook != "" && current.Webhook != "disabled") || pin.HasWorker() {
+						return ErrQRCommandConflict
+					}
+					if matchesDefault, _ := pin.Match(requested.Proxy); !matchesDefault {
+						return ErrQRCommandConflict
+					}
+					if err := tx.Model(&current).Update("proxy", requested.Proxy).Error; err != nil {
+						return err
+					}
+				}
+			}
+			if recordErr == nil {
+				return nil
+			}
 		} else {
+			if pin != nil {
+				if matches, _ := pin.Match(requested.Proxy); !matches {
+					return ErrQRCommandConflict
+				}
+			}
 			if err := lockInstanceName(tx, requested.Name); err != nil {
 				return err
 			}
@@ -181,6 +227,7 @@ func (i *instanceRepository) ReadQRCreate(ctx context.Context, id, clientName st
 func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isLive func() bool) (string, *instance_model.Instance, error) {
 	var outcome string
 	var removed *instance_model.Instance
+	var committing bool
 	err := i.withQRInstance(ctx, command.InstanceID, func(tx *gorm.DB) error {
 		receipt, err := qrReceipt(tx, command.InstanceID, "delete", command.OperationID)
 		if err == nil {
@@ -197,7 +244,8 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 		err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", command.InstanceID).Take(&current).Error
 		switch {
 		case err == nil:
-			if current.ClientName != command.ClientName || current.Name != command.Agent {
+			ownerMatches := current.ClientName == command.ClientName || (command.Legacy && current.ClientName == "")
+			if !ownerMatches || current.Name != command.Agent {
 				return ErrQRCommandConflict
 			}
 			if command.Cancel || (!command.Force && (current.Connected || isLive())) {
@@ -216,12 +264,30 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 		default:
 			return err
 		}
-		return tx.Create(&instance_model.QRCommand{
+		receipt = instance_model.QRCommand{
 			InstanceID: command.InstanceID, OperationID: command.OperationID, Action: "delete",
 			ClientName: command.ClientName, Fingerprint: command.Fingerprint, Outcome: outcome,
-		}).Error
+		}
+		if command.Force && removed != nil && removed.Jid != "" {
+			now := time.Now().UTC()
+			receipt.UnlinkJID = &removed.Jid
+			if removed.Proxy != "" && removed.Proxy != "null" {
+				receipt.UnlinkProxy = &removed.Proxy
+			}
+			receipt.UnlinkDueAt = &now
+		}
+		if err := tx.Create(&receipt).Error; err != nil {
+			return err
+		}
+		committing = true
+		return nil
 	})
 	if err != nil {
+		if committing {
+			err = &UncertainQRDelete{Err: err, Resolve: func(ctx context.Context) (string, error) {
+				return i.ReadQRDelete(ctx, command.InstanceID, command.OperationID, command.ClientName, command.Fingerprint)
+			}}
+		}
 		return "", nil, err
 	}
 	return outcome, removed, nil

@@ -20,7 +20,7 @@ type qrCommandService struct {
 	deleted instance_service.QRDeleteBody
 }
 
-func (s *qrCommandService) CreateQR(_ context.Context, data *instance_service.CreateStruct, _ bool) error {
+func (s *qrCommandService) CreateQR(_ context.Context, data *instance_service.CreateStruct, _ string) error {
 	s.created = data.InstanceId
 	return instance_repository.ErrQRInstanceRetired
 }

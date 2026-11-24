@@ -2,6 +2,7 @@ package instance_service
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"github.com/evolution-foundation/evolution-go/pkg/utils"
 )
 
 type QRDeleteBody struct {
@@ -18,7 +20,17 @@ type QRDeleteBody struct {
 	Mode  string `json:"mode" binding:"required,oneof=disconnected force cancel"`
 }
 
-func (i instances) CreateQR(ctx context.Context, data *CreateStruct, requireDefaultProxy bool) error {
+func QRProxyFingerprint(adminKey string, proxy ProxyConfig) string {
+	if proxy.Host == "" || proxy.Port == "" || proxy.Username == "" || proxy.Password == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(adminKey))
+	protocol := utils.NormalizeProxyProtocol(proxy.Protocol, proxy.Port)
+	mac.Write([]byte(strings.Join([]string{proxy.Host, proxy.Port, proxy.Username, proxy.Password, protocol}, "\x00")))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (i instances) CreateQR(ctx context.Context, data *CreateStruct, expectedProxy string) error {
 	if strings.TrimSpace(i.config.ClientName) == "" {
 		return ErrQRHostIdentityRequired
 	}
@@ -26,26 +38,42 @@ func (i instances) CreateQR(ctx context.Context, data *CreateStruct, requireDefa
 	if err != nil {
 		return err
 	}
-	if requireDefaultProxy {
-		var proxy ProxyConfig
-		if err := json.Unmarshal([]byte(instance.Proxy), &proxy); err != nil {
-			return err
-		}
-		proxy.Required = true
-		stored, err := json.Marshal(proxy)
-		if err != nil {
-			return err
-		}
-		instance.Proxy = string(stored)
-	}
-	// Bind the receipt to the stable request. If the caller pins the
-	// default proxy, the repository also checks the saved instance.
 	body, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
 	digest := sha256.Sum256(body)
-	return i.instanceRepository.CreateQR(ctx, instance, hex.EncodeToString(digest[:]), data.Proxy == nil && !requireDefaultProxy)
+	legacyFingerprint := hex.EncodeToString(digest[:])
+	if expectedProxy == "" {
+		return i.instanceRepository.CreateQR(ctx, instance, legacyFingerprint, data.Proxy == nil)
+	}
+	if data.Proxy != nil {
+		return instance_repository.ErrQRCommandConflict
+	}
+	matchProxy := func(value string) (matches, required bool) {
+		var proxy ProxyConfig
+		if json.Unmarshal([]byte(value), &proxy) != nil {
+			return false, false
+		}
+		return hmac.Equal([]byte(expectedProxy), []byte(QRProxyFingerprint(i.config.GlobalApiKey, proxy))), proxy.Required
+	}
+	var proxy ProxyConfig
+	if err := json.Unmarshal([]byte(instance.Proxy), &proxy); err != nil {
+		return err
+	}
+	proxy.Required = true
+	stored, err := json.Marshal(proxy)
+	if err != nil {
+		return err
+	}
+	instance.Proxy = string(stored)
+	digest = sha256.Sum256(append(append(body, 0), []byte(expectedProxy)...))
+	return i.instanceRepository.CreateQR(ctx, instance, hex.EncodeToString(digest[:]), false,
+		instance_repository.QRProxyPin{
+			LegacyFingerprint: legacyFingerprint,
+			Match:             matchProxy,
+			HasWorker:         func() bool { return i.whatsmeowService.HasQRWorker(instance.Id) },
+		})
 }
 
 func (i instances) ReadQRDelete(ctx context.Context, instanceID, operationID string) (string, error) {
@@ -90,6 +118,10 @@ func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string,
 		saved, readErr := i.instanceRepository.ReadQRDelete(readCtx, instanceID, operationID, i.config.ClientName, command.Fingerprint)
 		if readErr == nil {
 			if saved == instance_repository.QRKept {
+				return saved, nil
+			}
+			if runtime, ok := i.whatsmeowService.(interface{ QRRetirementScheduled(string) bool }); ok &&
+				runtime.QRRetirementScheduled(instanceID) {
 				return saved, nil
 			}
 			// A terminal receipt can appear after the original callback gave
