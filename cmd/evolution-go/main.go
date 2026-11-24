@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"flag"
 	"fmt"
 	"log"
@@ -21,7 +22,6 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/joho/godotenv"
 	"go.mau.fi/whatsmeow"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	_ "modernc.org/sqlite"
 
@@ -74,9 +74,12 @@ import (
 
 var devMode = flag.Bool("dev", false, "Enable development mode")
 var migrateQRAuthSchema = flag.Bool("migrate-qr-auth-schema", false, "Install the QR proof tables in the configured device store and exit")
-var migrateQRInstanceSchema = flag.Bool("migrate-qr-instance-schema", false, "Install the QR proof schema and exit after all serving pools on the instance database are drained")
+var migrateQRInstanceSchema = flag.Bool("migrate-qr-instance-schema", false, "Install the QR proof schema on an initialized instance database after all serving pools are drained, then exit")
 var qrInstancePoolsDrained = flag.Bool("qr-instance-pools-drained", false, "Confirm that all serving pools on the instance database have been drained")
 var initializeQRAuthSQLite = flag.Bool("initialize-qr-auth-sqlite", false, "Allow the QR auth migration to create a fresh SQLite device store")
+
+//go:embed qr_instance.sql
+var qrInstanceSchema string
 
 var version = "0.0.0"
 
@@ -273,37 +276,19 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 }
 
 func migrate(db *gorm.DB) error {
-	if err := migrateInstanceTables(db, false); err != nil {
-		return err
-	}
-	return db.AutoMigrate(&message_model.Message{}, &label_model.Label{})
-}
-
-func migrateInstanceTables(db *gorm.DB, installQRSchema bool) error {
 	// Multiple hosts can share the Evolution Go database and start together.
-	return db.Transaction(func(tx *gorm.DB) error {
-		if installQRSchema {
-			timeout := qrauth.PostgresMigrationTimeout(tx.Statement.Context)
-			if err := tx.Exec(`SELECT set_config('lock_timeout', ?, true),
-				set_config('statement_timeout', ?, true)`, timeout, timeout).Error; err != nil {
-				return err
-			}
-		}
+	if err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0))").Error; err != nil {
 			return err
 		}
 		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
 			return err
 		}
-		if installQRSchema {
-			// Older pools cache SELECT * against instances. Apply this only
-			// after stopping and draining the replicas that use that layout.
-			if err := tx.AutoMigrate(&instance_model.QRInstanceState{}, &instance_model.QRAuthStoreBinding{}, &instance_model.QRDeviceUnlinkJob{}); err != nil {
-				return err
-			}
-		}
 		return installPairingCheckpointGuard(tx)
-	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted}); err != nil {
+		return err
+	}
+	return db.AutoMigrate(&message_model.Message{}, &label_model.Label{})
 }
 
 func installPairingCheckpointGuard(tx *gorm.DB) error {
@@ -394,11 +379,7 @@ func installQRInstanceSchema(ctx context.Context, dsn string) error {
 	}
 	connection := stdlib.OpenDB(*target)
 	defer connection.Close()
-	db, err := gorm.Open(postgres.New(postgres.Config{Conn: connection}), &gorm.Config{DisableAutomaticPing: true})
-	if err != nil {
-		return err
-	}
-	return migrateInstanceTables(db.WithContext(ctx), true)
+	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema)
 }
 
 func initAuthDB(config *config.Config) (*sql.DB, string, error) {

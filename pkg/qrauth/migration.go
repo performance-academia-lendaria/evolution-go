@@ -43,38 +43,47 @@ var sqliteSchema string
 
 // Migrate installs the proof tables without attaching an identity to the store.
 func Migrate(ctx context.Context, db *sql.DB, driver string) error {
-	var ddl string
-	var options *sql.TxOptions
 	switch driver {
 	case "postgres":
-		ddl = postgresSchema
-		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+		return MigratePostgres(ctx, db, postgresSchema)
 	case "sqlite":
-		ddl = sqliteSchema
+		return migrateSQLite(ctx, db)
 	default:
 		return fmt.Errorf("unsupported QR auth database driver %q", driver)
 	}
+}
 
-	tx, err := db.BeginTx(ctx, options)
+func migrateSQLite(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if driver == "postgres" {
-		timeout := PostgresMigrationTimeout(ctx)
-		if _, err := tx.ExecContext(ctx, `SELECT set_config('lock_timeout', $1, true),
-			set_config('statement_timeout', $1, true)`, timeout); err != nil {
-			return fmt.Errorf("set QR auth migration timeout: %w", err)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+	if _, err := tx.ExecContext(ctx, sqliteSchema); err != nil {
 		return fmt.Errorf("install QR auth tables: %w", err)
 	}
 	return tx.Commit()
 }
 
-// PostgresMigrationTimeout bounds server-side work after the client disconnects.
-func PostgresMigrationTimeout(ctx context.Context) string {
+// MigratePostgres runs a single DDL block under one statement timeout.
+func MigratePostgres(ctx context.Context, db *sql.DB, ddl string) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	timeout := postgresMigrationTimeout(ctx)
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('lock_timeout', $1, true),
+		set_config('statement_timeout', $1, true)`, timeout); err != nil {
+		return fmt.Errorf("set PostgreSQL migration timeout: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("install PostgreSQL QR schema: %w", err)
+	}
+	return tx.Commit()
+}
+
+func postgresMigrationTimeout(ctx context.Context) string {
 	if deadline, ok := ctx.Deadline(); ok {
 		return fmt.Sprintf("%dms", max(1, time.Until(deadline).Milliseconds()))
 	}

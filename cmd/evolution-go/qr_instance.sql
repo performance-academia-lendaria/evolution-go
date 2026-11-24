@@ -1,0 +1,47 @@
+DO $qr_instance_schema$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0));
+
+    IF to_regclass('instances') IS NULL THEN
+        RAISE EXCEPTION 'initialize the base Evolution Go instance schema before installing the QR schema';
+    END IF;
+
+    ALTER TABLE instances
+        ADD COLUMN IF NOT EXISTS qr_auth_store_id uuid,
+        ADD COLUMN IF NOT EXISTS qr_auth_generation uuid,
+        ADD COLUMN IF NOT EXISTS qr_credential_fingerprint text,
+        ADD COLUMN IF NOT EXISTS qr_lease_owner uuid,
+        ADD COLUMN IF NOT EXISTS qr_lease_generation bigint NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS qr_lease_expires_at timestamptz;
+
+    CREATE TABLE IF NOT EXISTS qr_auth_store_bindings (
+        store_id uuid PRIMARY KEY,
+        generation uuid NOT NULL,
+        status text NOT NULL,
+        verified_at timestamptz,
+        CONSTRAINT qr_auth_store_binding_status CHECK (status IN ('active', 'blocked')),
+        CONSTRAINT qr_auth_store_binding_verified CHECK (status <> 'active' OR verified_at IS NOT NULL)
+    );
+
+    CREATE TABLE IF NOT EXISTS qr_device_unlink_jobs (
+        instance_id uuid NOT NULL,
+        operation_id uuid NOT NULL,
+        origin text NOT NULL,
+        client_name text NOT NULL,
+        auth_store_id uuid NOT NULL,
+        auth_generation uuid NOT NULL,
+        jid text NOT NULL,
+        credential_fingerprint text NOT NULL,
+        required_proxy_ref text,
+        retry_at timestamptz NOT NULL,
+        remote_confirmed_at timestamptz,
+        cleanup_completed_at timestamptz,
+        PRIMARY KEY (instance_id, operation_id, origin),
+        CONSTRAINT qr_device_unlink_origin CHECK (origin IN ('logout', 'delete')),
+        CONSTRAINT qr_device_unlink_cleanup CHECK (cleanup_completed_at IS NULL OR remote_confirmed_at IS NOT NULL)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_qr_device_unlink_pending
+        ON qr_device_unlink_jobs (client_name, retry_at) WHERE cleanup_completed_at IS NULL;
+END;
+$qr_instance_schema$;

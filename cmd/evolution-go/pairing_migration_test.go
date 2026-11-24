@@ -7,6 +7,7 @@ import (
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -37,7 +38,10 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateInstanceTables(db, true); err != nil {
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema); err != nil {
 		t.Fatal(err)
 	}
 	// Use the previous physical layout of the instance table in this fixture.
@@ -75,7 +79,7 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	}
 	results := make(chan error, 2)
 	for range 2 {
-		go func() { results <- migrateInstanceTables(db, true) }()
+		go func() { results <- qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema) }()
 	}
 	for range 2 {
 		if err := <-results; err != nil {
