@@ -44,16 +44,18 @@ var sqliteSchema string
 // Migrate installs the proof tables without attaching an identity to the store.
 func Migrate(ctx context.Context, db *sql.DB, driver string) error {
 	var ddl string
+	var options *sql.TxOptions
 	switch driver {
 	case "postgres":
 		ddl = postgresSchema
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 	case "sqlite":
 		ddl = sqliteSchema
 	default:
 		return fmt.Errorf("unsupported QR auth database driver %q", driver)
 	}
 
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, options)
 	if err != nil {
 		return err
 	}

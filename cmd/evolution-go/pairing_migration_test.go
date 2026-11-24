@@ -25,6 +25,7 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 		t.Fatal("the fixture requires the disposable evolution_qr_test database on loopback")
 	}
 	target.RuntimeParams["search_path"] = "pairing_test_" + uuid.NewString()[:8]
+	target.RuntimeParams["default_transaction_isolation"] = "repeatable read"
 	connection := stdlib.OpenDB(*target)
 	defer connection.Close()
 	schema := target.RuntimeParams["search_path"]

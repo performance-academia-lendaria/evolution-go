@@ -74,7 +74,8 @@ import (
 
 var devMode = flag.Bool("dev", false, "Enable development mode")
 var migrateQRAuthSchema = flag.Bool("migrate-qr-auth-schema", false, "Install the QR proof tables in the configured device store and exit")
-var migrateQRInstanceSchema = flag.Bool("migrate-qr-instance-schema", false, "Install the QR proof schema in the configured instance database and exit")
+var migrateQRInstanceSchema = flag.Bool("migrate-qr-instance-schema", false, "Install the QR proof schema and exit after all serving pools on the instance database are drained")
+var qrInstancePoolsDrained = flag.Bool("qr-instance-pools-drained", false, "Confirm that all serving pools on the instance database have been drained")
 var initializeQRAuthSQLite = flag.Bool("initialize-qr-auth-sqlite", false, "Allow the QR auth migration to create a fresh SQLite device store")
 
 var version = "0.0.0"
@@ -302,7 +303,7 @@ func migrateInstanceTables(db *gorm.DB, installQRSchema bool) error {
 			}
 		}
 		return installPairingCheckpointGuard(tx)
-	})
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 
 func installPairingCheckpointGuard(tx *gorm.DB) error {
@@ -478,6 +479,12 @@ func main() {
 	flag.Parse()
 	if *migrateQRAuthSchema && *migrateQRInstanceSchema {
 		log.Fatal("run the QR schema migrations separately")
+	}
+	if *migrateQRInstanceSchema && !*qrInstancePoolsDrained {
+		log.Fatal("drain all serving pools on the instance database before using -migrate-qr-instance-schema with -qr-instance-pools-drained")
+	}
+	if *qrInstancePoolsDrained && !*migrateQRInstanceSchema {
+		log.Fatal("-qr-instance-pools-drained requires -migrate-qr-instance-schema")
 	}
 	if *initializeQRAuthSQLite && !*migrateQRAuthSchema {
 		log.Fatal("-initialize-qr-auth-sqlite requires -migrate-qr-auth-schema")
