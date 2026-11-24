@@ -266,10 +266,13 @@ func TestFirstPairingSaveDistinguishesAWriteRejectionFromAnUncertainResult(t *te
 	for _, scenario := range []struct {
 		name      string
 		err       error
+		reads     int
 		keepProof bool
 	}{
-		{"postgres-rejected-the-statement", &pq.Error{Code: "42501", Message: "permission denied"}, false},
-		{"connection-lost-during-write", io.ErrUnexpectedEOF, true},
+		{"postgres-rejection-and-confirmed-absence", &pq.Error{Code: "42501", Message: "permission denied"}, 3, false},
+		{"postgres-rejection-and-lookup-failure", &pq.Error{Code: "42501", Message: "permission denied"}, 2, true},
+		{"postgres-read-only-failover", &pq.Error{Code: "25006", Message: "read only"}, 3, true},
+		{"connection-lost-during-write", io.ErrUnexpectedEOF, 2, true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -288,7 +291,7 @@ func TestFirstPairingSaveDistinguishesAWriteRejectionFromAnUncertainResult(t *te
 			defer devices.Close()
 			device := devices.NewDevice()
 			device.ID = &jid
-			lookup := &failingPairingDeviceLookup{err: errors.New("auth store lookup unavailable after write"), successful: 2}
+			lookup := &failingPairingDeviceLookup{err: errors.New("auth store lookup unavailable after write"), successful: scenario.reads}
 			save := w.guardFirstQRDeviceSave(run, "fixture", cfg.ClientName, lookup,
 				func(context.Context, *store.Device) error { return scenario.err })
 			if err := save(ctx, device); !errors.Is(err, scenario.err) {
@@ -333,7 +336,7 @@ func TestFirstPairingSaveKeepsACredentialRetainedDespiteAnSQLiteError(t *testing
 		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
 	}
 	save := w.guardFirstQRDeviceSave(run, "fixture", cfg.ClientName, devices, devices.PutDevice)
-	if err := save(ctx, device); !canCheckSQLiteCredentialWrite(err) {
+	if err := save(ctx, device); !canCheckRejectedCredentialWrite(err) {
 		t.Fatalf("expected a constraint error from the credential write: %v", err)
 	}
 	persisted, err := devices.GetDevice(ctx, jid)
