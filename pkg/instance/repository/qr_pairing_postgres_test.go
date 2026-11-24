@@ -20,10 +20,10 @@ func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner, Qrcode: "original"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, "other-host", jid); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repo.ReserveQRPairing(ctx, id, "other-host", "", jid); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("foreign host reserved pairing: %v", err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, owner, jid); err != nil {
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid); err != nil {
 		t.Fatal(err)
 	}
 
@@ -76,7 +76,7 @@ func TestQRPairingConfirmationIsAtomicAndCanBeRetriedAfterRestart(t *testing.T) 
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, owner, jid); err != nil {
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid); err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.ReleaseQRPairing(ctx, id, owner, jid+"-different"); !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -98,5 +98,26 @@ func TestQRPairingConfirmationIsAtomicAndCanBeRetriedAfterRestart(t *testing.T) 
 	}
 	if err := restarted.UpdatePairing(ctx, id, jid); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("stale event revived a revoked pairing: %v", err)
+	}
+}
+
+func TestLegacyQRPairingClaimsUnownedInstanceWithExactPreviousJID(t *testing.T) {
+	ctx := context.Background()
+	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	id, owner, previous, replacement := uuid.NewString(), "owner", uuid.NewString(), uuid.NewString()
+	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, Jid: previous}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", replacement); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("pairing disregarded the current device assignment: %v", err)
+	}
+	if err := repo.ReserveQRPairing(ctx, id, owner, previous, replacement); err != nil {
+		t.Fatalf("legacy instance could not replace the missing device: %v", err)
+	}
+	if err := repo.ReleaseQRPairing(ctx, id, owner, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReserveQRPairing(ctx, id, "other-host", "", replacement); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("another host could take over a claimed legacy instance: %v", err)
 	}
 }

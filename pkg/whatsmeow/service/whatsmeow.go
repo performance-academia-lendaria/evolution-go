@@ -140,6 +140,7 @@ type MyClient struct {
 	qrcodeCount        int
 	passkeyCeremony    *ceremony.Store
 	qrPairingStore     qrPairingDeviceStore
+	qrPairingOwner     string
 }
 
 // clientRun is published before asynchronous store/connection initialization.
@@ -151,6 +152,7 @@ type clientRun struct {
 	pairedJID       atomic.Pointer[string]
 	pendingPairing  atomic.Pointer[string]
 	pairingRetry    atomic.Bool
+	connectedRetry  atomic.Bool
 	pairingGate     sync.Mutex
 	pairingWrite    sync.Mutex
 	pairingWriteJID string // protected by pairingWrite
@@ -525,6 +527,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 	var deviceStore *store.Device
 	var err error
+	var staleJID string
 
 	if client := w.clientPointer.Get(cd.Instance.Id); client != nil && client.IsConnected() {
 		return
@@ -567,6 +570,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	}
 
 	if deviceStore == nil {
+		staleJID = cd.Instance.Jid
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] No store found. Creating new one", cd.Instance.Id)
 		deviceStore = container.NewDevice()
 
@@ -623,9 +627,21 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 		client = whatsmeow.NewClient(deviceStore, clientLog)
 		client.BackgroundEventCtx = clientCtx
-		owner := cd.Instance.ClientName
+		owner := w.config.ClientName
 		client.PrePairCallback = func(jid types.JID, _, _ string) bool {
-			return w.reserveQRPairing(run, id, owner, jid)
+			if staleJID != "" {
+				ctx, cancel := context.WithTimeout(clientCtx, 2*time.Second)
+				defer cancel()
+				previousJID, err := types.ParseJID(staleJID)
+				if err != nil {
+					return false
+				}
+				previous, err := container.GetDevice(ctx, previousJID)
+				if err != nil || previous != nil {
+					return false
+				}
+			}
+			return w.reserveQRPairing(run, id, owner, staleJID, jid)
 		}
 		// A replacement owns a different channel; never consume its stop signal.
 		killChan = make(chan bool)
@@ -704,6 +720,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			qrcodeCount:        0,
 			passkeyCeremony:    w.passkeyCeremony,
 			qrPairingStore:     container,
+			qrPairingOwner:     owner,
 		}
 
 		mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
@@ -1110,7 +1127,14 @@ func (mycli *MyClient) signalStop() {
 }
 
 func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
+	mycli.handleEvent(rawEvt, "")
+}
+
+func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 	if !mycli.waitForQRRemoval() {
+		return
+	}
+	if confirmedJID != "" && !mycli.hasConfirmedPairing(confirmedJID) {
 		return
 	}
 	userID := mycli.userID
@@ -1135,9 +1159,15 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 	case *events.Connected, *events.PushNameSetting:
 		_, authenticated := rawEvt.(*events.Connected)
-		if pending := mycli.pendingQRPairing(); pending != nil {
-			if !authenticated || !mycli.confirmQRPairing(*pending, rawEvt) {
-				return
+		jid := confirmedJID
+		if jid == "" {
+			if pending := mycli.pendingQRPairing(); pending != nil {
+				if !authenticated || !mycli.confirmQRPairing(*pending, rawEvt) {
+					return
+				}
+				jid, confirmedJID = *pending, *pending
+			} else {
+				jid = mycli.WAClient.Store.GetJID().String()
 			}
 		}
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] events.Connected to Whatsapp for user '%s'", mycli.userID, mycli.WAClient.Store.PushName)
@@ -1167,7 +1197,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			dataMap := postMap["data"].(map[string]interface{})
 
 			dataMap["status"] = "open"
-			dataMap["jid"] = mycli.WAClient.Store.ID.String()
+			dataMap["jid"] = jid
 			dataMap["pushName"] = mycli.WAClient.Store.PushName
 
 			// jid, ok := utils.ParseJID(mycli.WAClient.Store.ID.ToNonAD().User)
@@ -1208,16 +1238,20 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				}
 			}
 
-			mycli.Instance.Connected = true
-			mycli.Instance.DisconnectReason = ""
-			err = mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)
-			if err != nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
-			}
+			if confirmedJID != "" {
+				mycli.updateCachedPairingJID(confirmedJID)
+			} else {
+				mycli.Instance.Connected = true
+				mycli.Instance.DisconnectReason = ""
+				err = mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)
+				if err != nil {
+					mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+				}
 
-			err = mycli.instanceRepository.UpdateQrcode(mycli.Instance.Id, "")
-			if err != nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+				err = mycli.instanceRepository.UpdateQrcode(mycli.Instance.Id, "")
+				if err != nil {
+					mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+				}
 			}
 		}
 	case *events.PairError:
@@ -1225,25 +1259,16 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	case *events.PairSuccess:
 		doWebhook = true
 		postMap["event"] = "PairSuccess"
-		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("QR Pair Success for user '%s' with JID '%s' - '%s'", mycli.userID, evt.ID.String(), mycli.WAClient.Store.ID.String())
+		jid := evt.ID.String()
+		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("QR Pair Success for user '%s' with JID '%s'", mycli.userID, jid)
 
-		if !mycli.confirmQRPairing(evt.ID.String(), rawEvt) {
+		if confirmedJID == "" && !mycli.confirmQRPairing(jid, rawEvt) {
 			return
 		}
-
-		myUserInfo, found := mycli.userInfoCache.Get(mycli.token)
-
-		if !found {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] No user info cached on pairing?", mycli.userID)
-		} else {
-			txtid := myUserInfo.(Values).Get("Id")
-			token := myUserInfo.(Values).Get("Token")
-
-			if txtid == mycli.userID {
-				updatedUserInfo := utils.UpdateUserInfo(myUserInfo, "Jid", evt.ID.String())
-				mycli.userInfoCache.Set(token, updatedUserInfo, cache.NoExpiration)
-			}
+		if mycli.run != nil {
+			confirmedJID = jid
 		}
+		mycli.updateCachedPairingJID(jid)
 
 		if postMap["data"] != nil {
 			jsonBytes, err := json.Marshal(postMap["data"])
@@ -1267,7 +1292,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		dataMap := postMap["data"].(map[string]interface{})
 
 		dataMap["status"] = "open"
-		dataMap["jid"] = mycli.WAClient.Store.ID.String()
+		dataMap["jid"] = jid
 
 		if mycli.WAClient.Store.PushName != "" {
 			dataMap["pushName"] = mycli.WAClient.Store.PushName
@@ -2339,6 +2364,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	}
 
 	if doWebhook {
+		if confirmedJID != "" && !mycli.hasConfirmedPairing(confirmedJID) {
+			return
+		}
 		postMap["instanceToken"] = mycli.token
 		postMap["instanceId"] = mycli.userID
 		postMap["instanceName"] = mycli.Instance.Name
@@ -2371,6 +2399,17 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 	} else {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] ===== WEBHOOK SKIPPED ===== doWebhook=false", mycli.userID)
+	}
+}
+
+func (mycli *MyClient) updateCachedPairingJID(jid string) {
+	info, found := mycli.userInfoCache.Get(mycli.token)
+	if !found {
+		return
+	}
+	cached := info.(Values)
+	if cached.Get("Id") == mycli.userID {
+		mycli.userInfoCache.Set(mycli.token, utils.UpdateUserInfo(info, "Jid", jid), cache.NoExpiration)
 	}
 }
 

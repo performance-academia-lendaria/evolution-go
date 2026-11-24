@@ -96,7 +96,7 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	jid := "synthetic-" + id
-	if err := repository.ReserveQRPairing(context.Background(), id, stale.ClientName, jid); err != nil {
+	if err := repository.ReserveQRPairing(context.Background(), id, stale.ClientName, "", jid); err != nil {
 		t.Fatal(err)
 	}
 	if err := repository.UpdatePairing(context.Background(), id, jid); err != nil {

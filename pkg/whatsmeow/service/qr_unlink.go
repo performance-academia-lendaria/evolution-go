@@ -121,12 +121,19 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		defer cancel()
 		return w.instanceRepository.AcknowledgeQRUnlink(save, job)
 	}
-	// This client is dedicated to unlink. Whatsmeow calls Device.Delete
-	// after a successful unlink or a LoggedOut response from WhatsApp.
-	device.Container = confirmedLogoutStore{
-		DeviceContainer: device.Container,
-		beforeDelete:    func(ctx context.Context, _ *store.Device) error { return acknowledge(ctx) },
+	eraseAfterAcknowledgement := func() error {
+		if err := acknowledge(ctx); err != nil {
+			return err
+		}
+		saved, err := container.GetDevice(ctx, jid)
+		if err != nil || saved == nil {
+			return err
+		}
+		return container.DeleteDevice(ctx, saved)
 	}
+	// This dedicated client also emits LoggedOut for locks and bans. Leave
+	// its durable credentials alone until we've classified the remote result.
+	device.Container = retainedUnlinkStore{DeviceContainer: device.Container}
 	client := whatsmeow.NewClient(device, nil)
 	client.EnableAutoReconnect = false
 	client.BackgroundEventCtx = ctx
@@ -148,20 +155,19 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	}
 
 	authenticated := make(chan struct{}, 1)
-	revoked := make(chan struct{}, 1)
+	loggedOut := make(chan bool, 1)
 	client.AddEventHandler(func(event any) {
-		var result chan struct{}
-		switch event.(type) {
+		switch event := event.(type) {
 		case *events.Connected:
-			result = authenticated
+			select {
+			case authenticated <- struct{}{}:
+			default:
+			}
 		case *events.LoggedOut:
-			result = revoked
-		default:
-			return
-		}
-		select {
-		case result <- struct{}{}:
-		default:
+			select {
+			case loggedOut <- (event.Reason == events.ConnectFailureLoggedOut):
+			default:
+			}
 		}
 	})
 	defer client.Disconnect()
@@ -174,16 +180,12 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		return err
 	}
 	select {
-	case <-revoked:
-		if err := acknowledge(ctx); err != nil {
-			return err
+	case revoked := <-loggedOut:
+		if !revoked {
+			return errors.New("WhatsApp did not confirm companion revocation")
 		}
 		client.Disconnect()
-		remaining, err := container.GetDevice(ctx, jid)
-		if err != nil || remaining == nil {
-			return err
-		}
-		return container.DeleteDevice(ctx, remaining)
+		return eraseAfterAcknowledgement()
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-authenticated:
@@ -192,8 +194,15 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	if err != nil || assigned {
 		return errors.New("companion device assignment changed")
 	}
-	return client.Logout(ctx)
+	if err := client.Logout(ctx); err != nil {
+		return err
+	}
+	return eraseAfterAcknowledgement()
 }
+
+type retainedUnlinkStore struct{ store.DeviceContainer }
+
+func (retainedUnlinkStore) DeleteDevice(context.Context, *store.Device) error { return nil }
 
 type confirmedLogoutStore struct {
 	store.DeviceContainer

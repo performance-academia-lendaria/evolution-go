@@ -5,11 +5,14 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/evolution-foundation/evolution-go/pkg/passkey/ceremony"
+	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/store"
@@ -26,7 +29,7 @@ type pairingTestRepository struct {
 	confirmed        int
 }
 
-func (r *pairingTestRepository) ReserveQRPairing(_ context.Context, _, _, jid string) error {
+func (r *pairingTestRepository) ReserveQRPairing(_ context.Context, _, _, _, jid string) error {
 	if r.reservationError != nil {
 		return r.reservationError
 	}
@@ -58,12 +61,12 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	cfg := &config.Config{ClientName: instance.ClientName, LogDirectory: t.TempDir()}
 	w := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
 	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
-	if w.reserveQRPairing(run, instance.Id, instance.ClientName, jid) || run.pairingCommit.Load() {
+	if w.reserveQRPairing(run, instance.Id, instance.ClientName, "", jid) || run.pairingCommit.Load() {
 		t.Fatal("PrePairCallback would allow saving credentials without a durable assignment")
 	}
 	repo.reservationError = nil
-	if !w.reserveQRPairing(run, instance.Id, instance.ClientName, jid) || repo.reserved == nil ||
-		*repo.reserved != jid.String() || w.reserveQRPairing(run, instance.Id, instance.ClientName, jid) {
+	if !w.reserveQRPairing(run, instance.Id, instance.ClientName, "", jid) || repo.reserved == nil ||
+		*repo.reserved != jid.String() || w.reserveQRPairing(run, instance.Id, instance.ClientName, "", jid) {
 		t.Fatal("PrePairCallback did not reserve exactly one attempt")
 	}
 	instance.PendingPairingJID = repo.reserved
@@ -142,7 +145,7 @@ func TestQRPairingReleasesFailedSaveOnlyAfterCheckingOriginalStore(t *testing.T)
 	defer devices.Close()
 	client := MyClient{
 		run: run, Instance: &instance_model.Instance{ClientName: "host"},
-		instanceRepository: repo, qrPairingStore: devices,
+		instanceRepository: repo, qrPairingStore: devices, qrPairingOwner: "host",
 	}
 	client.handleQRPairingError(&events.PairError{ID: jid, Error: whatsmeow.ErrPairRejectedLocally})
 	if !run.pairingCommit.Load() || repo.reserved == nil {
@@ -153,5 +156,48 @@ func TestQRPairingReleasesFailedSaveOnlyAfterCheckingOriginalStore(t *testing.T)
 	}})
 	if run.pairingCommit.Load() || repo.reserved != nil {
 		t.Fatal("the owner could not release a failed save with no credential")
+	}
+}
+
+type pairingWebhookCapture struct {
+	WhatsmeowService
+	sent chan string
+}
+
+func (w pairingWebhookCapture) CallWebhook(_ *instance_model.Instance, _ string, payload []byte) {
+	w.sent <- string(payload)
+}
+
+func TestPairingRetryDeliversAfterTheSingleSuccessfulWrite(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	jid := types.JID{User: "15551234567", Device: 42, Server: types.DefaultUserServer}
+	value := jid.String()
+	repo := &pairingTestRepository{reserved: &value}
+	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
+	run.pendingPairing.Store(&value)
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	receiver := pairingWebhookCapture{sent: make(chan string, 1)}
+	client := MyClient{
+		run: run, WAClient: whatsmeow.NewClient(&store.Device{}, nil), instanceRepository: repo,
+		service: receiver, config: cfg, Instance: &instance_model.Instance{}, passkeyCeremony: ceremony.NewStore(),
+		loggerWrapper: logger_wrapper.NewLoggerManager(cfg), userInfoCache: cache.New(cache.NoExpiration, 0),
+	}
+	run.pairingRetry.Store(true)
+	client.retryQRPairingPersistence(value, &events.PairSuccess{ID: jid}, &run.pairingRetry)
+	select {
+	case <-receiver.sent:
+	case <-time.After(time.Second):
+		t.Fatal("the successful retry did not publish the captured pairing confirmation")
+	}
+	if repo.confirmed != 1 {
+		t.Fatalf("notification tried to persist the same pairing %d times", repo.confirmed)
+	}
+	run.pairedJID.Store(nil) // A recorded remote logout overtook a deferred notification.
+	client.handleEvent(&events.PairSuccess{ID: jid}, value)
+	select {
+	case <-receiver.sent:
+		t.Fatal("a revoked pairing notification escaped")
+	case <-time.After(20 * time.Millisecond):
 	}
 }

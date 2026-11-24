@@ -39,7 +39,7 @@ type InstanceRepository interface {
 	UpdateDisconnected(id string, clearEvents bool) error
 	UpdateLoggedOut(id, jid, reason string) error
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
-	ReserveQRPairing(ctx context.Context, id, owner, jid string) error
+	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid string) error
 	ReleaseQRPairing(ctx context.Context, id, owner, jid string) error
 	UpdatePairing(ctx context.Context, id, jid string) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error

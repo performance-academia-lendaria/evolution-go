@@ -3,6 +3,7 @@ package whatsmeow_service
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -38,7 +39,7 @@ func loadQRPairingDevice(ctx context.Context, instance *instance_model.Instance,
 	return device, nil
 }
 
-func (w *whatsmeowService) reserveQRPairing(run *clientRun, id, owner string, jid types.JID) bool {
+func (w *whatsmeowService) reserveQRPairing(run *clientRun, id, owner, staleJID string, jid types.JID) bool {
 	run.pairingGate.Lock()
 	defer run.pairingGate.Unlock()
 	if run.writes.fence.Load() != nil || run.ctx.Err() != nil || run.pendingPairing.Load() != nil ||
@@ -46,7 +47,7 @@ func (w *whatsmeowService) reserveQRPairing(run *clientRun, id, owner string, ji
 		return false
 	}
 	savedJID := jid.String()
-	if err := w.instanceRepository.ReserveQRPairing(run.ctx, id, owner, savedJID); err != nil {
+	if err := w.instanceRepository.ReserveQRPairing(run.ctx, id, owner, staleJID, savedJID); err != nil {
 		w.loggerWrapper.GetLogger(id).LogWarn("[%s] Could not reserve pending device pairing", id)
 		return false
 	}
@@ -68,19 +69,26 @@ func (mycli *MyClient) handleQRPairingError(event *events.PairError) {
 		return
 	}
 	defer mycli.run.pairingCommit.Store(false)
+	ctx, cancel := context.WithTimeout(mycli.run.ctx, 2*time.Second)
+	defer cancel()
+	device, err := mycli.qrPairingStore.GetDevice(ctx, event.ID)
+	if err != nil {
+		return
+	}
+	if device != nil {
+		if service, ok := mycli.service.(*whatsmeowService); ok {
+			mycli.run.pairingCommit.Store(false)
+			go service.reconnectClient(mycli.userID, mycli.WAClient)
+		}
+		return
+	}
 	// Only storage failures before sending the pairing confirmation can be
 	// released here. Keep any saved credential for an authenticated retry.
 	var storeError *whatsmeow.PairDatabaseError
 	if !errors.As(event.Error, &storeError) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(mycli.run.ctx, 2*time.Second)
-	defer cancel()
-	device, err := mycli.qrPairingStore.GetDevice(ctx, event.ID)
-	if err != nil || device != nil {
-		return
-	}
-	if err := mycli.instanceRepository.ReleaseQRPairing(ctx, mycli.userID, mycli.Instance.ClientName, *pending); err == nil {
+	if err := mycli.instanceRepository.ReleaseQRPairing(ctx, mycli.userID, mycli.qrPairingOwner, *pending); err == nil {
 		mycli.run.pendingPairing.CompareAndSwap(pending, nil)
 	}
 }
@@ -94,14 +102,28 @@ func (mycli *MyClient) confirmQRPairing(jid string, event any) bool {
 		return true
 	}
 	mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not confirm saved device pairing", mycli.userID)
-	if mycli.run != nil && !terminalQRPairingError(err) && mycli.run.pairingRetry.CompareAndSwap(false, true) {
-		go mycli.retryQRPairingPersistence(jid, event)
+	if mycli.run != nil && !terminalQRPairingError(err) {
+		retrying := &mycli.run.pairingRetry
+		if _, ok := event.(*events.Connected); ok {
+			retrying = &mycli.run.connectedRetry
+		}
+		if retrying.CompareAndSwap(false, true) {
+			go mycli.retryQRPairingPersistence(jid, event, retrying)
+		}
 	}
 	return false
 }
 
 func terminalQRPairingError(err error) bool {
 	return errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, instance_repository.ErrQRCommandConflict)
+}
+
+func (mycli *MyClient) hasConfirmedPairing(jid string) bool {
+	if mycli.run == nil || mycli.run.ctx.Err() != nil {
+		return false
+	}
+	saved := mycli.run.pairedJID.Load()
+	return saved != nil && *saved == jid
 }
 
 func (mycli *MyClient) persistQRPairing(jid string) error {
@@ -112,6 +134,9 @@ func (mycli *MyClient) persistQRPairing(jid string) error {
 	defer mycli.run.pairingWrite.Unlock()
 	if err := mycli.run.ctx.Err(); err != nil {
 		return err
+	}
+	if mycli.hasConfirmedPairing(jid) {
+		return nil
 	}
 	mycli.run.pairingWriteJID = jid
 	err := mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid)
@@ -126,8 +151,8 @@ func (mycli *MyClient) persistQRPairing(jid string) error {
 	return err
 }
 
-func (mycli *MyClient) retryQRPairingPersistence(jid string, event any) {
-	defer mycli.run.pairingRetry.Store(false)
+func (mycli *MyClient) retryQRPairingPersistence(jid string, event any, retrying *atomic.Bool) {
+	defer retrying.Store(false)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -137,7 +162,7 @@ func (mycli *MyClient) retryQRPairingPersistence(jid string, event any) {
 		case <-ticker.C:
 			err := mycli.persistQRPairing(jid)
 			if err == nil {
-				mycli.myEventHandler(event)
+				mycli.handleEvent(event, jid)
 				return
 			}
 			if terminalQRPairingError(err) {

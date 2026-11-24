@@ -62,7 +62,11 @@ func (w *whatsmeowService) WithQRInstanceLifecycle(ctx context.Context, id strin
 
 func (w *whatsmeowService) QRPairingPending(id string) bool {
 	value, found := w.starts.Load(id)
-	return found && value.(*clientRun).pairingCommit.Load()
+	if !found {
+		return false
+	}
+	run := value.(*clientRun)
+	return run.pairingCommit.Load() || run.pendingPairing.Load() != nil
 }
 
 func (w *whatsmeowService) QRInstanceWorkerReserved(id string) bool {
@@ -263,6 +267,9 @@ func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid string) er
 	if err == nil && pending != nil && *pending == jid {
 		run.pendingPairing.Store(nil)
 		run.pairingCommit.Store(false)
+	}
+	if err == nil && established {
+		run.pairedJID.CompareAndSwap(saved, nil)
 	}
 	return err
 }

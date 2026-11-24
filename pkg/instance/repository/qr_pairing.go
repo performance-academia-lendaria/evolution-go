@@ -8,18 +8,18 @@ import (
 	"gorm.io/gorm"
 )
 
-func (i *instanceRepository) ReserveQRPairing(ctx context.Context, id, owner, jid string) error {
+func (i *instanceRepository) ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid string) error {
 	return i.withQRDeviceAssignment(ctx, id, jid, func(tx *gorm.DB) error {
 		var assigned bool
-		if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE jid = ?)", jid).Scan(&assigned).Error; err != nil {
+		if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE jid = ? AND id <> ?)", jid, id).Scan(&assigned).Error; err != nil {
 			return err
 		}
 		if assigned {
 			return ErrQRCommandConflict
 		}
 		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
-			Where("id = ? AND COALESCE(client_name, '') = ? AND COALESCE(jid, '') = '' AND pending_pairing_jid IS NULL", id, owner).
-			Updates(map[string]any{"pending_pairing_jid": jid, "qrcode": ""}))
+			Where("id = ? AND COALESCE(client_name, '') IN ('', ?) AND COALESCE(jid, '') = ? AND pending_pairing_jid IS NULL", id, owner, expectedJID).
+			Updates(map[string]any{"client_name": owner, "jid": "", "pending_pairing_jid": jid, "qrcode": ""}))
 	})
 }
 
