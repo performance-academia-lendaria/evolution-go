@@ -386,7 +386,7 @@ func TestConfirmedLogoutAcknowledgesPendingAliasBeforeRemovingDevice(t *testing.
 	repo := NewInstanceRepository(newQRPostgresTestDB(t))
 	ctx := context.Background()
 	first, second := uuid.NewString(), uuid.NewString()
-	jid, owner := "15551234567:33@s.whatsapp.net", "synthetic-two-aliases"
+	jid, owner := "15551234567:33@s.whatsapp.net", "synthetic-two-aliases-"+uuid.NewString()
 	for _, id := range []string{first, second} {
 		if _, err := repo.Create(instance_model.Instance{Id: id, Jid: jid, Name: id, Token: id, ClientName: owner}); err != nil {
 			t.Fatal(err)
@@ -401,7 +401,7 @@ func TestConfirmedLogoutAcknowledgesPendingAliasBeforeRemovingDevice(t *testing.
 		t.Fatal(err)
 	}
 	job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().UTC())
-	if err != nil || job == nil || job.UnlinkCompletedAt == nil {
+	if err != nil || job == nil || job.OperationID != command.OperationID || job.UnlinkCompletedAt == nil {
 		t.Fatalf("normal logout lost the acknowledgement for its alias: %+v %v", job, err)
 	}
 	if assigned, err := repo.IsQRDeviceAssigned(ctx, jid); assigned || err != nil {

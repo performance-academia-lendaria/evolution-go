@@ -603,13 +603,18 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		deviceStore.Container = confirmedLogoutStore{
 			DeviceContainer: deviceStore.Container,
 			beforeDelete: func(_ context.Context, device *store.Device) error {
+				run.pairingWrite.Lock()
+				defer run.pairingWrite.Unlock()
 				jid := device.GetJID().String()
-				// The SDK also deletes a new device when pairing fails.
-				// Only an established assignment needs logout confirmation.
-				if saved := run.pairedJID.Load(); saved != nil && *saved == jid {
-					return w.instanceRepository.UpdateLoggedOut(id, jid, "")
+				err := w.instanceRepository.UpdateLoggedOut(id, jid, "")
+				saved := run.pairedJID.Load()
+				// The SDK also deletes a new device to roll back pairing.
+				// Let it clear an unassigned device, but keep credentials
+				// if an established assignment disappeared before logout.
+				if errors.Is(err, gorm.ErrRecordNotFound) && (saved == nil || *saved != jid) {
+					return nil
 				}
-				return nil
+				return err
 			},
 		}
 		client = whatsmeow.NewClient(deviceStore, clientLog)
