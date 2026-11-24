@@ -32,8 +32,8 @@ func TestConnectByIDChecksAdminAndNeverFallsBackToToken(t *testing.T) {
 	engine := gin.New()
 	engine.POST("/instance/connect/:instanceId", auth_middleware.NewMiddleware(cfg, service).AuthAdmin, handler.ConnectByID)
 
-	send := func(id, key string) *httptest.ResponseRecorder {
-		request := httptest.NewRequest(http.MethodPost, "/instance/connect/"+id, strings.NewReader(`{"webhookUrl":"https://example.test/webhook"}`))
+	send := func(id, key, url string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/instance/connect/"+id, strings.NewReader(`{"webhookUrl":"`+url+`"}`))
 		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("apikey", key)
 		response := httptest.NewRecorder()
@@ -41,13 +41,18 @@ func TestConnectByIDChecksAdminAndNeverFallsBackToToken(t *testing.T) {
 		return response
 	}
 
-	if response := send(id, "agent-token"); response.Code != http.StatusUnauthorized || service.instanceID != "" {
+	if response := send(id, "agent-token", "https://example.test/webhook"); response.Code != http.StatusUnauthorized || service.instanceID != "" {
 		t.Fatalf("non-admin request reached the exact connect service: HTTP %d", response.Code)
 	}
-	if response := send("invalid", cfg.GlobalApiKey); response.Code != http.StatusBadRequest || service.instanceID != "" {
+	if response := send("invalid", cfg.GlobalApiKey, "https://example.test/webhook"); response.Code != http.StatusBadRequest || service.instanceID != "" {
 		t.Fatalf("invalid ID reached the exact connect service: HTTP %d", response.Code)
 	}
-	if response := send(id, cfg.GlobalApiKey); response.Code != http.StatusNotFound || service.instanceID != id {
+	for _, url := range []string{"/relative", "ftp://example.test/path", "https://secret@example.test/webhook"} {
+		if response := send(id, cfg.GlobalApiKey, url); response.Code != http.StatusBadRequest || service.instanceID != "" {
+			t.Fatalf("invalid webhook URL reached the service: HTTP %d", response.Code)
+		}
+	}
+	if response := send(id, cfg.GlobalApiKey, "https://example.test/webhook"); response.Code != http.StatusNotFound || service.instanceID != id {
 		t.Fatalf("missing exact instance must return 404, received HTTP %d for %q", response.Code, service.instanceID)
 	}
 }

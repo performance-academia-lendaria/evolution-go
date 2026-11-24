@@ -2,7 +2,6 @@ package instance_repository
 
 import (
 	"errors"
-	"net/url"
 	"os"
 	"testing"
 
@@ -10,6 +9,8 @@ import (
 	label_model "github.com/evolution-foundation/evolution-go/pkg/label/model"
 	message_model "github.com/evolution-foundation/evolution-go/pkg/message/model"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -19,26 +20,24 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set EVOLUTION_QR_TEST_DATABASE_URL to run with disposable PostgreSQL")
 	}
-	target, err := url.Parse(dsn)
-	if err != nil || target.Scheme != "postgresql" || target.Hostname() != "127.0.0.1" || target.Path != "/evolution_qr_test" {
+	target, err := pgx.ParseConfig(dsn)
+	if err != nil || target.Host != "127.0.0.1" || target.Database != "evolution_qr_test" ||
+		target.Port == 0 || len(target.Fallbacks) != 0 || target.TLSConfig != nil {
 		t.Fatal("the fixture is restricted to the disposable evolution_qr_test database on loopback")
 	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	connection, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
+	connection := stdlib.OpenDB(*target)
 	t.Cleanup(func() { connection.Close() })
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: connection}), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := db.AutoMigrate(&instance_model.Instance{}, &label_model.Label{}, &message_model.Message{}); err != nil {
 		t.Fatal(err)
 	}
 
 	repository := NewInstanceRepository(db)
 	id := uuid.NewString()
-	stale := instance_model.Instance{Id: id, Name: id, Token: id}
+	stale := instance_model.Instance{Id: id, Name: id, Token: id, ClientName: "synthetic-host"}
 	if _, err := repository.Create(stale); err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +66,7 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 		switch {
 		case reply.err == nil && winner == "":
 			winner = reply.webhook
-		case errors.Is(reply.err, gorm.ErrRecordNotFound):
+		case errors.Is(reply.err, ErrInstanceWebhookConflict):
 		default:
 			t.Fatalf("only the first webhook may take ownership: %v", reply.err)
 		}
@@ -75,6 +74,21 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	current, err := repository.GetInstanceByID(id)
 	if err != nil || winner == "" || current.Webhook != winner || !current.Connected || current.Qrcode != "synthetic-qr" {
 		t.Fatal("a settings update changed the winning webhook or overwrote live fields")
+	}
+	wrongOwner := stale
+	wrongOwner.ClientName = "another-host"
+	wrongOwner.Webhook = winner
+	if err := repository.UpdateConnectionSettings(&wrongOwner, true); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("foreign owner touched the existing row: %v", err)
+	}
+	stale.Connected = true
+	stale.Jid = "synthetic-jid"
+	if err := repository.UpdatePairing(&stale); err != nil {
+		t.Fatal(err)
+	}
+	current, err = repository.GetInstanceByID(id)
+	if err != nil || current.Webhook != winner || current.Jid != stale.Jid {
+		t.Fatal("a stale pairing callback must preserve the claimed webhook")
 	}
 	if err := repository.Delete(id); err != nil {
 		t.Fatal(err)

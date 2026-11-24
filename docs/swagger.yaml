@@ -7953,6 +7953,63 @@ paths:
       summary: Connect to instance
       tags:
       - Instance
+  /instance/connect/{instanceId}:
+    post:
+      consumes:
+      - application/json
+      description: Requires the host administration key and preserves an existing
+        webhook claim.
+      parameters:
+      - description: Host administration key
+        in: header
+        name: apikey
+        required: true
+        type: string
+      - description: Instance UUID
+        in: path
+        name: instanceId
+        required: true
+        type: string
+      - description: Pairing settings
+        in: body
+        name: instance
+        required: true
+        schema:
+          $ref: '#/definitions/github_com_EvolutionAPI_evolution-go_pkg_instance_service.ConnectStruct'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/gin.H'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/gin.H'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/gin.H'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/gin.H'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/gin.H'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/gin.H'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/gin.H'
+      summary: Configure pairing for an exact instance
+      tags:
+      - Instance
   /instance/create:
     post:
       consumes:
@@ -8269,6 +8326,28 @@ paths:
           schema:
             $ref: '#/definitions/gin.H'
       summary: Get instance QR code
+      tags:
+      - Instance
+  /instance/qr-provisioning:
+    get:
+      parameters:
+      - description: Host administration key
+        in: header
+        name: apikey
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/gin.H'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/gin.H'
+      summary: Check support and readiness for exact-instance QR provisioning
       tags:
       - Instance
   /instance/reconnect:

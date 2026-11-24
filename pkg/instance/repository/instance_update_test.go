@@ -21,7 +21,7 @@ func TestUpdateOfDeletedInstanceCannotInsertItAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	repository := NewInstanceRepository(db)
-	for _, update := range []func(*instance_model.Instance) error{
+	for index, update := range []func(*instance_model.Instance) error{
 		repository.Update,
 		func(instance *instance_model.Instance) error {
 			return repository.UpdateConnectionSettings(instance, true)
@@ -30,6 +30,9 @@ func TestUpdateOfDeletedInstanceCannotInsertItAgain(t *testing.T) {
 		mock.ExpectBegin()
 		mock.ExpectExec(`UPDATE "instances" SET`).WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectCommit()
+		if index == 1 {
+			mock.ExpectQuery(`SELECT .* FROM "instances"`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		}
 		err := update(&instance_model.Instance{
 			Id:      "ab2874ed-0f43-4c9c-bb07-6701bcb66518",
 			Webhook: "https://example.test/webhook",

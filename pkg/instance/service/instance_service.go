@@ -23,6 +23,7 @@ import (
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
+	"gorm.io/gorm"
 )
 
 type InstanceService interface {
@@ -48,7 +49,7 @@ type InstanceService interface {
 	UpdateAdvancedSettings(instanceId string, settings *instance_model.AdvancedSettings) error
 }
 
-var ErrInstanceWebhookConflict = errors.New("instance is already configured with a different webhook")
+var ErrInstanceWebhookConflict = instance_repository.ErrInstanceWebhookConflict
 
 type instances struct {
 	instanceRepository instance_repository.InstanceRepository
@@ -214,6 +215,9 @@ func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instanc
 	if err != nil {
 		return nil, "", "", err
 	}
+	if instance.ClientName != i.config.ClientName {
+		return nil, "", "", gorm.ErrRecordNotFound
+	}
 	if instance.Webhook != "" && instance.Webhook != data.WebhookUrl {
 		return nil, "", "", ErrInstanceWebhookConflict
 	}
@@ -262,17 +266,13 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 		return nil, "", "", err
 	}
 
-	// Verifica se a instância já está rodando
-	isInstanceRunning := i.clientPointer[instance.Id] != nil
-
 	// Sincroniza as configurações na instância em execução (se já estiver conectada)
 	err = i.whatsmeowService.UpdateInstanceSettings(instance.Id)
+	isInstanceRunning := err == nil
 	if err != nil {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance not in runtime yet, will be updated when connected", instance.Id)
-		isInstanceRunning = false
 	} else {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance settings updated successfully in runtime", instance.Id)
-		isInstanceRunning = true
 	}
 
 	// Se a instância não estiver rodando, inicia uma nova

@@ -3,6 +3,7 @@ package instance_handler
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -20,6 +21,7 @@ type InstanceHandler interface {
 	Create(ctx *gin.Context)
 	Connect(ctx *gin.Context)
 	ConnectByID(ctx *gin.Context)
+	QRProvisioning(ctx *gin.Context)
 	Reconnect(ctx *gin.Context)
 	Disconnect(ctx *gin.Context)
 	Logout(ctx *gin.Context)
@@ -142,6 +144,22 @@ func (i *instanceHandler) Connect(ctx *gin.Context) {
 	respondConnect(ctx, instance, jid, eventString, err)
 }
 
+// @Summary Configure pairing for an exact instance
+// @Description Requires the host administration key and preserves an existing webhook claim.
+// @Tags Instance
+// @Accept json
+// @Produce json
+// @Param apikey header string true "Host administration key"
+// @Param instanceId path string true "Instance UUID"
+// @Param instance body instance_service.ConnectStruct true "Pairing settings"
+// @Success 200 {object} gin.H
+// @Failure 400 {object} gin.H
+// @Failure 401 {object} gin.H
+// @Failure 404 {object} gin.H
+// @Failure 409 {object} gin.H
+// @Failure 500 {object} gin.H
+// @Failure 503 {object} gin.H
+// @Router /instance/connect/{instanceId} [post]
 func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 	instanceID, err := uuid.Parse(ctx.Param("instanceId"))
 	if err != nil {
@@ -149,8 +167,13 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 		return
 	}
 	var data instance_service.ConnectStruct
-	if err := ctx.ShouldBindJSON(&data); err != nil || data.WebhookUrl == "" {
+	if err := ctx.ShouldBindJSON(&data); err != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid connection request"})
+		return
+	}
+	webhook, err := url.Parse(data.WebhookUrl)
+	if err != nil || (webhook.Scheme != "http" && webhook.Scheme != "https") || webhook.Hostname() == "" || webhook.User != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook URL"})
 		return
 	}
 	instance, jid, events, err := i.instanceService.ConnectByID(&data, instanceID.String())
@@ -163,6 +186,20 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 		return
 	}
 	respondConnect(ctx, instance, jid, events, err)
+}
+
+// @Summary Check support and readiness for exact-instance QR provisioning
+// @Tags Instance
+// @Produce json
+// @Param apikey header string true "Host administration key"
+// @Success 200 {object} gin.H
+// @Failure 401 {object} gin.H
+// @Router /instance/qr-provisioning [get]
+func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
+	ctx.JSON(http.StatusOK, gin.H{"data": gin.H{
+		"exactConnect": true,
+		"ready":        whatsmeow_service.WAVersionReady(),
+	}})
 }
 
 func respondConnect(ctx *gin.Context, instance *instance_model.Instance, jid, eventString string, err error) {

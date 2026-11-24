@@ -1,6 +1,7 @@
 package instance_repository
 
 import (
+	"errors"
 	"fmt"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -23,6 +24,7 @@ type InstanceRepository interface {
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	Update(*instance_model.Instance) error
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
+	UpdatePairing(*instance_model.Instance) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error
 	UpdateProxy(userId string, proxy string) error
@@ -34,6 +36,8 @@ type InstanceRepository interface {
 	GetAdvancedSettings(instanceId string) (*instance_model.AdvancedSettings, error)
 	UpdateAdvancedSettings(instanceId string, settings *instance_model.AdvancedSettings) error
 }
+
+var ErrInstanceWebhookConflict = errors.New("instance is already configured with a different webhook")
 
 type instanceRepository struct {
 	db          *gorm.DB
@@ -110,7 +114,8 @@ func (i *instanceRepository) Update(instance *instance_model.Instance) error {
 func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.Instance, preserveWebhook bool) error {
 	query := i.db.Model(&instance_model.Instance{}).Where("id = ?", instance.Id)
 	if preserveWebhook {
-		query = query.Where("(webhook IS NULL OR webhook = '' OR webhook = ?)", instance.Webhook)
+		query = query.Where("client_name = ?", instance.ClientName).
+			Where("(webhook IS NULL OR webhook = '' OR webhook = ?)", instance.Webhook)
 	}
 	result := query.Updates(map[string]interface{}{
 		"events":            instance.Events,
@@ -123,9 +128,25 @@ func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.I
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
+		if preserveWebhook {
+			var current instance_model.Instance
+			if err := i.db.Where("id = ? AND client_name = ?", instance.Id, instance.ClientName).First(&current).Error; err != nil {
+				return err
+			}
+			return ErrInstanceWebhookConflict
+		}
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+func (i *instanceRepository) UpdatePairing(instance *instance_model.Instance) error {
+	return i.db.Model(&instance_model.Instance{}).Where("id = ?", instance.Id).Updates(map[string]interface{}{
+		"qrcode":            instance.Qrcode,
+		"connected":         instance.Connected,
+		"disconnect_reason": instance.DisconnectReason,
+		"jid":               instance.Jid,
+	}).Error
 }
 
 func (i *instanceRepository) UpdateConnected(userId string, status bool, disconnectReason string) error {
