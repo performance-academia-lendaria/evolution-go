@@ -336,10 +336,17 @@ func initPostgresAuthDB(config *config.Config) (*sql.DB, error) {
 }
 
 // loadInstanceProxies reads the proxies already configured for WhatsApp clients.
-func loadInstanceProxies(ctx context.Context, db *gorm.DB) ([]string, error) {
+func loadInstanceProxies(ctx context.Context, db *gorm.DB, owner string) ([]string, error) {
 	var proxies []string
-	err := db.WithContext(ctx).Model(&instance_model.Instance{}).Distinct("proxy").Where("proxy <> ? AND proxy <> ?", "", "null").Pluck("proxy", &proxies).Error
-	return proxies, err
+	if err := db.WithContext(ctx).Model(&instance_model.Instance{}).Distinct("proxy").
+		Where("proxy <> ? AND proxy <> ?", "", "null").Pluck("proxy", &proxies).Error; err != nil {
+		return nil, err
+	}
+	var pending []string
+	err := db.WithContext(ctx).Model(&instance_model.QRCommand{}).Distinct("unlink_proxy").
+		Where("client_name = ? AND unlink_due_at IS NOT NULL AND unlink_proxy IS NOT NULL", owner).
+		Pluck("unlink_proxy", &pending).Error
+	return append(proxies, pending...), err
 }
 
 // @title Evolution GO
@@ -391,7 +398,7 @@ func main() {
 
 	// Include instance-specific proxies without exposing their credentials in logs.
 	go whatsmeow_service.RetryWAVersionInitialization(versionCtx, cfg, func(ctx context.Context) ([]string, error) {
-		return loadInstanceProxies(ctx, db)
+		return loadInstanceProxies(ctx, db, cfg.ClientName)
 	})
 
 	// Initialize core DB + license runtime

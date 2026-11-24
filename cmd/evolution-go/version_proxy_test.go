@@ -20,9 +20,11 @@ func TestLoadInstanceProxies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{`{"host":"proxy.test","port":"8080"}`}
+	want := []string{`{"host":"proxy.test","port":"8080"}`, `{"host":"pending.test","port":"8080"}`}
 	mock.ExpectQuery(`SELECT DISTINCT "proxy" FROM "instances" WHERE proxy <> \$1 AND proxy <> \$2`).WithArgs("", "null").WillReturnRows(sqlmock.NewRows([]string{"proxy"}).AddRow(want[0]))
-	got, err := loadInstanceProxies(context.Background(), db)
+	mock.ExpectQuery(`SELECT DISTINCT "unlink_proxy" FROM "qr_instance_commands" WHERE client_name = \$1 AND unlink_due_at IS NOT NULL AND unlink_proxy IS NOT NULL`).
+		WithArgs("synthetic-host").WillReturnRows(sqlmock.NewRows([]string{"unlink_proxy"}).AddRow(want[1]))
+	got, err := loadInstanceProxies(context.Background(), db, "synthetic-host")
 	if err != nil {
 		t.Fatal(err)
 	}

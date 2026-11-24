@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -103,9 +104,8 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		return err
 	}
 	if device == nil {
-		// Logout removes the device from the auth store before the result is
-		// written back. A successful lookup with no credentials is terminal.
-		return nil
+		// A lookup on a different auth store can also return no credentials.
+		return errors.New("saved companion device credentials unavailable")
 	}
 	client := whatsmeow.NewClient(device, nil)
 	client.EnableAutoReconnect = false
@@ -119,10 +119,10 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	proxy = w.effectiveProxy(proxy)
 	if proxy.Host != "" {
 		address, err := utils.BuildProxyAddress(proxy.Protocol, proxy.Host, proxy.Port, proxy.Username, proxy.Password)
-		if err != nil {
-			return err
+		if err == nil {
+			err = client.SetProxyAddress(address)
 		}
-		if err := client.SetProxyAddress(address); err != nil {
+		if err != nil && proxy.Required {
 			return err
 		}
 	}
@@ -145,12 +145,22 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		}
 	})
 	defer client.Disconnect()
-	if err := client.ConnectContext(ctx); err != nil {
+	err = client.ConnectContext(ctx)
+	if err != nil && !proxy.Required && strings.Contains(err.Error(), "username/password authentication failed") {
+		client.SetProxy(nil)
+		err = client.ConnectContext(ctx)
+	}
+	if err != nil {
 		return err
 	}
 	select {
 	case <-revoked:
-		return nil
+		client.Disconnect()
+		remaining, err := container.GetDevice(ctx, jid)
+		if err != nil || remaining == nil {
+			return err
+		}
+		return container.DeleteDevice(ctx, remaining)
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-authenticated:

@@ -486,6 +486,13 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 			}
 		}
 		<-old.stopped
+		if cd.Instance.Qrcode != "" {
+			if err := w.instanceRepository.UpdateQrcode(cd.Instance.Id, ""); err != nil {
+				cancel()
+				return err
+			}
+			cd.Instance.Qrcode = ""
+		}
 		if old.pairingSaved.Load() {
 			latest, err := w.instanceRepository.GetInstanceByID(cd.Instance.Id)
 			if err != nil {
@@ -2208,7 +2215,17 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Disconnected detected, restarting instance", instanceID)
 			var err error
 			if service, ok := mycli.service.(*whatsmeowService); ok {
-				err = service.reconnectClient(instanceID, mycli.WAClient)
+				for {
+					err = service.reconnectClient(instanceID, mycli.WAClient)
+					if !errors.Is(err, ErrQRPairingPending) {
+						break
+					}
+					select {
+					case <-mycli.contextDone():
+						return
+					case <-time.After(time.Second):
+					}
+				}
 			} else {
 				err = mycli.service.ReconnectClient(instanceID)
 			}
