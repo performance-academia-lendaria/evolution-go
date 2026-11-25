@@ -147,6 +147,11 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			hide:    "ALTER TABLE qr_instance_commands RENAME TO fixture_instance_commands",
 			restore: "ALTER TABLE fixture_instance_commands RENAME TO qr_instance_commands",
 		},
+		{
+			name:    "logout column type",
+			hide:    "ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE text USING notification_due_at::text",
+			restore: "ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE timestamptz USING notification_due_at::timestamptz",
+		},
 	} {
 		t.Run(layout.name, func(t *testing.T) {
 			if err := db.Exec(layout.hide).Error; err != nil {

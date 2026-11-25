@@ -17,9 +17,14 @@ var ErrQRLogoutAssignmentChanged = errors.New("QR logout credential is no longer
 func qrLogoutSchemaPresent(tx *gorm.DB) (bool, error) {
 	var present bool
 	err := tx.Raw(`SELECT count(*) = 5 FROM pg_catalog.pg_attribute
-		WHERE attrelid = pg_catalog.to_regclass('qr_history_revocations') AND attnum > 0 AND NOT attisdropped
-		AND attname IN ('on_connect', 'notification_due_at', 'notification_claim_id',
-			'notification_completed_at', 'notification_confirmed_destinations')`).Scan(&present).Error
+		WHERE attrelid = pg_catalog.to_regclass('qr_history_revocations')
+			AND attnum > 0 AND NOT attisdropped AND NOT attnotnull
+			AND (
+				(attname = 'on_connect' AND atttypid = 'pg_catalog.bool'::pg_catalog.regtype)
+				OR (attname IN ('notification_due_at', 'notification_completed_at') AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
+				OR (attname = 'notification_claim_id' AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
+				OR (attname = 'notification_confirmed_destinations' AND atttypid = 'pg_catalog.jsonb'::pg_catalog.regtype)
+			)`).Scan(&present).Error
 	return present, err
 }
 

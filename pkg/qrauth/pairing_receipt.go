@@ -72,7 +72,11 @@ func (s *DeviceStore) CheckPairingReceiptSchema(ctx context.Context) error {
 	if !available {
 		return ErrPairingProof
 	}
-	rows, err := s.db.Query(ctx, "SELECT singleton, store_id, generation FROM qr_auth_store_identity LIMIT 0")
+	query := "SELECT singleton, store_id, generation FROM qr_auth_store_identity LIMIT 0"
+	if s.db.Dialect == dbutil.Postgres {
+		query += " FOR SHARE"
+	}
+	rows, err := s.db.Query(ctx, query)
 	if err != nil {
 		return err
 	}

@@ -55,10 +55,11 @@ func (s *DeviceStore) historyRevocationTablePresent(ctx context.Context) (bool, 
 func (s *DeviceStore) authLogoutStatePresent(ctx context.Context) (bool, error) {
 	query := `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
 		WHERE attrelid = pg_catalog.to_regclass('qr_auth_history_revocation_outbox')
-		AND attname = 'on_connect' AND attnum > 0 AND NOT attisdropped)`
+		AND attname = 'on_connect' AND attnum > 0 AND NOT attisdropped AND NOT attnotnull
+		AND atttypid = 'pg_catalog.bool'::pg_catalog.regtype)`
 	if s.db.Dialect == dbutil.SQLite {
 		query = `SELECT EXISTS (SELECT 1 FROM pragma_table_info('qr_auth_history_revocation_outbox', 'main')
-			WHERE name = 'on_connect')`
+			WHERE name = 'on_connect' AND upper(type) = 'INTEGER' AND "notnull" = 0)`
 	}
 	var present bool
 	err := s.db.QueryRow(ctx, query).Scan(&present)
@@ -71,6 +72,13 @@ func (s *DeviceStore) checkHistoryRevocationOutbox(ctx context.Context) error {
 		return err
 	}
 	if !present {
+		return ErrPairingProof
+	}
+	available, err := s.authLogoutStatePresent(ctx)
+	if err != nil {
+		return err
+	}
+	if !available {
 		return ErrPairingProof
 	}
 	table := s.historyRevocationTable()

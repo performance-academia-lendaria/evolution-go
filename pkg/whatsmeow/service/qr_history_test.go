@@ -255,6 +255,24 @@ func testHistoryRuntimePermissions(t *testing.T, raw *sql.DB, devices *qrauth.De
 	if err := devices.HistoryQueueReady(ctx); err != nil {
 		t.Fatalf("history preflight rejected the runtime grants: %v", err)
 	}
+	exec("RESET ROLE")
+	exec("GRANT SELECT ON qr_auth_store_identity TO " + role)
+	exec("SET ROLE " + role)
+	if err := devices.CheckPairingReceiptSchema(ctx); !errors.As(err, &permission) || permission.Code != "42501" {
+		t.Fatalf("receipt preflight allowed a role unable to acquire the identity row lock: %v", err)
+	}
+	exec("RESET ROLE")
+	exec("GRANT UPDATE (generation) ON qr_auth_store_identity TO " + role)
+	exec("SET ROLE " + role)
+	if err := devices.CheckPairingReceiptSchema(ctx); err != nil {
+		t.Fatalf("receipt preflight rejected the identity lock grant: %v", err)
+	}
+	exec("RESET ROLE")
+	exec("ALTER TABLE qr_auth_history_revocation_outbox ALTER COLUMN on_connect TYPE text USING on_connect::text")
+	if err := devices.HistoryQueueReady(ctx); err == nil {
+		t.Error("history preflight allowed an incompatible OnConnect type")
+	}
+	exec("ALTER TABLE qr_auth_history_revocation_outbox ALTER COLUMN on_connect TYPE boolean USING on_connect::boolean")
 }
 
 func testLegacyUnlinkUsesCallerDeadline(t *testing.T, raw *sql.DB, devices *qrauth.DeviceStore, device *store.Device) {
