@@ -88,7 +88,8 @@ func (s *DeviceStore) CheckPairingReceiptSchema(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	_, err := s.db.Exec(ctx, "UPDATE qr_auth_pairing_attempts SET status = 'abandoned' WHERE 1 = 0")
+	return err
 }
 
 func (s *DeviceStore) pairingReceiptSchemaPredicate() string {

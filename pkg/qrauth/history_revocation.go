@@ -90,8 +90,8 @@ func (s *DeviceStore) checkHistoryRevocationOutbox(ctx context.Context) error {
 		return err
 	}
 	for _, query := range []string{
-		"INSERT INTO " + table + " (" + authRevocationKey + ", client_name, confirmed_at, retry_at, on_connect)" +
-			" SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 1 = 0 ON CONFLICT (" + authRevocationKey + ") " + authRevocationOnConnectConflict,
+		"INSERT INTO " + table + " (" + authRevocationKey + ", client_name, confirmed_at, retry_at, on_connect, reconciled_at)" +
+			" SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 1 = 0 ON CONFLICT (" + authRevocationKey + ") " + authRevocationOnConnectConflict,
 		"UPDATE " + table + " SET reconciled_at = NULL, retry_at = 0, claim_id = NULL WHERE 1 = 0",
 	} {
 		if _, err := s.db.Exec(ctx, query); err != nil {
@@ -123,19 +123,30 @@ func (q *HistoryQueue) checkNotRevoked(ctx context.Context, required bool) error
 // RecordRevocation persists the fence independently of cleanup. A failed
 // purge must not undo the proof needed to retry it after a restart.
 func (q *HistoryQueue) RecordRevocation(ctx context.Context, owner string, onConnect *bool) (bool, error) {
+	return q.recordRevocation(ctx, owner, onConnect, false)
+}
+
+// RecordHandledRevocation retains the proof when the legacy socket has
+// already purged its history and started the logout notice.
+func (q *HistoryQueue) RecordHandledRevocation(ctx context.Context, owner string, onConnect *bool) error {
+	_, err := q.recordRevocation(ctx, owner, onConnect, true)
+	return err
+}
+
+func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, onConnect *bool, handled bool) (bool, error) {
 	now := time.Now()
 	var metadataSaved bool
 	err := q.devices.retryAuthWrite(ctx, func() error {
 		return q.withHistoryDeliveryLock(ctx, func(fence context.Context) error {
 			var err error
-			metadataSaved, err = q.recordRevocation(fence, owner, onConnect, now)
+			metadataSaved, err = q.writeRevocation(fence, owner, onConnect, now, handled)
 			return err
 		})
 	})
 	return err == nil && metadataSaved, err
 }
 
-func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, onConnect *bool, now time.Time) (bool, error) {
+func (q *HistoryQueue) writeRevocation(ctx context.Context, owner string, onConnect *bool, now time.Time, handled bool) (bool, error) {
 	var metadataSaved bool
 	err := q.withProofStore(ctx, func(tx context.Context) error {
 		s := q.devices
@@ -160,6 +171,11 @@ func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, onCon
 			values += ", $9"
 			args = append(args, onConnect)
 			conflict = authRevocationOnConnectConflict
+		}
+		if handled {
+			columns += ", reconciled_at"
+			values += ", $7"
+			conflict = "DO NOTHING"
 		}
 		_, err = s.db.Exec(tx, "INSERT INTO "+table+" ("+columns+") VALUES ("+values+") ON CONFLICT ("+authRevocationKey+") "+conflict, args...)
 		metadataSaved = available && err == nil

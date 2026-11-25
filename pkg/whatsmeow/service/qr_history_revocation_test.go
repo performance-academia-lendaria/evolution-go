@@ -343,8 +343,20 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if !ok {
 				t.Fatal("the live notice discarded the only remaining revocation proof")
 			}
-			if retry := pending.(deferredHistoryRevocation); retry.NotifyLogout || retry.queue != nil {
+			if retry := pending.(deferredHistoryRevocation); retry.NotifyLogout {
 				t.Fatal("the revocation retry would queue another notification")
+			}
+			if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_revocation_outbox RENAME TO qr_auth_history_revocation_outbox"); err != nil {
+				t.Fatal(err)
+			}
+			recovery.retryDeferredHistoryRevocations(ctx)
+			var handled bool
+			if err := raw.QueryRowContext(ctx, `SELECT reconciled_at IS NOT NULL FROM qr_auth_history_revocation_outbox
+				WHERE instance_id = $1 AND credential_fingerprint = $2`, id, newFingerprint).Scan(&handled); err != nil || !handled {
+				t.Errorf("auth recovery lost the proof after the live notice: %v", err)
+			}
+			if _, err := devices.RecoverPromotedDevice(ctx, id, newClient.run.receiptSession.historyProof); !errors.Is(err, qrauth.ErrHistoryRevoked) {
+				t.Errorf("the retained credential could recover before the instance ledger: %v", err)
 			}
 			if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
 				t.Fatal(err)
@@ -375,9 +387,6 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			}
 			newClient.run.pairingDevices = devices
 			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at").Error; err != nil {
-				t.Fatal(err)
-			}
-			if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_revocation_outbox RENAME TO qr_auth_history_revocation_outbox"); err != nil {
 				t.Fatal(err)
 			}
 			recovery.retryDeferredHistoryRevocations(ctx)
@@ -574,6 +583,32 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	}
 	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1 AND credential_fingerprint = $2", id, fingerprint).Scan(&retained); err != nil || retained != 0 {
 		t.Fatalf("reconciliation did not purge history with the instance ledger unavailable: %v", err)
+	}
+	if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION reject_fixture_notification() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE EXCEPTION 'fixture notification update rejected'; END;
+		$$;
+		CREATE TRIGGER reject_fixture_notification BEFORE UPDATE OF notification_due_at ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION reject_fixture_notification();`).Error; err != nil {
+		t.Fatal(err)
+	}
+	makeDue()
+	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err == nil ||
+		!strings.Contains(err.Error(), "fixture notification update rejected") {
+		t.Fatalf("the fixture did not reject notification scheduling: %v", err)
+	}
+	if err := db.Exec("DROP TRIGGER reject_fixture_notification ON qr_history_revocations; DROP FUNCTION reject_fixture_notification()").Error; err != nil {
+		t.Fatal(err)
+	}
+	if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
+		t.Fatalf("rejected notification scheduling rolled back the offline revocation: %v", err)
+	}
+	var recorded int64
+	if err := db.Model(&instance_model.QRHistoryRevocation{}).Where("instance_id = ? AND credential_fingerprint = ?", id, fingerprint).
+		Count(&recorded).Error; err != nil || recorded != 1 {
+		t.Fatalf("rejected notification scheduling rolled back the exact proof: %v", err)
 	}
 	legacyRecovery := &whatsmeowService{config: &config.Config{QRReceiptSchemasUnavailable: true}, instanceRepository: repo}
 	makeDue()

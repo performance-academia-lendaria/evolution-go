@@ -71,7 +71,6 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, disp
 				// recorded the revocation. Keep the instance proof
 				// pending without scheduling a second notification.
 				job.NotifyLogout = false
-				job.queue = nil
 				w.deferredHistoryRevocations.Store(key, job)
 			}
 		}
@@ -87,10 +86,14 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 		save, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+2*historyDatabaseTimeout)
 		// Start with the auth transaction so a stalled instance connection
 		// cannot delay recording the exact proof.
-		metadataSaved, authErr = job.queue.RecordRevocation(save, job.ClientName, job.OnConnect)
+		if job.NotifyLogout {
+			metadataSaved, authErr = job.queue.RecordRevocation(save, job.ClientName, job.OnConnect)
+		} else {
+			authErr = job.queue.RecordHandledRevocation(save, job.ClientName, job.OnConnect)
+		}
 		cancel()
 		proofSaved = authErr == nil
-		if proofSaved {
+		if proofSaved && job.NotifyLogout {
 			purge, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 			// The durable workers can retry a failed purge independently of
 			// this socket. Never undo a recorded proof after an I/O error.
@@ -105,6 +108,9 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 	authMayReconcile := proofSaved || (errors.Is(authErr, dbutil.ErrTxnCommit) && !errors.Is(authErr, qrauth.ErrPairingRolledBack))
 	if err == nil {
 		return true, false, nil
+	}
+	if !job.NotifyLogout {
+		return false, false, errors.Join(err, authErr)
 	}
 	if errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
 		// The instance proof is already committed. If neither store can

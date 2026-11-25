@@ -104,7 +104,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	// assignment changed. Retain its exact cleanup without updating the
 	// status of a replacement connection.
 	var updated bool
-	var notificationUnavailable bool
+	var notificationErr error
 	err := i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
 		available, err := qrHistoryRevocationTable(tx)
 		if err != nil {
@@ -120,20 +120,24 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil || !job.NotifyLogout {
 			return err
 		}
-		available, err = qrLogoutSchemaPresent(tx)
-		if err != nil {
-			return err
-		}
-		if !available {
-			notificationUnavailable = true
-			return nil
-		}
-		return scheduleQRLogoutNotification(tx, job)
+		// A notification-specific SQL rejection rolls back to the savepoint.
+		// The revocation and offline status can still commit.
+		notificationErr = tx.Transaction(func(schedule *gorm.DB) error {
+			available, err := qrLogoutSchemaPresent(schedule)
+			if err != nil {
+				return err
+			}
+			if !available {
+				return ErrQRLogoutNotificationSchema
+			}
+			return scheduleQRLogoutNotification(schedule, job)
+		})
+		return nil
 	})
-	if err == nil && notificationUnavailable {
-		return updated, ErrQRLogoutNotificationSchema
+	if err != nil {
+		return false, err
 	}
-	return updated && err == nil, err
+	return updated, notificationErr
 }
 
 func markQRHistoryRevocationOffline(tx *gorm.DB, job instance_model.QRHistoryRevocation, reason string) (bool, error) {
