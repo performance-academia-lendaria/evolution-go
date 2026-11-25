@@ -58,7 +58,7 @@ const insertHistory = `INSERT INTO qr_auth_history_notifications
 const ignoreExistingHistory = ` ON CONFLICT (store_id, generation, instance_id, jid, credential_fingerprint, message_id) DO NOTHING`
 
 func (s *DeviceStore) HistoryQueueReady(ctx context.Context) error {
-	return s.retryHistoryWrite(ctx, func() error {
+	return s.retrySQLiteWrite(ctx, func() error {
 		return s.doPairingTxn(ctx, func(tx context.Context) error {
 			exists, err := s.historyTableInCredentialSchema(tx)
 			if err != nil {
@@ -127,12 +127,12 @@ func (q *HistoryQueue) withCredential(ctx context.Context, work func(context.Con
 // Enqueue only returns success after a commit or an exact durable duplicate.
 func (q *HistoryQueue) Enqueue(ctx context.Context, messageID string, payload []byte) error {
 	digest := sha256.Sum256(payload)
-	return q.devices.retryHistoryWrite(ctx, func() error {
+	return q.devices.retrySQLiteWrite(ctx, func() error {
 		return q.enqueue(ctx, messageID, payload, digest)
 	})
 }
 
-func (s *DeviceStore) retryHistoryWrite(ctx context.Context, write func() error) error {
+func (s *DeviceStore) retrySQLiteWrite(ctx context.Context, write func() error) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -219,56 +219,69 @@ func (q *HistoryQueue) Accepted(ctx context.Context, job *HistoryJob) error {
 		" AND state = 'ready'", time.Now().UnixMilli())
 }
 
-// DeleteDeviceWithHistory erases history together with the exact saved companion. Legacy
-// stores without the additive table continue to use the SDK's deletion path.
+// DeleteDevice checks the exact SDK credential and requires no access to history.
+func (s *DeviceStore) DeleteDevice(ctx context.Context, device *store.Device) error {
+	return s.deleteDevice(ctx, device, false)
+}
+
+// DeleteDeviceWithHistory erases history together with the exact SDK credential.
 func (s *DeviceStore) DeleteDeviceWithHistory(ctx context.Context, device *store.Device) error {
-	exists, err := s.historyTableInCredentialSchema(ctx)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return s.Container.DeleteDevice(ctx, device)
-	}
+	return s.deleteDevice(ctx, device, true)
+}
+
+func (s *DeviceStore) deleteDevice(ctx context.Context, device *store.Device, withHistory bool) error {
 	jid, fingerprint := device.GetJID(), Fingerprint(device)
-	if jid.IsEmpty() || fingerprint == "" {
+	if jid.IsEmpty() || fingerprint == "" || device.NoiseKey.Priv == nil {
 		return ErrPairingProof
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return s.retryHistoryWrite(ctx, func() error {
+	return s.retrySQLiteWrite(ctx, func() error {
 		return s.doPairingTxn(ctx, func(tx context.Context) error {
 			if s.db.Dialect == dbutil.Postgres {
 				if err := s.lockPairingJID(tx, jid); err != nil {
 					return err
 				}
-				var found int
-				err := s.db.QueryRow(tx, "SELECT 1 FROM whatsmeow_device WHERE jid = $1 FOR UPDATE", jid.String()).Scan(&found)
-				if err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return err
-				}
 			}
-			current, err := s.GetDevice(tx, jid)
+			// The pinned SDK stores the Noise private key in noise_key.
+			// Match it in the DELETE itself so a reused JID cannot erase
+			// another device, even while a different runtime writes it.
+			result, err := s.db.Exec(tx, `DELETE FROM whatsmeow_device WHERE jid = $1 AND noise_key = $2`,
+				jid.String(), device.NoiseKey.Priv[:])
 			if err != nil {
 				return err
 			}
-			if current != nil && Fingerprint(current) != fingerprint {
-				return ErrPairingProof
-			}
-			if _, err := s.db.Exec(tx, `DELETE FROM qr_auth_history_notifications
-				WHERE jid = $1 AND credential_fingerprint = $2`, jid.String(), fingerprint); err != nil {
+			deleted, err := result.RowsAffected()
+			if err != nil {
 				return err
 			}
-			if current == nil {
+			if deleted == 0 {
+				var exists bool
+				if err := s.db.QueryRow(tx, `SELECT EXISTS (SELECT 1 FROM whatsmeow_device WHERE jid = $1)`, jid.String()).
+					Scan(&exists); err != nil {
+					return err
+				}
+				if exists {
+					return ErrPairingProof
+				}
+			}
+			if !withHistory {
 				return nil
 			}
-			return s.Container.DeleteDevice(tx, device)
+			exists, err := s.historyTableInCredentialSchema(tx)
+			if err != nil || !exists {
+				return err
+			}
+			_, err = s.db.Exec(tx, `DELETE FROM qr_auth_history_notifications WHERE jid = $1 AND credential_fingerprint = $2`,
+				jid.String(), fingerprint)
+			return err
 		})
 	})
 }
 
 // PurgeRevoked removes only the history belonging to this authorized proof.
 func (q *HistoryQueue) PurgeRevoked(ctx context.Context) error {
-	return q.devices.retryHistoryWrite(ctx, func() error {
+	return q.devices.retrySQLiteWrite(ctx, func() error {
 		return q.withCredential(ctx, func(tx context.Context) error {
 			_, err := q.devices.db.Exec(tx, "DELETE FROM qr_auth_history_notifications WHERE "+historyScopeSQL, q.args()...)
 			return err
@@ -297,7 +310,7 @@ func (q *HistoryQueue) Retry(ctx context.Context, job *HistoryJob, at time.Time)
 }
 
 func (q *HistoryQueue) updateClaim(ctx context.Context, job *HistoryJob, updates, extraWhere string, extra ...any) error {
-	return q.devices.retryHistoryWrite(ctx, func() error {
+	return q.devices.retrySQLiteWrite(ctx, func() error {
 		args := q.args(job.MessageID, job.claimID, time.Now().UnixMilli())
 		args = append(args, extra...)
 		return q.withCredential(ctx, func(tx context.Context) error {

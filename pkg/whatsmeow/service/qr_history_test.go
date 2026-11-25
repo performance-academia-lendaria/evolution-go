@@ -261,8 +261,18 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			if err := device.Save(ctx); err != nil {
 				t.Fatal(err)
 			}
+			obsolete := devices.NewDevice()
+			obsolete.ID = &jid
+			if err := devices.DeleteDevice(ctx, obsolete); !errors.Is(err, qrauth.ErrPairingProof) {
+				t.Fatalf("legacy logout deleted a replacement credential with the same JID: %v", err)
+			}
 			if dialect == "postgres" {
 				testHistoryRuntimePermissions(t, raw, devices, device, schema)
+			} else {
+				retryWithSQLiteWriter(t, ctx, raw, func() error { return devices.DeleteDevice(ctx, device) })
+				if err := device.Save(ctx); err != nil {
+					t.Fatal(err)
+				}
 			}
 			exe, err := os.Executable()
 			if err != nil {
