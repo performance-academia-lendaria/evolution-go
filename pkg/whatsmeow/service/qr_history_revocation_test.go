@@ -108,6 +108,37 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if !client.handleReceiptEvent(receiptHistoryMessage(t, "retained")) {
 				t.Fatal("the protected history intake failed before revocation")
 			}
+			sending, sent := make(chan struct{}), make(chan struct{})
+			result := make(chan error, 1)
+			fence, release := context.WithCancel(ctx)
+			defer release()
+			go func() {
+				result <- repo.WithQRActiveHistory(fence, opened, func() error {
+					close(sending)
+					select {
+					case <-fence.Done():
+						return fence.Err()
+					case <-sent:
+						return nil
+					}
+				})
+			}()
+			select {
+			case <-sending:
+			case err := <-result:
+				t.Fatalf("could not begin the delivery fence: %v", err)
+			}
+			if !client.handleReceiptEvent(receiptHistoryMessage(t, "parallel-intake")) {
+				t.Fatal("a slow history delivery blocked intake on the same instance")
+			}
+			var revocationCanEnter bool
+			if err := db.Raw("SELECT pg_try_advisory_xact_lock(hashtextextended(?::text, 1299755))", id).Scan(&revocationCanEnter).Error; err != nil || revocationCanEnter {
+				t.Fatalf("revocation did not wait for in-flight history delivery: %v", err)
+			}
+			close(sent)
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
 			if _, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureMainDeviceGone}); err != nil {
 				t.Fatal(err)
 			}
@@ -216,6 +247,9 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			}
 			if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1", id).Scan(&kept); err != nil || kept != 0 {
 				t.Fatalf("missing migration left reachable revoked history on disk: count=%d error=%v", kept, err)
+			}
+			if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
+				t.Fatalf("fallback left the exact revoked credential marked online: %v", err)
 			}
 			if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
 				t.Fatal(err)

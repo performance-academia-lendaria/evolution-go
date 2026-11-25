@@ -86,6 +86,51 @@ func TestQRHistoryPublisherDoesNotSkipHealthyRoutes(t *testing.T) {
 	}
 }
 
+func TestQRHistoryPublisherBoundsDatabaseFencesAndKeepsAcknowledgement(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir(), NatsGlobalEnabled: true, NatsGlobalEvents: []string{"HISTORY_SYNC"}}
+	log := logger_wrapper.NewLoggerManager(cfg)
+	var publicationDeadline time.Time
+	var deliveries, saves, fences int
+	w := &whatsmeowService{
+		config: cfg, loggerWrapper: log,
+		natsProducer: historyPublisherFixture{deliver: func(ctx context.Context, _ string) error {
+			deliveries++
+			publicationDeadline, _ = ctx.Deadline()
+			return nil
+		}},
+	}
+	send := func(ctx context.Context, deliver func(context.Context) error) error {
+		fences++
+		if err := deliver(ctx); err != nil {
+			return err
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok || !deadline.After(publicationDeadline) {
+			t.Error("database fence expired at the publisher deadline")
+		}
+		return errors.New("fixture fence closing failed after confirmed delivery")
+	}
+	save := func() error {
+		saves++
+		return nil
+	}
+	instance := &instance_model.Instance{Id: "publisher-limit"}
+	progress := &historyDelivery{Data: []byte(`{}`)}
+	w.historyDeliveries.Store(historyDeliveryLimit)
+	if err := w.publishReceiptHistory(t.Context(), instance, "fixture", progress, send, save); !errors.Is(err, ErrQRPairingPending) || fences != 0 {
+		t.Fatalf("additional publisher occupied the reserved database capacity: %v", err)
+	}
+	w.historyDeliveries.Store(0)
+	for range 2 {
+		if err := w.publishReceiptHistory(t.Context(), instance, "fixture", progress, send, save); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if deliveries != 1 || saves != 1 || w.historyDeliveries.Load() != 0 {
+		t.Fatalf("closing the fence discarded a prior acceptance: deliveries=%d saves=%d", deliveries, saves)
+	}
+}
+
 func TestQRHistoryPublisherChecksTheFenceBetweenDestinations(t *testing.T) {
 	cfg := &config.Config{LogDirectory: t.TempDir(), NatsGlobalEnabled: true, NatsGlobalEvents: []string{"HISTORY_SYNC"}}
 	log := logger_wrapper.NewLoggerManager(cfg)

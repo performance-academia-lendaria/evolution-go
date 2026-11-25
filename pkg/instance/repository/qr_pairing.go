@@ -91,7 +91,7 @@ func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected 
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 	}
-	return i.withQRDeviceAssignmentContext(ctx, expected.Id, expected.Jid, func(tx *gorm.DB) error {
+	return i.withQRDeviceAssignmentContext(ctx, expected.Id, expected.Jid, requireHistorySchema, func(tx *gorm.DB) error {
 		if err := checkQRCompanionUnassigned(tx, expected.Id, expected.Jid); err != nil {
 			return err
 		}

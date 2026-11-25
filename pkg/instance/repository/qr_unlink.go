@@ -79,19 +79,19 @@ func (i *instanceRepository) IsQRDeviceAssigned(ctx context.Context, jid string)
 var ErrQRDeviceUnlinkPending = errors.New("companion device unlink pending")
 
 func lockQRDevice(tx *gorm.DB, jid string) error {
-	return tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 7808121))", jid).Error
+	return lockQRScope(tx, jid, 7808121, false)
 }
 
 func (i *instanceRepository) withQRDeviceAssignment(ctx context.Context, id, jid string, assign func(*gorm.DB) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return i.withQRDeviceAssignmentContext(ctx, id, jid, assign)
+	return i.withQRDeviceAssignmentContext(ctx, id, jid, false, assign)
 }
 
-func (i *instanceRepository) withQRDeviceAssignmentContext(ctx context.Context, id, jid string, assign func(*gorm.DB) error) error {
-	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+func (i *instanceRepository) withQRDeviceAssignmentContext(ctx context.Context, id, jid string, shared bool, assign func(*gorm.DB) error) error {
+	return i.withQRInstanceLock(ctx, id, shared, func(tx *gorm.DB) error {
 		if jid != "" {
-			if err := lockQRDevice(tx, jid); err != nil {
+			if err := lockQRScope(tx, jid, 7808121, shared); err != nil {
 				return err
 			}
 			var pending bool

@@ -55,15 +55,26 @@ var qrDBLogger = gorm_logger.New(log.New(os.Stderr, "", log.LstdFlags), gorm_log
 
 // The lock also covers an absent row, including a create racing a retirement.
 func (i *instanceRepository) withQRInstance(ctx context.Context, id string, run func(*gorm.DB) error) error {
+	return i.withQRInstanceLock(ctx, id, false, run)
+}
+
+func (i *instanceRepository) withQRInstanceLock(ctx context.Context, id string, shared bool, run func(*gorm.DB) error) error {
 	if parsed, err := uuid.Parse(id); err == nil {
 		id = parsed.String()
 	}
 	return i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 1299755))", id).Error; err != nil {
+		if err := lockQRScope(tx, id, 1299755, shared); err != nil {
 			return err
 		}
 		return run(tx)
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+}
+
+func lockQRScope(tx *gorm.DB, key string, namespace int, shared bool) error {
+	if shared {
+		return tx.Exec("SELECT pg_advisory_xact_lock_shared(hashtextextended(?::text, ?))", key, namespace).Error
+	}
+	return tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, ?))", key, namespace).Error
 }
 
 func lockInstanceName(tx *gorm.DB, name string) error {

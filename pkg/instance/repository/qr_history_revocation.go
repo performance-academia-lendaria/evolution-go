@@ -85,14 +85,28 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error; err != nil {
 			return err
 		}
-		result := tx.Model(&instance_model.Instance{}).
-			Where("id = ? AND client_name = ? AND jid = ? AND pending_pairing_jid IS NULL", job.InstanceID, job.ClientName, job.JID).
-			Where("qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?",
-				job.AuthStoreID, job.AuthGeneration, job.CredentialFingerprint).
-			Where("connected IS DISTINCT FROM false OR disconnect_reason IS DISTINCT FROM ?", reason).
-			Updates(map[string]any{"connected": false, "disconnect_reason": reason})
-		updated = result.RowsAffected == 1
-		return result.Error
+		updated, err = markQRHistoryRevocationOffline(tx, job, reason)
+		return err
+	})
+	return updated && err == nil, err
+}
+
+func markQRHistoryRevocationOffline(tx *gorm.DB, job instance_model.QRHistoryRevocation, reason string) (bool, error) {
+	result := tx.Model(&instance_model.Instance{}).
+		Where("id = ? AND client_name = ? AND jid = ? AND pending_pairing_jid IS NULL", job.InstanceID, job.ClientName, job.JID).
+		Where("qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?",
+			job.AuthStoreID, job.AuthGeneration, job.CredentialFingerprint).
+		Where("connected IS DISTINCT FROM false OR disconnect_reason IS DISTINCT FROM ?", reason).
+		Updates(map[string]any{"connected": false, "disconnect_reason": reason})
+	return result.RowsAffected == 1, result.Error
+}
+
+func (i *instanceRepository) MarkQRHistoryRevocationOffline(ctx context.Context, job instance_model.QRHistoryRevocation, reason string) (bool, error) {
+	var updated bool
+	err := i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
+		var err error
+		updated, err = markQRHistoryRevocationOffline(tx, job, reason)
+		return err
 	})
 	return updated && err == nil, err
 }

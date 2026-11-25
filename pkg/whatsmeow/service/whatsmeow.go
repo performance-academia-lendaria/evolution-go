@@ -92,6 +92,7 @@ type whatsmeowService struct {
 	qrRetirements              sync.Map
 	receiptRollbacks           sync.Map
 	deferredHistoryRevocations sync.Map
+	historyDeliveries          atomic.Int32
 	lifecycles                 exsync.KeyedMutex[string]
 	deviceStore                deviceStoreInitializer
 	instanceRepository         instance_repository.InstanceRepository

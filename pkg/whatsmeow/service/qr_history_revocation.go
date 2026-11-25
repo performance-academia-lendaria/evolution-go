@@ -72,6 +72,10 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut) (boo
 		if purgeErr := run.pairingDevices.HistoryQueue(id, proof).PurgeRevoked(fallback); purgeErr != nil {
 			return false, errors.Join(err, purgeErr)
 		}
+		status, finish := context.WithTimeout(context.WithoutCancel(run.ctx), historyDatabaseTimeout)
+		defer finish()
+		current, statusErr := mycli.instanceRepository.MarkQRHistoryRevocationOffline(status, job, reason)
+		return current, errors.Join(err, statusErr)
 	}
 	return false, err
 }

@@ -22,6 +22,8 @@ import (
 const historyDatabaseTimeout = 2 * time.Second
 const historyWorkTimeout = 45 * time.Second
 const historyClaimTimeout = 2 * time.Minute
+const historyDeliveryTimeout = 5 * time.Second
+const historyDeliveryLimit = 4
 
 type historySocket interface {
 	DownloadHistorySync(context.Context, *waE2E.HistorySyncNotification, bool) (*waHistorySync.HistorySync, error)
@@ -266,10 +268,33 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 		if _, confirmed := delivery.Confirmed[key]; confirmed {
 			return
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := send(attemptCtx, publish)
+		if w.historyDeliveries.Add(1) > historyDeliveryLimit {
+			w.historyDeliveries.Add(-1)
+			deliveryErr = errors.Join(deliveryErr, ErrQRPairingPending)
+			return
+		}
+		// The transaction has a separate budget, so a successful response
+		// at the publisher deadline can still release its read fence.
+		fence, release := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
+		attemptCtx, cancel := context.WithTimeout(fence, historyDeliveryTimeout)
+		confirmed := false
+		err := send(fence, func(context.Context) error {
+			if err := attemptCtx.Err(); err != nil {
+				return err
+			}
+			err := publish(attemptCtx)
+			confirmed = err == nil
+			return err
+		})
 		cancel()
-		if err != nil {
+		release()
+		w.historyDeliveries.Add(-1)
+		// The fence does not write durable state. A closing error does
+		// not invalidate the acceptance already returned by a destination.
+		if !confirmed {
+			if err == nil {
+				err = ErrQRPairingPending
+			}
 			deliveryErr = errors.Join(deliveryErr, err)
 			return
 		}
