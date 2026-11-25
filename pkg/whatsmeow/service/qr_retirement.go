@@ -63,6 +63,9 @@ func (mycli *MyClient) updateCurrentQR(code string) error {
 		if mycli.run.ctx.Err() != nil || mycli.pendingQRPairing() != nil {
 			return nil
 		}
+		ctx, cancel := context.WithTimeout(mycli.run.ctx, 2*time.Second)
+		defer cancel()
+		return mycli.instanceRepository.UpdateQrcodeContext(ctx, mycli.userID, code)
 	}
 	return mycli.instanceRepository.UpdateQrcode(mycli.userID, code)
 }
@@ -111,7 +114,9 @@ func (w *whatsmeowService) CancelProvisionalQR(id string, client *whatsmeow.Clie
 	run.pairingGate.Unlock()
 	w.retireClient(id)
 	w.passkeyCeremony.Clear(id)
-	return w.instanceRepository.UpdateQrcode(id, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return w.instanceRepository.UpdateQrcodeContext(ctx, id, "")
 }
 
 func (w *whatsmeowService) withLegacyQRLogout(ctx context.Context, id string, client *whatsmeow.Client, logout func(context.Context) error) error {
@@ -231,7 +236,19 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 		fence = &qrRemovalFence{done: make(chan struct{})}
 		if value, running := w.starts.Load(id); running {
 			active := value.(*clientRun)
-			active.pairingGate.Lock()
+			for !active.pairingGate.TryLock() {
+				select {
+				case <-ctx.Done():
+					writes.mu.Unlock()
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				active.pairingGate.Unlock()
+				writes.mu.Unlock()
+				return err
+			}
 			if force && active.pairingCommit.Load() {
 				active.pairingGate.Unlock()
 				writes.mu.Unlock()

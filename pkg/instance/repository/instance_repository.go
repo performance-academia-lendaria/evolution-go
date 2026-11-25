@@ -54,6 +54,7 @@ type InstanceRepository interface {
 	UpdatePairing(ctx context.Context, id, jid, attemptID string, verifyReceipt func(context.Context, instance_model.QRPairingCheckpoint) error) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error
+	UpdateQrcodeContext(ctx context.Context, userId string, qr string) error
 	UpdateProxy(userId string, proxy string) error
 	UpdateJid(userId string, jid string) error
 	GetInstancesToRestore(clientName string) ([]*instance_model.Instance, error)
@@ -261,7 +262,11 @@ func (i *instanceRepository) UpdateConnected(userId string, status bool, disconn
 }
 
 func (i *instanceRepository) UpdateQrcode(userId string, qr string) error {
-	query := i.db.Model(&instance_model.Instance{}).Where("id = ?", userId)
+	return i.UpdateQrcodeContext(context.Background(), userId, qr)
+}
+
+func (i *instanceRepository) UpdateQrcodeContext(ctx context.Context, userId string, qr string) error {
+	query := i.db.WithContext(ctx).Model(&instance_model.Instance{}).Where("id = ?", userId)
 	if qr != "" {
 		query = query.Where("pending_pairing_jid IS NULL")
 	}

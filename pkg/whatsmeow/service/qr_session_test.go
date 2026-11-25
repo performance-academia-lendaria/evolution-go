@@ -81,16 +81,17 @@ func TestReceiptEventsWaitForSessionOrRetirement(t *testing.T) {
 		}
 	})
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		run := &clientRun{ctx: ctx, receiptSession: &receiptSession{ready: make(chan struct{})}}
-		client := &MyClient{run: run}
-		ack := make(chan bool, 1)
-		go func() { ack <- client.handleReceiptEvent(&events.Message{}) }()
-		synctest.Wait()
-		cancel()
-		if <-ack {
-			t.Fatal("the SDK was allowed to acknowledge an undelivered message")
+		for _, event := range []any{&events.Message{}, &events.Receipt{}, &events.GroupInfo{}, &events.JoinedGroup{}} {
+			ctx, cancel := context.WithCancel(t.Context())
+			run := &clientRun{ctx: ctx, receiptSession: &receiptSession{ready: make(chan struct{})}}
+			client := &MyClient{run: run}
+			ack := make(chan bool, 1)
+			go func() { ack <- client.handleReceiptEvent(event) }()
+			synctest.Wait()
+			cancel()
+			if <-ack {
+				t.Fatalf("the SDK was allowed to acknowledge an undelivered %T event", event)
+			}
 		}
 	})
 }
@@ -200,9 +201,17 @@ type provisionalQRRepository struct {
 }
 
 func (r *provisionalQRRepository) UpdateQrcode(id, qr string) error {
+	return r.UpdateQrcodeContext(context.Background(), id, qr)
+}
+
+func (r *provisionalQRRepository) UpdateQrcodeContext(ctx context.Context, id, qr string) error {
 	if qr != "" {
 		close(r.rotation)
-		<-r.finishRotation
+		select {
+		case <-r.finishRotation:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		r.cleared = ""
 		return nil
 	}
@@ -252,6 +261,38 @@ func TestReceiptLifecycleCanCancelQRBeforeScan(t *testing.T) {
 	if err := client.updateCurrentQR("obsolete rotation"); err != nil || repo.cleared != id {
 		t.Fatalf("a retired worker restored the canceled QR: %v", err)
 	}
+}
+
+func TestReceiptQRRotationAndRemovalRespectDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const id = "blocked-rotation"
+		repo := &provisionalQRRepository{rotation: make(chan struct{}), finishRotation: make(chan struct{})}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		run := &clientRun{ctx: ctx, cancel: cancel, writes: &instanceWrites{}}
+		w := &whatsmeowService{instanceRepository: repo}
+		w.starts.Store(id, run)
+		w.instanceWrites.Store(id, run.writes)
+		client := &MyClient{run: run, userID: id, instanceRepository: repo}
+		updated := make(chan error, 1)
+		go func() { updated <- client.updateCurrentQR("pending QR database write") }()
+		<-repo.rotation
+
+		removeCtx, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer stop()
+		err := w.RemoveQRInstance(removeCtx, id, true, func(func() bool) (string, *instance_model.Instance, error) {
+			t.Fatal("the timed-out removal tried to commit")
+			return "", nil, nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || !run.writes.mu.TryLock() {
+			t.Fatalf("removal did not honor its own deadline and release the fence: %v", err)
+		}
+		run.writes.mu.Unlock()
+		if err := <-updated; !errors.Is(err, context.DeadlineExceeded) || !run.pairingGate.TryLock() {
+			t.Fatalf("rotation did not release the pairing lock after its database deadline: %v", err)
+		}
+		run.pairingGate.Unlock()
+	})
 }
 
 type terminalReceiptRepository struct {

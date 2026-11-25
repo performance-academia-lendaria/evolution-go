@@ -122,7 +122,7 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 		} else if !mycli.hasConfirmedPairing(evt.ID.String()) {
 			return false
 		}
-	case *events.Message, *events.UndecryptableMessage:
+	case *events.Message, *events.UndecryptableMessage, *events.Receipt, *events.GroupInfo, *events.JoinedGroup:
 		// Keep the SDK's ACK and event-buffer cleanup pending until the
 		// application sees the message. On retirement return failure to it.
 		return mycli.dispatchWhenReceiptReady(event)
