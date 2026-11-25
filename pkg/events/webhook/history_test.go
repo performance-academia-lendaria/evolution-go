@@ -146,6 +146,8 @@ func TestLogoutFollowsSameHostHTTPSUpgrade(t *testing.T) {
 		switch r.URL.Path {
 		case "/downgrade":
 			http.Redirect(w, r, origin+"/unexpected", http.StatusTemporaryRedirect)
+		case "/default-port":
+			http.Redirect(w, r, secure+"/receive", http.StatusTemporaryRedirect)
 		default:
 			body, err := io.ReadAll(r.Body)
 			if err != nil || string(body) != "fixture" || r.Method != http.MethodPost || r.Header.Get("Idempotency-Key") != "event-id" {
@@ -190,6 +192,11 @@ func TestLogoutFollowsSameHostHTTPSUpgrade(t *testing.T) {
 		return send()
 	}); err != nil {
 		t.Fatalf("logout did not follow a same-host HTTPS upgrade: %v", err)
+	}
+	if err := p.DeliverLogout(ctx, []byte("fixture"), secure+":443/default-port", "event-id", func(send func() error) error {
+		return send()
+	}); err != nil {
+		t.Fatalf("logout rejected the same HTTPS origin with an omitted default port: %v", err)
 	}
 	for _, path := range []string{"/downgrade", "/other-port"} {
 		if err := p.DeliverLogout(ctx, []byte("fixture"), origin+path, "event-id", func(send func() error) error {

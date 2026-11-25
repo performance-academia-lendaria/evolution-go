@@ -35,6 +35,19 @@ func qrRevokedAssignment(tx *gorm.DB, proof instance_model.QRHistoryRevocation) 
 			proof.AuthStoreID, proof.AuthGeneration, proof.CredentialFingerprint)
 }
 
+func insertQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
+	if err := tx.Raw(`SELECT CASE WHEN EXISTS (?) THEN statement_timestamp() END`, current).
+		Row().Scan(&proof.NotificationDueAt); err != nil {
+		return err
+	}
+	insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&proof)
+	if insert.Error != nil || insert.RowsAffected != 0 {
+		return insert.Error
+	}
+	return scheduleQRLogoutNotification(tx, proof)
+}
+
 func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
 	query := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).Where("client_name = ?", proof.ClientName)
 	updates := map[string]any{

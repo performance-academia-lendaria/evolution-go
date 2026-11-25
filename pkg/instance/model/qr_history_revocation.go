@@ -18,7 +18,8 @@ type QRHistoryRevocation struct {
 	ClaimID               *uuid.UUID
 	CompletedAt           *time.Time
 	OnConnect             *bool
-	NotifyLogout          bool `gorm:"-"`
+	NotificationDueAt     *time.Time `gorm:"-:migration"`
+	NotifyLogout          bool       `gorm:"-"`
 }
 
 func (QRHistoryRevocation) TableName() string { return "qr_history_revocations" }

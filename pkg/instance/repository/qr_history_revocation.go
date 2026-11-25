@@ -113,26 +113,29 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if !available {
 			return ErrQRHistoryRevocationSchema
 		}
-		if err := tx.Omit("OnConnect").Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error; err != nil {
-			return err
-		}
 		updated, err = markQRHistoryRevocationOffline(tx, job, reason)
-		if err != nil || !job.NotifyLogout {
+		if err != nil {
 			return err
 		}
-		// A notification-specific SQL rejection rolls back to the savepoint.
-		// The revocation and offline status can still commit.
-		notificationErr = tx.Transaction(func(schedule *gorm.DB) error {
-			available, err := qrLogoutSchemaPresent(schedule)
-			if err != nil {
-				return err
+		if job.NotifyLogout {
+			// Persist a new notice in the same insert as the revocation.
+			// The savepoint still lets cleanup commit if the notification
+			// schema is not ready or scheduling an existing row fails.
+			notificationErr = tx.Transaction(func(schedule *gorm.DB) error {
+				available, err := qrLogoutSchemaPresent(schedule)
+				if err != nil {
+					return err
+				}
+				if !available {
+					return ErrQRLogoutNotificationSchema
+				}
+				return insertQRLogoutNotification(schedule, job)
+			})
+			if notificationErr == nil {
+				return nil
 			}
-			if !available {
-				return ErrQRLogoutNotificationSchema
-			}
-			return scheduleQRLogoutNotification(schedule, job)
-		})
-		return nil
+		}
+		return tx.Omit("OnConnect", "NotificationDueAt").Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error
 	})
 	if err != nil {
 		return false, err

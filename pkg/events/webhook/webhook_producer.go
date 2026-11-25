@@ -78,7 +78,8 @@ func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key 
 			return http.ErrUseLastResponse
 		}
 		previous := via[len(via)-1].URL
-		if req.URL.Scheme == previous.Scheme && strings.EqualFold(req.URL.Host, previous.Host) {
+		if req.URL.Scheme == previous.Scheme && strings.EqualFold(req.URL.Hostname(), previous.Hostname()) &&
+			effectivePort(req.URL) == effectivePort(previous) {
 			return nil
 		}
 		if allowHTTPSUpgrade && sameHostHTTPSUpgrade(previous, req.URL) {
@@ -110,7 +111,20 @@ func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key 
 func sameHostHTTPSUpgrade(from, to *url.URL) bool {
 	return from.Scheme == "http" && to.Scheme == "https" && to.User == nil &&
 		strings.EqualFold(from.Hostname(), to.Hostname()) &&
-		(from.Port() == "" || from.Port() == "80") && (to.Port() == "" || to.Port() == "443")
+		effectivePort(from) == "80" && effectivePort(to) == "443"
+}
+
+func effectivePort(target *url.URL) string {
+	port := target.Port()
+	if port == "" {
+		switch target.Scheme {
+		case "http":
+			return "80"
+		case "https":
+			return "443"
+		}
+	}
+	return port
 }
 
 func (p *webhookProducer) sendWebhookWithRetry(url string, body []byte, maxRetries int, retryInterval time.Duration, userID string) {

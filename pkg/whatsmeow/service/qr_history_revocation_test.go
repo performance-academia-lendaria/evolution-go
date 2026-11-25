@@ -188,7 +188,13 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if job, err := repo.ClaimQRHistoryRevocation(ctx, receiptTestOwner); err != nil || job != nil {
 				t.Fatalf("ambiguous logout scheduled cleanup: %v", err)
 			}
+			allowNotificationUpdates := rejectQRHistoryNotificationUpdates(t, db)
 			killAfterQRHistoryRevocation(t, schema, id)
+			allowNotificationUpdates()
+			notice, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner, logoutClaimLease)
+			if err != nil || notice == nil || notice.InstanceID != id || notice.OnConnect == nil || *notice.OnConnect {
+				t.Fatalf("the process stopped without a durable notification while auth was unavailable: %v", err)
+			}
 			if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
 				t.Fatalf("same commit did not mark the revoked credential offline: %v", err)
 			}
@@ -584,24 +590,21 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1 AND credential_fingerprint = $2", id, fingerprint).Scan(&retained); err != nil || retained != 0 {
 		t.Fatalf("reconciliation did not purge history with the instance ledger unavailable: %v", err)
 	}
+	legacyRecovery := &whatsmeowService{config: &config.Config{QRReceiptSchemasUnavailable: true}, instanceRepository: repo}
+	makeDue()
+	if err := legacyRecovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+		t.Fatalf("the incomplete cutover blocked the legacy auth handoff: %v", err)
+	}
 	if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`CREATE FUNCTION reject_fixture_notification() RETURNS trigger LANGUAGE plpgsql AS $$
-			BEGIN RAISE EXCEPTION 'fixture notification update rejected'; END;
-		$$;
-		CREATE TRIGGER reject_fixture_notification BEFORE UPDATE OF notification_due_at ON qr_history_revocations
-		FOR EACH ROW EXECUTE FUNCTION reject_fixture_notification();`).Error; err != nil {
-		t.Fatal(err)
-	}
+	allowNotificationUpdates := rejectQRHistoryNotificationUpdates(t, db)
 	makeDue()
 	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err == nil ||
 		!strings.Contains(err.Error(), "fixture notification update rejected") {
 		t.Fatalf("the fixture did not reject notification scheduling: %v", err)
 	}
-	if err := db.Exec("DROP TRIGGER reject_fixture_notification ON qr_history_revocations; DROP FUNCTION reject_fixture_notification()").Error; err != nil {
-		t.Fatal(err)
-	}
+	allowNotificationUpdates()
 	if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
 		t.Fatalf("rejected notification scheduling rolled back the offline revocation: %v", err)
 	}
@@ -609,11 +612,6 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	if err := db.Model(&instance_model.QRHistoryRevocation{}).Where("instance_id = ? AND credential_fingerprint = ?", id, fingerprint).
 		Count(&recorded).Error; err != nil || recorded != 1 {
 		t.Fatalf("rejected notification scheduling rolled back the exact proof: %v", err)
-	}
-	legacyRecovery := &whatsmeowService{config: &config.Config{QRReceiptSchemasUnavailable: true}, instanceRepository: repo}
-	makeDue()
-	if err := legacyRecovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
-		t.Fatalf("the incomplete cutover blocked the legacy auth handoff: %v", err)
 	}
 	var awaitingHandoff bool
 	if err := raw.QueryRowContext(ctx, "SELECT reconciled_at IS NULL FROM qr_auth_history_revocation_outbox WHERE instance_id = $1 AND credential_fingerprint = $2",
@@ -791,6 +789,22 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		t.Fatalf("a pending pre-upgrade logout was lost or given an invented OnConnect flag: %v", err)
 	}
 	t.Log("revocation and purge survived process death with the instance store unavailable and reconciled without altering a replacement credential")
+}
+
+func rejectQRHistoryNotificationUpdates(t *testing.T, db *gorm.DB) func() {
+	t.Helper()
+	if err := db.Exec(`CREATE FUNCTION reject_fixture_notification() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE EXCEPTION 'fixture notification update rejected'; END;
+		$$;
+		CREATE TRIGGER reject_fixture_notification BEFORE UPDATE OF notification_due_at ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION reject_fixture_notification();`).Error; err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := db.Exec("DROP TRIGGER reject_fixture_notification ON qr_history_revocations; DROP FUNCTION reject_fixture_notification()").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func checkAuthDeliveryFence(t *testing.T, queue *qrauth.HistoryQueue, job *qrauth.HistoryJob,
