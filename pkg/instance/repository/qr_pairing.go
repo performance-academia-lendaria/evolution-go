@@ -79,6 +79,7 @@ func CheckQRPairingReceiptSchema(ctx context.Context, db *gorm.DB) error {
 	for _, query := range []string{
 		"SELECT id, jid, client_name, pending_pairing_jid, pending_pairing_checkpoint FROM instances WHERE false FOR UPDATE",
 		"SELECT store_id, generation, status, verified_at FROM qr_auth_store_bindings WHERE false FOR SHARE",
+		"SELECT unlink_jid, unlink_due_at FROM qr_instance_commands LIMIT 0",
 	} {
 		if err := db.Exec(query).Error; err != nil {
 			return err

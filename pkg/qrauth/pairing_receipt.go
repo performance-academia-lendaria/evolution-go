@@ -65,25 +65,23 @@ func (s *DeviceStore) Identity(ctx context.Context) (Identity, error) {
 }
 
 func (s *DeviceStore) CheckPairingReceiptSchema(ctx context.Context) error {
-	for _, query := range []string{
-		"SELECT singleton, store_id, generation FROM qr_auth_store_identity LIMIT 0",
-		"SELECT attempt_id, generation, jid, credential_fingerprint, status FROM qr_auth_pairing_attempts LIMIT 0",
-	} {
-		rows, err := s.db.Query(ctx, query)
-		if err != nil {
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
+	var available bool
+	if err := s.db.QueryRow(ctx, "SELECT "+s.pairingReceiptSchemaPredicate()).Scan(&available); err != nil {
+		return err
 	}
-	return nil
+	if !available {
+		return ErrPairingProof
+	}
+	rows, err := s.db.Query(ctx, "SELECT singleton, store_id, generation FROM qr_auth_store_identity LIMIT 0")
+	if err != nil {
+		return err
+	}
+	return rows.Close()
 }
 
-func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error) {
-	query := "SELECT store_id, generation FROM qr_auth_store_identity WHERE singleton = 1"
+func (s *DeviceStore) pairingReceiptSchemaPredicate() string {
 	if s.db.Dialect == dbutil.Postgres {
-		query += ` AND (SELECT count(*) = 4 AND count(DISTINCT relnamespace) = 1
+		return `(SELECT count(*) = 4 AND count(DISTINCT relnamespace) = 1
 			FROM pg_catalog.pg_class WHERE oid IN (
 				to_regclass('whatsmeow_device'), to_regclass('whatsmeow_identity_keys'),
 				to_regclass('qr_auth_store_identity'), to_regclass('qr_auth_pairing_attempts')
@@ -103,15 +101,18 @@ func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error)
 				AND key.indisprimary AND key.indisvalid AND key.indimmediate AND key.indnkeyatts = 1
 				AND column_info.attname = 'attempt_id'
 			)`
-		if lock {
-			query += " FOR SHARE"
-		}
-	} else if s.db.Dialect == dbutil.SQLite {
-		query += ` AND EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'qr_auth_pairing_attempts' AND type = 'table')
-			AND (SELECT count(*) FROM pragma_table_info('qr_auth_pairing_attempts', 'main')
-				WHERE name IN ('attempt_id', 'generation', 'jid', 'credential_fingerprint', 'status')) = 5
-			AND EXISTS (SELECT 1 FROM pragma_table_info('qr_auth_pairing_attempts', 'main') WHERE name = 'attempt_id' AND pk = 1)
-			AND (SELECT count(*) FROM pragma_table_info('qr_auth_pairing_attempts', 'main') WHERE pk > 0) = 1`
+	}
+	return `EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'qr_auth_pairing_attempts' AND type = 'table')
+		AND (SELECT count(*) FROM pragma_table_info('qr_auth_pairing_attempts', 'main')
+			WHERE name IN ('attempt_id', 'generation', 'jid', 'credential_fingerprint', 'status')) = 5
+		AND EXISTS (SELECT 1 FROM pragma_table_info('qr_auth_pairing_attempts', 'main') WHERE name = 'attempt_id' AND pk = 1)
+		AND (SELECT count(*) FROM pragma_table_info('qr_auth_pairing_attempts', 'main') WHERE pk > 0) = 1`
+}
+
+func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error) {
+	query := "SELECT store_id, generation FROM qr_auth_store_identity WHERE singleton = 1 AND " + s.pairingReceiptSchemaPredicate()
+	if lock && s.db.Dialect == dbutil.Postgres {
+		query += " FOR SHARE"
 	}
 	var identity Identity
 	err := s.db.QueryRow(ctx, query).Scan(&identity.StoreID, &identity.Generation)

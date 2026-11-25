@@ -27,9 +27,9 @@ type historyRevocationKey struct {
 
 const historyRevocationReason = events.ConnectFailureLoggedOut
 
-func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut) (bool, error) {
+func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, dispatch func() bool) (bool, error) {
 	if event.Reason != historyRevocationReason {
-		return true, nil
+		return dispatch(), nil
 	}
 	run := mycli.run
 	session := run.receiptSession
@@ -40,7 +40,7 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut) (boo
 	}
 	if proof.Fingerprint == "" {
 		session.mu.Unlock()
-		return true, nil
+		return dispatch(), nil
 	}
 	session.historyRevoked.Store(true)
 	session.mu.Unlock()
@@ -59,7 +59,7 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut) (boo
 		job.queue = run.pairingDevices.HistoryQueue(id, proof)
 	}
 	handedOff, liveFallback, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job, 8*time.Second)
-	emitLive := liveFallback && run.ctx.Err() == nil
+	emitLive := liveFallback && run.ctx.Err() == nil && dispatch()
 	if !handedOff {
 		if w, ok := mycli.service.(*whatsmeowService); ok {
 			key := historyRevocationKey{id, proof}

@@ -142,6 +142,11 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			hide:    "ALTER TABLE instances RENAME COLUMN qr_credential_fingerprint TO fixture_fingerprint",
 			restore: "ALTER TABLE instances RENAME COLUMN fixture_fingerprint TO qr_credential_fingerprint",
 		},
+		{
+			name:    "unlink receipts",
+			hide:    "ALTER TABLE qr_instance_commands RENAME TO fixture_instance_commands",
+			restore: "ALTER TABLE fixture_instance_commands RENAME TO qr_instance_commands",
+		},
 	} {
 		t.Run(layout.name, func(t *testing.T) {
 			if err := db.Exec(layout.hide).Error; err != nil {
@@ -157,6 +162,21 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			}
 		})
 	}
+	t.Run("auth receipt key", func(t *testing.T) {
+		if _, err := auth.Exec(`ALTER TABLE qr_auth_pairing_attempts RENAME TO fixture_pairing_attempts;
+			CREATE TABLE qr_auth_pairing_attempts AS SELECT * FROM fixture_pairing_attempts WHERE false;`); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := auth.Exec(`DROP TABLE qr_auth_pairing_attempts;
+				ALTER TABLE fixture_pairing_attempts RENAME TO qr_auth_pairing_attempts;`); err != nil {
+				t.Error(err)
+			}
+		}()
+		if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !cfg.QRReceiptSchemasUnavailable {
+			t.Fatalf("cutover approved a receipt table without a primary key: %v", err)
+		}
+	})
 	var after string
 	if err := db.Raw("SELECT xmin::text || to_jsonb(i)::text FROM instances i WHERE id = ?", id).Scan(&after).Error; err != nil || after != original {
 		t.Fatalf("the preflight changed the existing connection: %v", err)

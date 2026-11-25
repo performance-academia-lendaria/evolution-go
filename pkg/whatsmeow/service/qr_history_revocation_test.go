@@ -34,6 +34,8 @@ import (
 
 const revocationCommitted = "QR history revocation committed"
 
+func acceptTestLogout() bool { return true }
+
 func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 	dsn := os.Getenv("EVOLUTION_QR_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -75,7 +77,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			client.instanceRepository = repo
 			client.run.pairingDevices = devices
 			loseCommit.Store(dialect == "postgres")
-			_, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: dialect == "postgres"})
+			_, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: dialect == "postgres"}, acceptTestLogout)
 			if err == nil || !strings.Contains(err.Error(), "database is closed") {
 				t.Fatalf("the instance database must be unavailable to the callback: %v", err)
 			}
@@ -180,7 +182,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err := <-result; err != nil {
 				t.Fatal(err)
 			}
-			if _, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureMainDeviceGone}); err != nil {
+			if _, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureMainDeviceGone}, acceptTestLogout); err != nil {
 				t.Fatal(err)
 			}
 			if job, err := repo.ClaimQRHistoryRevocation(ctx, receiptTestOwner); err != nil || job != nil {
@@ -284,7 +286,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if saved, err := devices.GetDevice(ctx, jid); err != nil || qrauth.Fingerprint(saved) != newFingerprint {
 				t.Fatalf("cleanup changed the replacement credential: %v", err)
 			}
-			if _, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); err != nil {
+			if _, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}, acceptTestLogout); err != nil {
 				t.Fatal(err)
 			}
 			var completed int64
@@ -303,7 +305,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			stopped, stop := context.WithCancel(liveContext)
 			stop()
 			newClient.run.ctx = stopped
-			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); dispatch || !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
+			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}, acceptTestLogout); dispatch || !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 				t.Fatalf("missing migration did not defer the exact verified revocation: %v", err)
 			}
 			if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1", id).Scan(&kept); err != nil || kept != 0 {
@@ -316,11 +318,25 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if pending, ok := recovery.deferredHistoryRevocations.LoadAndDelete(key); !ok || !pending.(deferredHistoryRevocation).NotifyLogout {
 				t.Fatal("a cancelled socket did not retain the notice and the proof")
 			}
+			interrupted, cancel := context.WithCancel(liveContext)
+			defer cancel()
+			newClient.run.ctx, newClient.run.cancel = interrupted, cancel
+			retirement := &qrRemovalFence{done: make(chan struct{}), retired: true}
+			close(retirement.done)
+			newClient.run.writes.fence.Store(retirement)
+			if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			newClient.handleReceiptEvent(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
+			if pending, ok := recovery.deferredHistoryRevocations.LoadAndDelete(key); !ok || !pending.(deferredHistoryRevocation).NotifyLogout {
+				t.Fatal("a retired socket dropped the notice before dispatch began")
+			}
+			newClient.run.writes.fence.Store(nil)
 			newClient.run.ctx = liveContext
 			if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
 				t.Fatal(err)
 			}
-			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); !dispatch || !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
+			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}, acceptTestLogout); !dispatch || !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 				t.Fatalf("the live socket lost logout delivery before both ledgers were installed: %v", err)
 			}
 			pending, ok := recovery.deferredHistoryRevocations.Load(key)
@@ -354,7 +370,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatal(err)
 			}
 			newClient.run.pairingDevices = nil
-			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: true}); !dispatch || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
+			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: true}, acceptTestLogout); !dispatch || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
 				t.Fatalf("the legacy current socket could not report logout before restarting for migration: %v", err)
 			}
 			newClient.run.pairingDevices = devices

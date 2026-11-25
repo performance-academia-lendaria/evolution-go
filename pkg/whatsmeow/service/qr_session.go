@@ -102,12 +102,16 @@ func (s *receiptSession) release(ctx context.Context, dispatch func(any)) {
 func (mycli *MyClient) handleReceiptEvent(event any) bool {
 	run := mycli.run
 	if logout, ok := event.(*events.LoggedOut); ok && logout.Reason == events.ConnectFailureLoggedOut {
-		current, err := mycli.recordRevokedReceiptHistory(logout)
+		_, err := mycli.recordRevokedReceiptHistory(logout, func() bool {
+			if run.ctx.Err() != nil {
+				return false
+			}
+			var dispatched bool
+			mycli.handleEventWithLogoutDispatch(logout, "", &dispatched)
+			return dispatched
+		})
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] QR history revocation needs reconciliation", mycli.userID)
-		}
-		if current && run.ctx.Err() == nil {
-			mycli.handleEvent(event, "")
 		}
 		if run.receiptSession.historyRevoked.Load() {
 			if mycli.userInfoCache != nil && mycli.Instance != nil {

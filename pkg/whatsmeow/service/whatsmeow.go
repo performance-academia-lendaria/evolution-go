@@ -1252,6 +1252,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 }
 
 func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
+	mycli.handleEventWithLogoutDispatch(rawEvt, confirmedJID, nil)
+}
+
+func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID string, logoutDispatched *bool) {
 	if !mycli.waitForQRRemoval() {
 		return
 	}
@@ -2283,6 +2287,9 @@ func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 
 			// Enviar para webhook/RabbitMQ
 			go mycli.callQRGuardedWebhook(queueName, values)
+			if logoutDispatched != nil {
+				*logoutDispatched = true
+			}
 
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending LoggedOut to global queues - AMQP: %v, NATS: %v", mycli.userID, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)
