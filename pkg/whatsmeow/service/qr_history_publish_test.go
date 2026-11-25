@@ -156,6 +156,29 @@ func TestQRHistoryPublisherBoundsDatabaseFencesAndKeepsAcknowledgement(t *testin
 	}
 }
 
+func TestQRHistoryCapacityTimeoutLeavesPayloadUnencoded(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir(), NatsGlobalEnabled: true, NatsGlobalEvents: []string{"HISTORY_SYNC"}}
+	w := &whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg)}
+	for range historyDeliveryLimit {
+		release, err := w.reserveHistoryDelivery(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	// A malformed payload fails immediately if JSON encoding is attempted.
+	progress := &historyDelivery{Data: []byte("invalid fixture JSON")}
+	instance := &instance_model.Instance{Id: "publisher-queue"}
+	start := time.Now()
+	err := w.publishReceiptHistory(t.Context(), instance, "fixture", progress, func(context.Context, func(context.Context) error) error {
+		t.Fatal("capacity timeout opened a database fence")
+		return nil
+	}, func() error { return nil })
+	if !errors.Is(err, errHistoryDeliveryCapacity) || time.Since(start) > 2*time.Second {
+		t.Fatalf("capacity saturation encoded a payload or consumed the job deadline: %v", err)
+	}
+}
+
 func TestQRHistoryPublisherChecksTheFenceBetweenDestinations(t *testing.T) {
 	cfg := &config.Config{LogDirectory: t.TempDir(), NatsGlobalEnabled: true, NatsGlobalEvents: []string{"HISTORY_SYNC"}}
 	log := logger_wrapper.NewLoggerManager(cfg)

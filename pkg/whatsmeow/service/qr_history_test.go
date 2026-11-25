@@ -410,6 +410,14 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			// The enqueue and transition clocks are millisecond precision.
 			time.Sleep(2 * time.Millisecond)
 			job := claim()
+			if err := queue.Reschedule(ctx, job, time.UnixMilli(0)); err != nil {
+				t.Fatal(err)
+			}
+			reclaimed := claim()
+			if reclaimed.MessageID != job.MessageID || reclaimed.Failures != job.Failures {
+				t.Fatal("capacity retry used a failure budget or lost the retained job")
+			}
+			job = reclaimed
 			if err := client.processReceiptHistory(ctx, socket, job); err == nil || requests.Load() != 0 {
 				t.Fatal("history was delivered despite a media download error")
 			}

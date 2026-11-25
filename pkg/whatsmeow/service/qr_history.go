@@ -24,6 +24,9 @@ const historyWorkTimeout = 45 * time.Second
 const historyClaimTimeout = 2 * time.Minute
 const historyDeliveryTimeout = 5 * time.Second
 const historyDeliveryLimit = 4
+const historyAdmissionTimeout = 250 * time.Millisecond
+
+var errHistoryDeliveryCapacity = errors.New("QR history delivery capacity is busy")
 
 type historySocket interface {
 	DownloadHistorySync(context.Context, *waE2E.HistorySyncNotification, bool) (*waHistorySync.HistorySync, error)
@@ -111,10 +114,14 @@ func (mycli *MyClient) runReceiptHistory() {
 			err := mycli.processReceiptHistory(workCtx, mycli.WAClient, job)
 			cancel()
 			if err != nil && ctx.Err() == nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] QR history job remains pending", mycli.userID)
 				retryCtx, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
-				delay := min(5*time.Second<<min(job.Failures, 6), 5*time.Minute)
-				_ = session.history.Retry(retryCtx, job, time.Now().Add(delay))
+				if errors.Is(err, errHistoryDeliveryCapacity) {
+					_ = session.history.Reschedule(retryCtx, job, time.Now().Add(time.Second))
+				} else {
+					mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] QR history job remains pending", mycli.userID)
+					delay := min(5*time.Second<<min(job.Failures, 6), 5*time.Minute)
+					_ = session.history.Retry(retryCtx, job, time.Now().Add(delay))
+				}
 				cancel()
 			}
 			continue
@@ -251,29 +258,31 @@ func (w *whatsmeowService) reserveHistoryDelivery(ctx context.Context) (func(), 
 	w.historyDeliverySlotsOnce.Do(func() {
 		w.historyDeliverySlots = make(chan struct{}, historyDeliveryLimit)
 	})
+	wait, cancel := context.WithTimeout(ctx, historyAdmissionTimeout)
+	defer cancel()
 	select {
 	case w.historyDeliverySlots <- struct{}{}:
 		return func() { <-w.historyDeliverySlots }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-wait.Done():
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errHistoryDeliveryCapacity
 	}
 }
 
 func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *instance_model.Instance, messageID string, delivery *historyDelivery, send func(context.Context, func(context.Context) error) error, save func() error) error {
 	const eventType = "HistorySync"
-	payload, err := json.Marshal(map[string]any{
-		"event": eventType, "data": delivery.Data, "historyNotificationId": messageID,
-		"instanceId": instance.Id, "instanceToken": instance.Token, "instanceName": instance.Name,
-	})
-	if err != nil {
-		return err
-	}
 	eventID := instance.Id + ":" + messageID
 	if delivery.Confirmed == nil {
 		delivery.Confirmed = make(map[string]struct{})
 	}
 	var deliveryErr error
-	attempt := func(kind, endpoint, destination string, publish func(context.Context) error) {
+	var capacityBusy bool
+	attempt := func(kind, endpoint, destination string, publish func(context.Context, []byte) error) {
+		if capacityBusy {
+			return
+		}
 		// Keep a stable destination identity without writing a broker URL or webhook token alongside the media.
 		digest := sha256.Sum256([]byte(kind + "\x00" + endpoint + "\x00" + destination))
 		key := fmt.Sprintf("%x", digest)
@@ -281,7 +290,20 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 			return
 		}
 		releaseSlot, err := w.reserveHistoryDelivery(ctx)
+		if errors.Is(err, errHistoryDeliveryCapacity) {
+			capacityBusy = true
+			return
+		}
 		if err != nil {
+			deliveryErr = errors.Join(deliveryErr, err)
+			return
+		}
+		payload, err := json.Marshal(map[string]any{
+			"event": eventType, "data": delivery.Data, "historyNotificationId": messageID,
+			"instanceId": instance.Id, "instanceToken": instance.Token, "instanceName": instance.Name,
+		})
+		if err != nil {
+			releaseSlot()
 			deliveryErr = errors.Join(deliveryErr, err)
 			return
 		}
@@ -295,7 +317,7 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 			if err := attemptCtx.Err(); err != nil {
 				return err
 			}
-			err := publish(attemptCtx)
+			err := publish(attemptCtx, payload)
 			confirmed = err == nil
 			return err
 		})
@@ -318,7 +340,7 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 		}
 	}
 	publish := func(producer producer_interfaces.Producer, kind, endpoint, destination string) {
-		attempt(kind, endpoint, destination, func(ctx context.Context) error {
+		attempt(kind, endpoint, destination, func(ctx context.Context, payload []byte) error {
 			publisher, ok := producer.(historyPublisher)
 			if !ok {
 				return errors.New("history producer cannot confirm publication")
@@ -343,7 +365,7 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 				deliveryErr = errors.Join(deliveryErr, errors.New("history webhook cannot confirm delivery"))
 			} else {
 				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
-					attempt("webhook", endpoint, "", func(ctx context.Context) error {
+					attempt("webhook", endpoint, "", func(ctx context.Context, payload []byte) error {
 						return webhook.DeliverHistory(ctx, payload, endpoint, eventID)
 					})
 				}
@@ -357,6 +379,9 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 	}
 	if w.receiptHistoryNATSGlobal() {
 		publish(w.natsProducer, "nats", w.config.NatsUrl, "historysync")
+	}
+	if capacityBusy && deliveryErr == nil {
+		return errHistoryDeliveryCapacity
 	}
 	return deliveryErr
 }

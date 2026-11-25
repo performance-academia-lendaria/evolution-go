@@ -331,6 +331,10 @@ func (q *HistoryQueue) CheckClaim(ctx context.Context, job *HistoryJob) error {
 	})
 }
 
+func (q *HistoryQueue) Reschedule(ctx context.Context, job *HistoryJob, at time.Time) error {
+	return q.updateClaim(ctx, job, "retry_at = $9, claim_id = NULL", "", at.UnixMilli())
+}
+
 func (q *HistoryQueue) Retry(ctx context.Context, job *HistoryJob, at time.Time) error {
 	return q.updateClaim(ctx, job, "retry_at = $9, failures = CASE WHEN failures < 16 THEN failures + 1 ELSE failures END, claim_id = NULL", "", at.UnixMilli())
 }
