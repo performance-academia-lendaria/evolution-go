@@ -531,6 +531,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Starting websocket connection to Whatsapp for user '%s'", cd.Instance.Id)
 
 	var deviceStore *store.Device
+	var recoveredProof *qrauth.PairingAttempt
 	var err error
 	var staleJID string
 
@@ -552,7 +553,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	}
 
 	if cd.Instance.PendingPairingJID != nil {
-		deviceStore, err = loadQRPairingDevice(clientCtx, w.instanceRepository, cd.Instance, w.config.ClientName, container)
+		deviceStore, recoveredProof, err = loadQRPairingDevice(clientCtx, w.instanceRepository, cd.Instance, w.config.ClientName, container)
 		if err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Could not recover pending device pairing: %v", cd.Instance.Id, err)
 			return
@@ -571,6 +572,10 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		if err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Could not verify the saved device credential: %v", cd.Instance.Id, err)
 			return
+		}
+		recoveredProof = &qrauth.PairingAttempt{
+			Identity: qrauth.Identity{StoreID: *cd.Instance.QRAuthStoreID, Generation: *cd.Instance.QRAuthGeneration},
+			JID:      deviceStore.GetJID(), Fingerprint: *cd.Instance.QRCredentialFingerprint,
 		}
 	} else if cd.Instance.Jid != "" {
 		jid, _ := utils.ParseJID(cd.Instance.Jid)
@@ -656,7 +661,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 				return w.recordClientLogout(run, id, device.GetJID().String())
 			},
 		}
-		if deviceStore.GetJID().IsEmpty() {
+		if recoveredProof != nil {
+			containerGuard.putDevice = w.guardRecoveredDeviceSave(run, container, *recoveredProof)
+		} else if deviceStore.GetJID().IsEmpty() {
 			if receiptIdentity != nil {
 				containerGuard.putDevice = w.guardReceiptDeviceSave(run, id, owner, container, *receiptIdentity)
 			} else {

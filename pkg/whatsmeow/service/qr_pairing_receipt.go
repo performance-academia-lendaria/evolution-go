@@ -32,15 +32,19 @@ func pairingAttempt(jid types.JID, checkpoint instance_model.QRPairingCheckpoint
 }
 
 func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner string, devices *qrauth.DeviceStore, identity qrauth.Identity) func(context.Context, *store.Device) error {
-	saved := false // Protected by pairingWrite.
+	var verified *qrauth.PairingAttempt // Protected by pairingWrite.
 	return func(ctx context.Context, device *store.Device) error {
 		run.pairingWrite.Lock()
 		defer run.pairingWrite.Unlock()
 		if err := run.ctx.Err(); err != nil {
 			return err
 		}
-		if saved {
-			return devices.PutDevice(ctx, device)
+		saveCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(run.ctx, cancel)
+		defer stop()
+		if verified != nil {
+			return w.updateReceiptDevice(saveCtx, devices, *verified, device)
 		}
 		pending := run.pendingPairing.Load()
 		if pending == nil || pending.jid != device.GetJID().String() {
@@ -54,36 +58,64 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 		if err != nil {
 			return err
 		}
-		saveCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		stop := context.AfterFunc(run.ctx, cancel)
-		defer stop()
 		if err := w.instanceRepository.BeginQRPairingReceipt(saveCtx, id, owner, pending.jid, checkpoint,
 			func(reserveCtx context.Context) error { return devices.ReservePairing(reserveCtx, attempt) }); err != nil {
 			return err
 		}
-		var rejected error
-		err = w.instanceRepository.ResolveQRPairingReservation(saveCtx, id, owner, pending.jid, pending.attemptID,
-			func(writeCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
-				expected, err := pairingAttempt(device.GetJID(), current)
-				if err != nil || current.Phase != instance_model.QRPairingWriting || expected != attempt {
-					return false, instance_repository.ErrQRPairingCredentialUncertain
-				}
-				err = devices.SavePairing(writeCtx, attempt, device)
-				if errors.Is(err, qrauth.ErrPairingRolledBack) {
-					if abandonErr := devices.AbandonPairing(writeCtx, attempt); abandonErr != nil {
-						return false, errors.Join(err, abandonErr)
+		resolve := func(resolveCtx context.Context, write func(context.Context) (bool, error)) error {
+			return w.instanceRepository.ResolveQRPairingReservation(resolveCtx, id, owner, pending.jid, pending.attemptID,
+				func(writeCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
+					expected, err := pairingAttempt(device.GetJID(), current)
+					if err != nil || current.Phase != instance_model.QRPairingWriting || expected != attempt {
+						return false, instance_repository.ErrQRPairingCredentialUncertain
 					}
-					rejected = err
-					return false, instance_repository.ErrQRPairingAbandoned
-				}
-				return err == nil, err
-			})
-		if rejected != nil {
-			return errors.Join(rejected, err)
+					return write(writeCtx)
+				})
 		}
-		saved = err == nil
+		err = resolve(saveCtx, func(writeCtx context.Context) (bool, error) {
+			err := devices.SavePairing(writeCtx, attempt, device)
+			return err == nil, err
+		})
+		if errors.Is(err, qrauth.ErrPairingRolledBack) {
+			// The write transaction has ended. Take fresh instance and
+			// authorization locks so cancellation cannot interrupt cleanup.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			cleanupErr := resolve(cleanupCtx, func(writeCtx context.Context) (bool, error) {
+				if err := devices.AbandonPairing(writeCtx, attempt); err != nil {
+					return false, err
+				}
+				return false, instance_repository.ErrQRPairingAbandoned
+			})
+			return errors.Join(err, cleanupErr)
+		}
+		if err == nil {
+			verified = &attempt
+		}
 		return err
+	}
+}
+
+func (w *whatsmeowService) updateReceiptDevice(ctx context.Context, devices *qrauth.DeviceStore, proof qrauth.PairingAttempt, device *store.Device) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return w.instanceRepository.WithQRAuthStore(ctx, proof.StoreID, proof.Generation, func() error {
+		return devices.UpdatePairedDevice(ctx, proof, device)
+	})
+}
+
+func (w *whatsmeowService) guardRecoveredDeviceSave(run *clientRun, devices *qrauth.DeviceStore, proof qrauth.PairingAttempt) func(context.Context, *store.Device) error {
+	return func(ctx context.Context, device *store.Device) error {
+		run.pairingWrite.Lock()
+		defer run.pairingWrite.Unlock()
+		if err := run.ctx.Err(); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(run.ctx, cancel)
+		defer stop()
+		return w.updateReceiptDevice(ctx, devices, proof, device)
 	}
 }
 

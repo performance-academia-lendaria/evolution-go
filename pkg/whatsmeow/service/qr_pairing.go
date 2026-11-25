@@ -29,16 +29,17 @@ type pendingQRPairing struct {
 	attemptID string
 }
 
-func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceRepository, instance *instance_model.Instance, owner string, devices qrPairingDeviceStore) (*store.Device, error) {
+func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceRepository, instance *instance_model.Instance, owner string, devices qrPairingDeviceStore) (*store.Device, *qrauth.PairingAttempt, error) {
 	if instance.ClientName != owner {
-		return nil, gorm.ErrRecordNotFound
+		return nil, nil, gorm.ErrRecordNotFound
 	}
 	jid, err := types.ParseJID(*instance.PendingPairingJID)
 	if err != nil || jid.User == "" || jid.Device == 0 {
-		return nil, errors.New("invalid pending companion device")
+		return nil, nil, errors.New("invalid pending companion device")
 	}
 	if checkpoint := instance.PendingPairingCheckpoint; checkpoint != nil {
 		var device *store.Device
+		var proof *qrauth.PairingAttempt
 		err := repo.ResolveQRPairingReservation(ctx, instance.Id, owner, jid.String(), checkpoint.AttemptID,
 			func(checkCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
 				if current.HasQRAuthProof() {
@@ -54,6 +55,9 @@ func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceR
 					if errors.Is(err, qrauth.ErrPairingAbandoned) {
 						return false, instance_repository.ErrQRPairingAbandoned
 					}
+					if err == nil && device != nil {
+						proof = &attempt
+					}
 					return device != nil, err
 				}
 				var err error
@@ -65,19 +69,19 @@ func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceR
 				return device != nil, err
 			})
 		if errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) || errors.Is(err, qrauth.ErrPairingProof) {
-			return nil, ErrQRPairingPending
+			return nil, nil, ErrQRPairingPending
 		}
-		return device, err
+		return device, proof, err
 	}
 	device, err := devices.GetDevice(ctx, jid)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if device == nil {
 		// The original worker may already have contacted WhatsApp.
-		return nil, ErrQRPairingPending
+		return nil, nil, ErrQRPairingPending
 	}
-	return device, nil
+	return device, nil, nil
 }
 
 func (w *whatsmeowService) reserveQRPairing(run *clientRun, id, owner, staleJID string, jid types.JID) bool {

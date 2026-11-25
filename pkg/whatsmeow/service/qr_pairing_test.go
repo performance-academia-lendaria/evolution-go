@@ -150,7 +150,7 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	if err := devices.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, devices); recovered != nil || err == nil {
+	if recovered, _, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, devices); recovered != nil || err == nil {
 		t.Fatal("unavailable storage looked like a known device state")
 	}
 
@@ -164,7 +164,7 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer empty.Close()
-	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, empty); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
+	if recovered, _, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, empty); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
 		t.Fatalf("an empty replacement store erased an authorized pairing: %v", err)
 	}
 	wrongDevice := empty.NewDevice()
@@ -172,13 +172,13 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	if err := wrongDevice.Save(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, empty); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
+	if recovered, _, err := loadQRPairingDevice(ctx, repo, &instance, cfg.ClientName, empty); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
 		t.Fatalf("a credential of the same JID but from a different attempt was recovered: %v", err)
 	}
-	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, "foreign-host", reopened); recovered != nil || !errors.Is(err, gorm.ErrRecordNotFound) {
+	if recovered, _, err := loadQRPairingDevice(ctx, repo, &instance, "foreign-host", reopened); recovered != nil || !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("foreign host recovered a device: %v", err)
 	}
-	recovered, err := loadQRPairingDevice(ctx, repo, &staleSnapshot, cfg.ClientName, reopened)
+	recovered, _, err := loadQRPairingDevice(ctx, repo, &staleSnapshot, cfg.ClientName, reopened)
 	if err != nil || recovered.GetJID() != jid {
 		t.Fatalf("restart did not load the original device: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestQRPairingReleasesAReservedAttemptWithoutTouchingTheAuthStore(t *testing
 	if run.pairingCommit.Load() || repo.reserved == nil {
 		t.Fatal("the SDK error should allow recovery to check the abandoned reservation")
 	}
-	if recovered, err := loadQRPairingDevice(ctx, repo, &instance, instance.ClientName, nil); recovered != nil || err != nil || repo.reserved != nil {
+	if recovered, _, err := loadQRPairingDevice(ctx, repo, &instance, instance.ClientName, nil); recovered != nil || err != nil || repo.reserved != nil {
 		t.Fatalf("an unstarted reservation did not release without an auth-store lookup: %v", err)
 	}
 }

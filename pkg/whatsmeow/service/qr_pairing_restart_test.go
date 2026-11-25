@@ -123,7 +123,7 @@ func TestQRPairingRecoversAcrossProcessDeath(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer auth.Close()
-			device, err := loadQRPairingDevice(ctx, repo, instance, host, auth)
+			device, _, err := loadQRPairingDevice(ctx, repo, instance, host, auth)
 			if scenario.mode == "write-started" {
 				current, loadErr := repo.GetInstanceByID(id)
 				if device != nil || !errors.Is(err, ErrQRPairingPending) || loadErr != nil ||
@@ -153,7 +153,7 @@ func TestQRPairingRecoversAcrossProcessDeath(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer replacement.Close()
-			if device, err := loadQRPairingDevice(ctx, repo, current, host, replacement); device != nil || !errors.Is(err, ErrQRPairingPending) {
+			if device, _, err := loadQRPairingDevice(ctx, repo, current, host, replacement); device != nil || !errors.Is(err, ErrQRPairingPending) {
 				t.Fatalf("an empty replacement store was treated as a confirmed result: %v", err)
 			}
 		})

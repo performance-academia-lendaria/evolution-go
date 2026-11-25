@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -166,7 +167,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if err := db.Model(&instance_model.QRAuthStoreBinding{}).Where("store_id = ?", identity.StoreID).Update("status", "blocked").Error; err != nil {
 		t.Fatal(err)
 	}
-	if device, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); device != nil || !errors.Is(err, ErrQRPairingPending) {
+	if device, _, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); device != nil || !errors.Is(err, ErrQRPairingPending) {
 		t.Fatalf("recovery ignored a revoked authorization: %v", err)
 	}
 	if err := db.Model(&instance_model.QRAuthStoreBinding{}).Where("store_id = ?", identity.StoreID).Update("status", "active").Error; err != nil {
@@ -175,14 +176,14 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = $1", uuid.New()); err != nil {
 		t.Fatal(err)
 	}
-	if device, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); device != nil || !errors.Is(err, ErrQRPairingPending) {
+	if device, _, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); device != nil || !errors.Is(err, ErrQRPairingPending) {
 		t.Fatalf("recovery used a different store generation: %v", err)
 	}
 	if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = $1", identity.Generation); err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices)
-	if err != nil || qrauth.Fingerprint(recovered) != cp.CredentialFingerprint {
+	recovered, proof, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices)
+	if err != nil || proof == nil || qrauth.Fingerprint(recovered) != cp.CredentialFingerprint {
 		t.Fatalf("recovery did not return the original SDK credential with its receipt: %v", err)
 	}
 	jid := *instance.PendingPairingJID
@@ -214,6 +215,11 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
 		t.Fatalf("startup did not recover the exact promoted device: %v", err)
 	}
+	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
+	recovered.Container = confirmedLogoutStore{
+		DeviceContainer: devices, putDevice: service.guardRecoveredDeviceSave(run, devices, *proof),
+	}
+	checkPairedReceiptSave(t, ctx, db, raw, recovered, identity)
 	if _, _, err := repo.Delete(ctx, promoted); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
 		t.Fatalf("legacy DELETE did not preserve the protected credential: %v", err)
 	}
@@ -248,7 +254,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 				pending.PendingPairingCheckpoint.Phase != instance_model.QRPairingWriting {
 				t.Fatalf("expected a durable writing checkpoint: %v", err)
 			}
-			if recovered, err := loadQRPairingDevice(ctx, repo, pending, receiptTestOwner, devices); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
+			if recovered, _, err := loadQRPairingDevice(ctx, repo, pending, receiptTestOwner, devices); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
 				t.Fatalf("recovery cleared uncertainty without an external store continuity proof: %v", err)
 			}
 			t.Log("preserved the pending instance because the same reserved receipt can be observed after a restore")
@@ -262,6 +268,99 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 				WHEN NEW.status = 'committed' BEGIN SELECT RAISE(FAIL, 'fixture prohibits the receipt commit'); END`, true)
 		})
 	}
+	t.Run("subsequent SDK save and canceled write", func(t *testing.T) {
+		one := func() (*whatsmeowService, *clientRun, *store.Device, string) {
+			id := uuid.NewString()
+			if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: receiptTestOwner}); err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: dir, QRPairingReceipts: true}
+			service := &whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
+			run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
+			jid := types.JID{User: strings.ReplaceAll(id, "-", ""), Device: 44, Server: types.DefaultUserServer}
+			if !service.reserveQRPairing(run, id, receiptTestOwner, "", jid) {
+				t.Fatal("could not reserve the synthetic pairing")
+			}
+			device := devices.NewDevice()
+			device.ID = &jid
+			device.Account = &waAdv.ADVSignedDeviceIdentity{
+				Details: []byte{1}, AccountSignature: make([]byte, 64),
+				AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
+			}
+			return service, run, device, id
+		}
+		service, run, device, id := one()
+		device.Container = confirmedLogoutStore{
+			DeviceContainer: devices, putDevice: service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity),
+		}
+		if err := device.Save(ctx); err != nil {
+			t.Fatal(err)
+		}
+		checkPairedReceiptSave(t, ctx, db, raw, device, identity)
+
+		service, run, device, id = one()
+		saveCtx, cancelSave := context.WithCancel(ctx)
+		defer cancelSave()
+		service.instanceRepository = &cancelReceiptWriteRepository{InstanceRepository: repo, cancelWrite: cancelSave}
+		attemptID := uuid.MustParse(run.pendingPairing.Load().attemptID)
+		err := service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(saveCtx, device)
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, qrauth.ErrPairingRolledBack) {
+			t.Fatalf("expected cancellation of a write before commit: %v", err)
+		}
+		pending, err := repo.GetInstanceByID(id)
+		if err != nil || pending.PendingPairingJID != nil || pending.PendingPairingCheckpoint != nil {
+			t.Fatalf("cancellation left a rolled-back QR pending: %v", err)
+		}
+		var status string
+		if err := raw.QueryRowContext(ctx, "SELECT status FROM qr_auth_pairing_attempts WHERE attempt_id = $1", attemptID).Scan(&status); err != nil || status != "abandoned" {
+			t.Fatalf("cancellation left auth reservation in %q: %v", status, err)
+		}
+	})
+}
+
+func checkPairedReceiptSave(t *testing.T, ctx context.Context, db *gorm.DB, raw *sql.DB, device *store.Device, identity qrauth.Identity) {
+	t.Helper()
+	device.PushName = "Synthetic metadata update"
+	if err := device.Save(ctx); err != nil {
+		t.Fatalf("metadata update on the authorized credential failed: %v", err)
+	}
+	binding := db.WithContext(ctx).Model(&instance_model.QRAuthStoreBinding{}).Where("store_id = ?", identity.StoreID)
+	if err := binding.Update("status", "blocked").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Save(ctx); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
+		t.Fatalf("metadata update ignored the revoked authorization: %v", err)
+	}
+	if err := binding.Update("status", "active").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = $1", uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Save(ctx); !errors.Is(err, qrauth.ErrPairingProof) {
+		t.Fatalf("metadata update accepted another auth generation: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = $1", identity.Generation); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type cancelReceiptWriteRepository struct {
+	instance_repository.InstanceRepository
+	cancelWrite context.CancelFunc
+}
+
+func (r *cancelReceiptWriteRepository) ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attempt string,
+	check func(context.Context, instance_model.QRPairingCheckpoint) (bool, error),
+) error {
+	return r.InstanceRepository.ResolveQRPairingReservation(ctx, id, owner, jid, attempt,
+		func(txCtx context.Context, checkpoint instance_model.QRPairingCheckpoint) (bool, error) {
+			if r.cancelWrite != nil {
+				r.cancelWrite()
+				r.cancelWrite = nil
+			}
+			return check(txCtx, checkpoint)
+		})
 }
 
 func checkReceiptFailureReleasesPairing(t *testing.T, ctx context.Context, raw *sql.DB, devices *qrauth.DeviceStore, repo instance_repository.InstanceRepository, identity qrauth.Identity, dir, trigger string, expectAbandoned bool) {
@@ -300,7 +399,7 @@ func checkReceiptFailureReleasesPairing(t *testing.T, ctx context.Context, raw *
 		if instance.PendingPairingCheckpoint == nil || instance.PendingPairingCheckpoint.Phase != instance_model.QRPairingReserved {
 			t.Fatal("failed auth reservation published a writing phase")
 		}
-		if recovered, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); recovered != nil || err != nil {
+		if recovered, _, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); recovered != nil || err != nil {
 			t.Fatalf("pre-write reservation was not safely released on restart: %v", err)
 		}
 		instance, err = repo.GetInstanceByID(id)

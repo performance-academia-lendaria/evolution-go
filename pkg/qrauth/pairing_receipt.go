@@ -156,11 +156,53 @@ func (s *DeviceStore) AbandonPairing(ctx context.Context, attempt PairingAttempt
 	})
 }
 
+// UpdatePairedDevice allows SDK metadata updates only while the original
+// credential still exists in the authorized generation.
+func (s *DeviceStore) UpdatePairedDevice(ctx context.Context, proof PairingAttempt, device *store.Device) error {
+	if proof.JID.Device == 0 || proof.Fingerprint == "" || device == nil ||
+		device.GetJID() != proof.JID || Fingerprint(device) != proof.Fingerprint {
+		return ErrPairingProof
+	}
+	return s.doPairingWriteTxn(ctx, func(txCtx context.Context) error {
+		if s.db.Dialect == dbutil.SQLite {
+			if _, err := s.db.Exec(txCtx, "UPDATE qr_auth_store_identity SET generation = generation WHERE singleton = 1"); err != nil {
+				return err
+			}
+		} else if err := s.lockPairingJID(txCtx, proof.JID); err != nil {
+			return err
+		}
+		if err := s.verifyIdentity(txCtx, proof.Identity); err != nil {
+			return err
+		}
+		if s.db.Dialect == dbutil.Postgres {
+			// Keep even older writers that don't take the advisory lock
+			// from deleting the row between verification and the SDK update.
+			var present int
+			err := s.db.QueryRow(txCtx, "SELECT 1 FROM whatsmeow_device WHERE jid = $1 FOR UPDATE", proof.JID.String()).Scan(&present)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrPairingProof
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := s.matchingDevice(txCtx, proof); err != nil {
+			return err
+		}
+		return s.Container.PutDevice(txCtx, device)
+	})
+}
+
+func (s *DeviceStore) lockPairingJID(ctx context.Context, jid types.JID) error {
+	_, err := s.db.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 1852031))", jid.String())
+	return err
+}
+
 func (s *DeviceStore) writeAttempt(ctx context.Context, attempt PairingAttempt, reserve bool, process func(context.Context, string) error) error {
 	return s.doPairingWriteTxn(ctx, func(txCtx context.Context) error {
 		if s.db.Dialect == dbutil.Postgres {
 			// Serialize first saves for a companion, including across processes.
-			if _, err := s.db.Exec(txCtx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 1852031))", attempt.JID.String()); err != nil {
+			if err := s.lockPairingJID(txCtx, attempt.JID); err != nil {
 				return err
 			}
 			if err := s.verifyIdentity(txCtx, attempt.Identity); err != nil {
