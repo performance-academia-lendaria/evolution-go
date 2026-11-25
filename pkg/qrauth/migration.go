@@ -55,11 +55,17 @@ var postgresHistorySchema string
 //go:embed history_sqlite.sql
 var sqliteHistorySchema string
 
+//go:embed history_revocation_postgres.sql
+var postgresHistoryRevocationSchema string
+
+//go:embed history_revocation_sqlite.sql
+var sqliteHistoryRevocationSchema string
+
 // Migrate installs the proof tables without attaching an identity to the store.
 func Migrate(ctx context.Context, db *sql.DB, driver string) error {
 	switch driver {
 	case "postgres":
-		return MigratePostgres(ctx, db, postgresSchema+"\n"+postgresHistorySchema)
+		return MigratePostgres(ctx, db, postgresSchema+"\n"+postgresHistorySchema+"\n"+postgresHistoryRevocationSchema)
 	case "sqlite":
 		return migrateSQLite(ctx, db)
 	default:
@@ -78,6 +84,9 @@ func migrateSQLite(ctx context.Context, db *sql.DB) error {
 	}
 	if _, err := tx.ExecContext(ctx, sqliteHistorySchema); err != nil {
 		return fmt.Errorf("install QR history notifications: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, sqliteHistoryRevocationSchema); err != nil {
+		return fmt.Errorf("install QR history revocation outbox: %w", err)
 	}
 	return tx.Commit()
 }

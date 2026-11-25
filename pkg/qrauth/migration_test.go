@@ -292,14 +292,15 @@ func openTestSQLite(t *testing.T) *sql.DB {
 
 func assertEmptyAuthSchema(t *testing.T, db *sql.DB) {
 	t.Helper()
-	var identities, attempts int
+	var identities, attempts, revocations int
 	if err := db.QueryRowContext(t.Context(), `SELECT
 		(SELECT COUNT(*) FROM qr_auth_store_identity),
-		(SELECT COUNT(*) FROM qr_auth_pairing_attempts)`).Scan(&identities, &attempts); err != nil {
+		(SELECT COUNT(*) FROM qr_auth_pairing_attempts),
+		(SELECT COUNT(*) FROM qr_auth_history_revocation_outbox)`).Scan(&identities, &attempts, &revocations); err != nil {
 		t.Fatal(err)
 	}
-	if identities != 0 || attempts != 0 {
-		t.Fatal("migration seeded identity or a pairing receipt")
+	if identities != 0 || attempts != 0 || revocations != 0 {
+		t.Fatal("migration seeded identity, a pairing receipt, or a revocation")
 	}
 }
 
@@ -307,6 +308,18 @@ func testAuthUpgrade(t *testing.T, db *sql.DB, driver string) {
 	t.Helper()
 	container := upgradeTestAuthStore(t, db, driver)
 	device := saveTestDevice(t, container)
+	historySchema := sqliteHistorySchema
+	if driver == "postgres" {
+		historySchema = postgresHistorySchema
+	}
+	if _, err := db.ExecContext(t.Context(), historySchema); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("queued before the migration")
+	if _, err := db.ExecContext(t.Context(), insertHistory+" VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+		uuid.New(), uuid.New(), uuid.New(), device.GetJID().String(), Fingerprint(device), "fixture", make([]byte, 32), payload, 0); err != nil {
+		t.Fatal(err)
+	}
 	results := make(chan error, 2)
 	for range 2 {
 		go func() { results <- Migrate(t.Context(), db, driver) }()
@@ -319,6 +332,10 @@ func testAuthUpgrade(t *testing.T, db *sql.DB, driver string) {
 	assertEmptyAuthSchema(t, db)
 	assertAuthConstraints(t, db)
 	assertSavedDevice(t, container, device)
+	var saved []byte
+	if err := db.QueryRowContext(t.Context(), "SELECT payload FROM qr_auth_history_notifications WHERE message_id = 'fixture'").Scan(&saved); err != nil || !bytes.Equal(saved, payload) {
+		t.Fatalf("migration modified the queued fixture: %v", err)
+	}
 }
 
 func upgradeTestAuthStore(t *testing.T, db *sql.DB, driver string) *sqlstore.Container {
