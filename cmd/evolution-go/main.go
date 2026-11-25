@@ -380,7 +380,7 @@ func installQRInstanceSchema(ctx context.Context, dsn string) error {
 	}
 	connection := stdlib.OpenDB(*target)
 	defer connection.Close()
-	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema)
+	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema)
 }
 
 func initAuthDB(config *config.Config) (*sql.DB, string, error) {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -42,7 +43,7 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertQRMigrationRejectsFallbackSchema(t, target, db)
-	if err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema); err != nil {
+	if err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema); err != nil {
 		t.Fatal(err)
 	}
 	// Use the previous physical layout of the instance table in this fixture.
@@ -54,7 +55,7 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 		DROP COLUMN qr_lease_owner, DROP COLUMN qr_lease_generation, DROP COLUMN qr_lease_expires_at`).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec("DROP TABLE qr_auth_store_bindings, qr_device_unlink_jobs").Error; err != nil {
+	if err := db.Exec("DROP TABLE qr_auth_store_bindings, qr_device_unlink_jobs, qr_history_revocations").Error; err != nil {
 		t.Fatal(err)
 	}
 	id := uuid.NewString()
@@ -75,17 +76,24 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	if err := migrate(db); err != nil {
 		t.Fatal(err)
 	}
-	if db.Migrator().HasColumn("instances", "qr_lease_generation") {
+	if db.Migrator().HasColumn("instances", "qr_lease_generation") || db.Migrator().HasTable("qr_history_revocations") {
 		t.Fatal("ordinary startup changed the instance result shape before the explicit QR migration")
 	}
 	results := make(chan error, 2)
 	for range 2 {
-		go func() { results <- qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema) }()
+		go func() {
+			results <- qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema)
+		}()
 	}
 	for range 2 {
 		if err := <-results; err != nil {
 			t.Fatal(err)
 		}
+	}
+	var historyIndex bool
+	if err := db.Raw(`SELECT to_regclass('qr_history_revocations') IS NOT NULL
+		AND to_regclass('idx_qr_history_revocations_pending') IS NOT NULL`).Scan(&historyIndex).Error; err != nil || !historyIndex {
+		t.Fatalf("explicit QR migration did not install the revocation queue and due index: %v", err)
 	}
 	var column struct {
 		DataType   string
@@ -177,7 +185,7 @@ func assertQRMigrationRejectsFallbackSchema(t *testing.T, base *pgx.ConnConfig, 
 	target.RuntimeParams["search_path"] = emptySchema + "," + baseSchema
 	connection := stdlib.OpenDB(*target)
 	defer connection.Close()
-	if err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema); err == nil {
+	if err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema); err == nil {
 		t.Fatal("migration accepted an instances table from a fallback schema")
 	}
 	if db.Migrator().HasColumn("instances", "qr_lease_generation") {
