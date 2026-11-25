@@ -3,10 +3,14 @@ package nats_producer
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -133,16 +137,93 @@ func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
 }
 
 func TestLogoutKeepsTheFullDeadlineForOneServer(t *testing.T) {
+	for _, suffix := range []string{"", "/", ","} {
+		t.Run("endpoint"+suffix, func(t *testing.T) {
+			t.Parallel()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			legacy := connectLegacyPeerFixture(t, listener)
+			defer legacy.Close()
+			checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: listener}, &natsProducer{
+				url: listener.Addr().String() + suffix, conn: legacy,
+			})
+		})
+	}
+}
+
+func TestLogoutKeepsThePeerHandshakeAliveDuringFallback(t *testing.T) {
+	peer, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	legacy := connectLegacyPeerFixture(t, peer)
+	defer legacy.Close()
+	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: peer}, &natsProducer{
+		url: "nats://127.0.0.1:0", conn: legacy,
+	})
+}
+
+func TestLogoutKeepsTLSForTheSameEndpoint(t *testing.T) {
+	certificate := httptest.NewTLSServer(http.NotFoundHandler())
+	defer certificate.Close()
+	trust := x509.NewCertPool()
+	trust.AddCert(certificate.Certificate())
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	legacy := connectLegacyPeerFixture(t, listener)
-	defer legacy.Close()
-	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: listener}, &natsProducer{
-		url: listener.Addr().String(), conn: legacy,
-	})
+	encrypted := make(chan bool, 1)
+	go func() {
+		socket, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer socket.Close()
+		_ = socket.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(socket, "INFO {\"server_id\":\"fixture\",\"proto\":1,\"tls_available\":true}\r\n")
+		input := bufio.NewReader(socket)
+		firstByte, err := input.Peek(1)
+		if err != nil {
+			return
+		}
+		encrypted <- firstByte[0] == 0x16 // TLS handshake record.
+		stream := net.Conn(&pendingNATSInput{Conn: socket, reader: input})
+		if firstByte[0] == 0x16 {
+			stream = tls.Server(stream, certificate.TLS)
+		}
+		lines := bufio.NewScanner(stream)
+		for lines.Scan() {
+			if lines.Text() == "PING" {
+				_, _ = io.WriteString(stream, "PONG\r\n")
+			}
+		}
+	}()
+	endpoint := "nats://" + listener.Addr().String()
+	producer := &natsProducer{url: endpoint}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = producer.withBoundedConnection(ctx, endpoint, &tls.Config{RootCAs: trust}, func(*nats.Conn) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !<-encrypted {
+		t.Fatal("the replacement connection sent the NATS handshake in plaintext")
+	}
+}
+
+type pendingNATSInput struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (conn *pendingNATSInput) Read(out []byte) (int, error) {
+	return conn.reader.Read(out)
 }
 
 type slowNATSHandshakeListener struct{ net.Listener }

@@ -114,40 +114,106 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, p
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if peer == "" {
+		return withNATSConnection(ctx, p.url, nil, use)
+	}
+	if sameNATSDialTarget(p.url, peer) {
+		return withNATSConnection(ctx, peer, peerTLS, use)
+	}
+
+	// A discovered peer may be the only reachable broker. Give it a head
+	// start, then try the configured servers without shortening its deadline.
+	preferred, stopPreferred := startNATSConnection(ctx, peer, peerTLS)
+	defer stopPreferred()
+	delay := time.NewTimer(min(250*time.Millisecond, time.Until(deadline)/4))
+	defer delay.Stop()
+	configuredTLS := peerTLS.Clone()
+	if configuredTLS != nil {
+		// The NATS client selects the verification name for each configured
+		// server. The discovered peer's inherited name applies only to it.
+		configuredTLS.ServerName = ""
+	}
+	select {
+	case conn := <-preferred:
+		if conn != nil {
+			return useNATSConnection(ctx, conn, use)
+		}
+		return withNATSConnection(ctx, p.url, configuredTLS, use)
+	case <-delay.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	fallback, stopFallback := startNATSConnection(ctx, p.url, configuredTLS)
+	defer stopFallback()
+	for preferred != nil || fallback != nil {
+		select {
+		case conn := <-preferred:
+			if conn != nil {
+				stopFallback()
+				return useNATSConnection(ctx, conn, use)
+			}
+			preferred = nil
+		case conn := <-fallback:
+			if conn != nil {
+				stopPreferred()
+				return useNATSConnection(ctx, conn, use)
+			}
+			fallback = nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return natsConnectionError(ctx)
+}
+
+func startNATSConnection(ctx context.Context, endpoint string, tlsConfig *tls.Config) (<-chan *nats.Conn, context.CancelFunc) {
+	attempt, cancel := context.WithCancel(ctx)
+	ready := make(chan *nats.Conn)
+	go func() {
+		defer close(ready)
+		_ = withNATSConnection(attempt, endpoint, tlsConfig, func(conn *nats.Conn) error {
+			select {
+			case ready <- conn:
+				// Keep ownership of the socket until the caller finishes.
+				<-attempt.Done()
+			case <-attempt.Done():
+			}
+			return nil
+		})
+	}()
+	return ready, cancel
+}
+
+func withNATSConnection(ctx context.Context, endpoint string, tlsConfig *tls.Config, use func(*nats.Conn) error) error {
 	// A legacy Core connection can buffer payloads during reconnect, even
-	// after a request times out. Open one unbuffered connection per attempt.
+	// after a request times out. Open an unbuffered connection for this send.
 	// nats.Connect supplies the ordinary Core default for an empty URL.
+	deadline, _ := ctx.Deadline()
 	dialer := &historyNATSDialer{ctx: ctx}
 	defer dialer.close()
-	options := []nats.Option{nats.NoReconnect(), nats.ReconnectBufSize(0), nats.SkipHostLookup()}
-	var conn *nats.Conn
-	var err error
-	if peerBudget := time.Until(deadline) / 2; peer != "" && peerBudget > 0 && !sameNATSDialTarget(p.url, peer) {
-		connectCtx, cancelConnect := context.WithTimeout(ctx, peerBudget)
-		peerDialer := &historyNATSDialer{ctx: ctx, connectCtx: connectCtx}
-		defer peerDialer.close()
-		peerOptions := append(options, nats.Timeout(peerBudget), nats.SetCustomDialer(peerDialer))
-		if peerTLS != nil {
-			peerOptions = append(peerOptions, nats.Secure(peerTLS))
-		}
-		conn, err = nats.Connect(peer, peerOptions...)
-		peerDialer.endConnect()
-		if conn != nil && connectCtx.Err() != nil {
-			conn.Close()
-			conn = nil
-		}
-		cancelConnect()
+	options := []nats.Option{
+		nats.NoReconnect(), nats.ReconnectBufSize(0), nats.SkipHostLookup(),
+		nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(dialer),
 	}
-	if conn == nil && ctx.Err() == nil {
-		conn, err = nats.Connect(p.url, append(options, nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(dialer))...)
+	if tlsConfig != nil {
+		options = append(options, nats.Secure(tlsConfig))
 	}
-	if err := ctx.Err(); err != nil && conn == nil {
-		return err
-	}
+	conn, err := nats.Connect(endpoint, options...)
 	if err != nil {
-		return errors.New("NATS history connection failed")
+		return natsConnectionError(ctx)
 	}
 	defer conn.Close()
+	return useNATSConnection(ctx, conn, use)
+}
+
+func natsConnectionError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.New("NATS history connection failed")
+}
+
+func useNATSConnection(ctx context.Context, conn *nats.Conn, use func(*nats.Conn) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -155,17 +221,25 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, p
 }
 
 func sameNATSDialTarget(configured, peer string) bool {
-	configured = strings.TrimSpace(configured)
-	if strings.Contains(configured, ",") {
-		return false
+	// Match the SDK's treatment of trailing slashes and empty list entries.
+	var endpoint string
+	for _, entry := range strings.Split(configured, ",") {
+		entry = strings.TrimSuffix(strings.TrimSpace(entry), "/")
+		if entry == "" {
+			continue
+		}
+		if endpoint != "" {
+			return false
+		}
+		endpoint = entry
 	}
-	if configured == "" {
-		configured = nats.DefaultURL
+	if endpoint == "" {
+		endpoint = nats.DefaultURL
 	}
-	if !strings.Contains(configured, "://") {
-		configured = "nats://" + configured
+	if !strings.Contains(endpoint, "://") {
+		endpoint = "nats://" + endpoint
 	}
-	first, firstErr := url.Parse(configured)
+	first, firstErr := url.Parse(endpoint)
 	second, secondErr := url.Parse(peer)
 	return firstErr == nil && secondErr == nil && first.Scheme == second.Scheme &&
 		strings.EqualFold(first.Hostname(), second.Hostname()) && natsPort(first) == natsPort(second) &&
@@ -187,37 +261,22 @@ func natsPort(target *url.URL) string {
 }
 
 type historyNATSDialer struct {
-	ctx         context.Context
-	connectCtx  context.Context
-	connectStop []func() bool
-	cleanup     []func()
+	ctx     context.Context
+	cleanup []func()
 }
 
 func (d *historyNATSDialer) Dial(network, address string) (net.Conn, error) {
-	ctx := d.ctx
-	if d.connectCtx != nil {
-		ctx = d.connectCtx
-	}
 	dialer := net.Dialer{}
-	conn, err := dialer.DialContext(ctx, network, address)
+	conn, err := dialer.DialContext(d.ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
 	stop := context.AfterFunc(d.ctx, func() { _ = conn.Close() })
-	if d.connectCtx != nil {
-		d.connectStop = append(d.connectStop, context.AfterFunc(d.connectCtx, func() { _ = conn.Close() }))
-	}
 	d.cleanup = append(d.cleanup, func() {
 		stop()
 		_ = conn.Close()
 	})
 	return conn, nil
-}
-
-func (d *historyNATSDialer) endConnect() {
-	for _, stop := range d.connectStop {
-		stop()
-	}
 }
 
 func (d *historyNATSDialer) close() {
