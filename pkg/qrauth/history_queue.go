@@ -235,8 +235,11 @@ func (s *DeviceStore) deleteDevice(ctx context.Context, device *store.Device, wi
 	if jid.IsEmpty() || fingerprint == "" || device.NoiseKey.Priv == nil {
 		return ErrPairingProof
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+	}
 	// The legacy delete is a single atomic statement. A socket shutdown
 	// after its successful execution cannot roll back an open transaction.
 	if !withHistory {

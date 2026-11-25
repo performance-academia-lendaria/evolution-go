@@ -209,6 +209,40 @@ func testHistoryRuntimePermissions(t *testing.T, raw *sql.DB, devices *qrauth.De
 	}
 }
 
+func testLegacyUnlinkUsesCallerDeadline(t *testing.T, raw *sql.DB, devices *qrauth.DeviceStore, device *store.Device) {
+	t.Helper()
+	ctx := t.Context()
+	writer, err := raw.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.ExecContext(ctx, "SELECT 1 FROM whatsmeow_device WHERE jid = $1 FOR UPDATE", device.GetJID().String()); err != nil {
+		t.Fatal(err)
+	}
+	worker, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- devices.DeleteDevice(worker, device) }()
+	select {
+	case err := <-done:
+		t.Fatalf("background unlink discarded the caller's deadline: %v", err)
+	case <-time.After(2200 * time.Millisecond):
+	}
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := devices.GetDevice(ctx, device.GetJID()); err != nil || saved != nil {
+		t.Fatalf("the background unlink did not delete the credential: %v", err)
+	}
+	if err := device.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 	if dialect := os.Getenv("EVOLUTION_QR_HISTORY_CHILD"); dialect != "" {
 		_, devices, _ := openReceiptFixtureStore(t, dialect, os.Getenv("EVOLUTION_QR_HISTORY_DIR"), os.Getenv("EVOLUTION_QR_HISTORY_SCHEMA"), false)
@@ -268,6 +302,7 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			}
 			if dialect == "postgres" {
 				testHistoryRuntimePermissions(t, raw, devices, device, schema)
+				testLegacyUnlinkUsesCallerDeadline(t, raw, devices, device)
 			} else {
 				retryWithSQLiteWriter(t, ctx, raw, func() error { return devices.DeleteDevice(ctx, device) })
 				if err := device.Save(ctx); err != nil {
