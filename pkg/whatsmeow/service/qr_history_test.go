@@ -410,14 +410,6 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			// The enqueue and transition clocks are millisecond precision.
 			time.Sleep(2 * time.Millisecond)
 			job := claim()
-			if err := queue.Reschedule(ctx, job, time.UnixMilli(0)); err != nil {
-				t.Fatal(err)
-			}
-			reclaimed := claim()
-			if reclaimed.MessageID != job.MessageID || reclaimed.Failures != job.Failures {
-				t.Fatal("capacity retry used a failure budget or lost the retained job")
-			}
-			job = reclaimed
 			if err := client.processReceiptHistory(ctx, socket, job); err == nil || requests.Load() != 0 {
 				t.Fatal("history was delivered despite a media download error")
 			}
@@ -534,5 +526,83 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			}
 			t.Logf("recovered %d notifications acknowledged before process exit and handled media, webhook and receipt retries", total)
 		})
+	}
+}
+
+func TestQRHistoryTransportContinuesWhilePublicationWaits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	raw, devices, _ := openReceiptFixtureStore(t, "sqlite", t.TempDir(), "", true)
+	if err := qrauth.Migrate(ctx, raw, "sqlite"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", uuid.New(), uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	jid, _ := types.ParseJID(historyFixtureJID)
+	device := devices.NewDevice()
+	device.ID = &jid
+	saveHistoryTestDevice(t, device)
+	id := uuid.New()
+	client := historyFixtureClient(t, devices, id, "")
+	queue := client.run.receiptSession.history
+	if !client.handleReceiptEvent(receiptHistoryMessage(t, "ready")) {
+		t.Fatal("could not prepare the history notification")
+	}
+	item, _, err := queue.ClaimTransport(ctx, time.Now(), time.Minute)
+	if err != nil || item == nil {
+		t.Fatalf("could not claim the notification for download: %v", err)
+	}
+	if err := queue.SaveDownloaded(ctx, item, []byte("cached payload")); err != nil {
+		t.Fatal(err)
+	}
+	if !client.handleReceiptEvent(receiptHistoryMessage(t, "download")) {
+		t.Fatal("could not queue independent transport work")
+	}
+	w := client.service.(*whatsmeowService)
+	var releases []func()
+	for range historyDeliveryLimit {
+		release, err := w.reserveHistoryDelivery(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		releases = append(releases, release)
+	}
+	defer func() {
+		for _, release := range releases[1:] {
+			release()
+		}
+	}()
+
+	type publicationResult struct {
+		job *qrauth.HistoryJob
+		err error
+	}
+	publication := make(chan publicationResult, 1)
+	go func() {
+		job, _, release, err := client.claimHistoryPublication(ctx)
+		if release != nil {
+			release()
+		}
+		publication <- publicationResult{job, err}
+	}()
+
+	transport, _, _, err := client.claimHistoryTransport(ctx)
+	if err != nil || transport == nil || transport.MessageID != "download" {
+		t.Fatalf("waiting publication delayed another download: %v", err)
+	}
+	var unclaimed bool
+	if err := raw.QueryRowContext(ctx, "SELECT claim_id IS NULL FROM qr_auth_history_notifications WHERE instance_id = $1 AND message_id = 'ready'", id).Scan(&unclaimed); err != nil || !unclaimed {
+		t.Fatalf("the job was claimed before delivery capacity was available: %v", err)
+	}
+	select {
+	case result := <-publication:
+		t.Fatalf("publication skipped waiting for capacity: %v", result.err)
+	default:
+	}
+	releases[0]()
+	result := <-publication
+	if result.err != nil || result.job == nil || result.job.MessageID != "ready" || string(result.job.Payload) != "cached payload" {
+		t.Fatalf("the admitted publisher did not load the cached job: %v", result.err)
 	}
 }

@@ -189,32 +189,64 @@ func (q *HistoryQueue) enqueue(ctx context.Context, messageID string, payload []
 
 // Claim releases the database transaction before any media or publisher I/O.
 // The stored retry time also acts as the claim deadline after process death.
-func (q *HistoryQueue) Claim(ctx context.Context, now time.Time, lease time.Duration) (job *HistoryJob, due time.Time, err error) {
-	err = q.withCredential(ctx, func(tx context.Context) error {
-		db := q.devices.db
-		var deadline int64
-		item := HistoryJob{}
-		err := db.QueryRow(tx, `SELECT message_id, retry_at FROM qr_auth_history_notifications WHERE `+
-			historyScopeSQL+` AND state <> 'complete' ORDER BY retry_at, message_id LIMIT 1`, q.args()...).Scan(&item.MessageID, &deadline)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
+func (q *HistoryQueue) Claim(ctx context.Context, now time.Time, lease time.Duration) (*HistoryJob, time.Time, error) {
+	return q.claim(ctx, now, lease, " AND state <> 'complete'")
+}
+
+func (q *HistoryQueue) ClaimTransport(ctx context.Context, now time.Time, lease time.Duration) (*HistoryJob, time.Time, error) {
+	return q.claim(ctx, now, lease, " AND state IN ('pending', 'receipt_pending')")
+}
+
+func (q *HistoryQueue) ClaimReady(ctx context.Context, now time.Time, lease time.Duration) (*HistoryJob, time.Time, error) {
+	return q.claim(ctx, now, lease, " AND state = 'ready'")
+}
+
+// ReadyAt reads metadata only. The publisher waits for capacity before it
+// claims the job and loads the cached history chunk.
+func (q *HistoryQueue) ReadyAt(ctx context.Context) (time.Time, error) {
+	var retryAt sql.NullInt64
+	err := q.devices.retryAuthWrite(ctx, func() error {
+		retryAt = sql.NullInt64{}
+		return q.withCredential(ctx, func(tx context.Context) error {
+			return q.devices.db.QueryRow(tx, "SELECT MIN(retry_at) FROM qr_auth_history_notifications WHERE "+
+				historyScopeSQL+" AND state = 'ready'", q.args()...).Scan(&retryAt)
+		})
+	})
+	if err != nil || !retryAt.Valid {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(retryAt.Int64), nil
+}
+
+func (q *HistoryQueue) claim(ctx context.Context, now time.Time, lease time.Duration, filter string) (job *HistoryJob, due time.Time, err error) {
+	err = q.devices.retryAuthWrite(ctx, func() error {
+		job, due = nil, time.Time{}
+		return q.withCredential(ctx, func(tx context.Context) error {
+			db := q.devices.db
+			var deadline int64
+			item := HistoryJob{}
+			err := db.QueryRow(tx, `SELECT message_id, retry_at FROM qr_auth_history_notifications WHERE `+
+				historyScopeSQL+filter+` ORDER BY retry_at, message_id LIMIT 1`, q.args()...).Scan(&item.MessageID, &deadline)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if deadline > now.UnixMilli() {
+				due = time.UnixMilli(deadline)
+				return nil
+			}
+			item.claimID = uuid.New()
+			err = db.QueryRow(tx, `UPDATE qr_auth_history_notifications SET claim_id = $7, retry_at = $8 WHERE `+
+				historyJobSQL+filter+` AND retry_at <= $9 RETURNING payload, failures, state, confirmed_destinations`,
+				q.args(item.MessageID, item.claimID, now.Add(lease).UnixMilli(), now.UnixMilli())...).
+				Scan(&item.Payload, &item.Failures, &item.State, &item.ConfirmedDestinations)
+			if err == nil {
+				job = &item
+			}
 			return err
-		}
-		if deadline > now.UnixMilli() {
-			due = time.UnixMilli(deadline)
-			return nil
-		}
-		item.claimID = uuid.New()
-		err = db.QueryRow(tx, `UPDATE qr_auth_history_notifications SET claim_id = $7, retry_at = $8 WHERE `+
-			historyJobSQL+` AND state <> 'complete' AND retry_at <= $9 RETURNING payload, failures, state, confirmed_destinations`,
-			q.args(item.MessageID, item.claimID, now.Add(lease).UnixMilli(), now.UnixMilli())...).
-			Scan(&item.Payload, &item.Failures, &item.State, &item.ConfirmedDestinations)
-		if err == nil {
-			job = &item
-		}
-		return err
+		})
 	})
 	if err != nil {
 		return nil, time.Time{}, err
@@ -329,10 +361,6 @@ func (q *HistoryQueue) CheckClaim(ctx context.Context, job *HistoryJob) error {
 		}
 		return err
 	})
-}
-
-func (q *HistoryQueue) Reschedule(ctx context.Context, job *HistoryJob, at time.Time) error {
-	return q.updateClaim(ctx, job, "retry_at = $9, claim_id = NULL", "", at.UnixMilli())
 }
 
 func (q *HistoryQueue) Retry(ctx context.Context, job *HistoryJob, at time.Time) error {

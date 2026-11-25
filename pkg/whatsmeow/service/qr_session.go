@@ -16,16 +16,17 @@ import (
 const pendingSessionEvents = 128
 
 type receiptSession struct {
-	ready          chan struct{}
-	restored       *qrauth.PairingAttempt
-	authIdentity   qrauth.Identity
-	historyProof   qrauth.PairingAttempt
-	history        *qrauth.HistoryQueue
-	historyWake    chan struct{}
-	historyRevoked atomic.Bool
-	mu             sync.Mutex
-	opening        bool
-	events         []any
+	ready            chan struct{}
+	restored         *qrauth.PairingAttempt
+	authIdentity     qrauth.Identity
+	historyProof     qrauth.PairingAttempt
+	history          *qrauth.HistoryQueue
+	historyWake      chan struct{}
+	historyReadyWake chan struct{}
+	historyRevoked   atomic.Bool
+	mu               sync.Mutex
+	opening          bool
+	events           []any
 }
 
 type receiptAppStateStore struct {
@@ -218,6 +219,7 @@ func (mycli *MyClient) openReceiptSession(event *events.Connected, jid string) {
 		Identity: session.authIdentity, JID: mycli.WAClient.Store.GetJID(), Fingerprint: qrauth.Fingerprint(mycli.WAClient.Store),
 	}
 	session.history = run.pairingDevices.HistoryQueue(instanceID, session.historyProof)
+	session.historyReadyWake = make(chan struct{}, 1)
 	session.opening = true
 	session.mu.Unlock()
 

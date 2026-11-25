@@ -86,12 +86,11 @@ func TestQRHistoryPublisherDoesNotSkipHealthyRoutes(t *testing.T) {
 	}
 }
 
-func TestQRHistoryPublisherBoundsDatabaseFencesAndKeepsAcknowledgement(t *testing.T) {
+func TestQRHistoryPublisherKeepsAcknowledgementAfterFenceClosing(t *testing.T) {
 	cfg := &config.Config{LogDirectory: t.TempDir(), NatsGlobalEnabled: true, NatsGlobalEvents: []string{"HISTORY_SYNC"}}
 	log := logger_wrapper.NewLoggerManager(cfg)
 	var publicationDeadline time.Time
 	var deliveries, saves int
-	fenceStarted := make(chan struct{}, 1)
 	w := &whatsmeowService{
 		config: cfg, loggerWrapper: log,
 		natsProducer: historyPublisherFixture{deliver: func(ctx context.Context, _ string) error {
@@ -101,10 +100,6 @@ func TestQRHistoryPublisherBoundsDatabaseFencesAndKeepsAcknowledgement(t *testin
 		}},
 	}
 	send := func(ctx context.Context, deliver func(context.Context) error) error {
-		select {
-		case fenceStarted <- struct{}{}:
-		default:
-		}
 		if err := deliver(ctx); err != nil {
 			return err
 		}
@@ -120,62 +115,13 @@ func TestQRHistoryPublisherBoundsDatabaseFencesAndKeepsAcknowledgement(t *testin
 	}
 	instance := &instance_model.Instance{Id: "publisher-limit"}
 	progress := &historyDelivery{Data: []byte(`{}`)}
-	var releases []func()
-	for range historyDeliveryLimit {
-		release, err := w.reserveHistoryDelivery(t.Context())
-		if err != nil {
+	for range 2 {
+		if err := w.publishReceiptHistory(t.Context(), instance, "fixture", progress, send, save); err != nil {
 			t.Fatal(err)
 		}
-		releases = append(releases, release)
 	}
-	defer func() {
-		for _, release := range releases[1:] {
-			release()
-		}
-	}()
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-	result := make(chan error, 1)
-	go func() { result <- w.publishReceiptHistory(ctx, instance, "fixture", progress, send, save) }()
-	select {
-	case <-fenceStarted:
-		t.Fatal("additional publisher opened a fence before a slot was released")
-	case err := <-result:
-		t.Fatalf("the publisher skipped a healthy destination instead of waiting: %v", err)
-	case <-time.After(30 * time.Millisecond):
-	}
-	releases[0]()
-	if err := <-result; err != nil {
-		t.Fatal(err)
-	}
-	if err := w.publishReceiptHistory(t.Context(), instance, "fixture", progress, send, save); err != nil {
-		t.Fatal(err)
-	}
-	if deliveries != 1 || saves != 1 || len(w.historyDeliverySlots) != historyDeliveryLimit-1 {
+	if deliveries != 1 || saves != 1 {
 		t.Fatalf("closing the fence discarded a prior acceptance: deliveries=%d saves=%d", deliveries, saves)
-	}
-}
-
-func TestQRHistoryCapacityTimeoutLeavesPayloadUnencoded(t *testing.T) {
-	cfg := &config.Config{LogDirectory: t.TempDir(), NatsGlobalEnabled: true, NatsGlobalEvents: []string{"HISTORY_SYNC"}}
-	w := &whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg)}
-	for range historyDeliveryLimit {
-		release, err := w.reserveHistoryDelivery(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer release()
-	}
-	// A malformed payload fails immediately if JSON encoding is attempted.
-	progress := &historyDelivery{Data: []byte("invalid fixture JSON")}
-	instance := &instance_model.Instance{Id: "publisher-queue"}
-	start := time.Now()
-	err := w.publishReceiptHistory(t.Context(), instance, "fixture", progress, func(context.Context, func(context.Context) error) error {
-		t.Fatal("capacity timeout opened a database fence")
-		return nil
-	}, func() error { return nil })
-	if !errors.Is(err, errHistoryDeliveryCapacity) || time.Since(start) > 2*time.Second {
-		t.Fatalf("capacity saturation encoded a payload or consumed the job deadline: %v", err)
 	}
 }
 

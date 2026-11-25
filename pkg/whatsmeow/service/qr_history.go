@@ -24,9 +24,6 @@ const historyWorkTimeout = 45 * time.Second
 const historyClaimTimeout = 2 * time.Minute
 const historyDeliveryTimeout = 5 * time.Second
 const historyDeliveryLimit = 4
-const historyAdmissionTimeout = 250 * time.Millisecond
-
-var errHistoryDeliveryCapacity = errors.New("QR history delivery capacity is busy")
 
 type historySocket interface {
 	DownloadHistorySync(context.Context, *waE2E.HistorySyncNotification, bool) (*waHistorySync.HistorySync, error)
@@ -61,10 +58,7 @@ func (mycli *MyClient) queueReceiptHistory(messageID types.MessageID, notificati
 		})
 		return err
 	})
-	select {
-	case session.historyWake <- struct{}{}:
-	default:
-	}
+	wakeHistoryWorker(session.historyWake)
 	if err != nil {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not confirm retention of QR history notification", mycli.userID)
 		return false
@@ -97,12 +91,23 @@ func (mycli *MyClient) runReceiptHistory() {
 	if err := run.waitReceiptReady(run.ctx); err != nil {
 		return
 	}
-	session := run.receiptSession
-	ctx := run.ctx
+	ctx, cancel := context.WithCancel(run.ctx)
+	defer cancel()
+	published := make(chan struct{})
+	go func() {
+		defer close(published)
+		mycli.consumeReceiptHistory(ctx, run.receiptSession.historyReadyWake, mycli.claimHistoryPublication)
+	}()
+	mycli.consumeReceiptHistory(ctx, run.receiptSession.historyWake, mycli.claimHistoryTransport)
+	cancel()
+	<-published
+}
+
+func (mycli *MyClient) consumeReceiptHistory(ctx context.Context, wake <-chan struct{},
+	claim func(context.Context) (*qrauth.HistoryJob, time.Time, func(), error)) {
+	session := mycli.run.receiptSession
 	for ctx.Err() == nil && !session.historyRevoked.Load() {
-		claimCtx, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
-		job, due, err := session.history.Claim(claimCtx, time.Now(), historyClaimTimeout)
-		cancel()
+		job, due, release, err := claim(ctx)
 		if err != nil {
 			due = time.Now().Add(5 * time.Second)
 			if ctx.Err() == nil {
@@ -113,15 +118,14 @@ func (mycli *MyClient) runReceiptHistory() {
 			workCtx, cancel := context.WithTimeout(ctx, historyWorkTimeout)
 			err := mycli.processReceiptHistory(workCtx, mycli.WAClient, job)
 			cancel()
+			if release != nil {
+				release()
+			}
 			if err != nil && ctx.Err() == nil {
+				mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] QR history job remains pending", mycli.userID)
 				retryCtx, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
-				if errors.Is(err, errHistoryDeliveryCapacity) {
-					_ = session.history.Reschedule(retryCtx, job, time.Now().Add(time.Second))
-				} else {
-					mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] QR history job remains pending", mycli.userID)
-					delay := min(5*time.Second<<min(job.Failures, 6), 5*time.Minute)
-					_ = session.history.Retry(retryCtx, job, time.Now().Add(delay))
-				}
+				delay := min(5*time.Second<<min(job.Failures, 6), 5*time.Minute)
+				_ = session.history.Retry(retryCtx, job, time.Now().Add(delay))
 				cancel()
 			}
 			continue
@@ -134,12 +138,49 @@ func (mycli *MyClient) runReceiptHistory() {
 		}
 		select {
 		case <-ctx.Done():
-		case <-session.historyWake:
+		case <-wake:
 		case <-dueSignal:
 		}
 		if timer != nil {
 			timer.Stop()
 		}
+	}
+}
+
+func (mycli *MyClient) claimHistoryTransport(ctx context.Context) (*qrauth.HistoryJob, time.Time, func(), error) {
+	read, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+	defer cancel()
+	job, due, err := mycli.run.receiptSession.history.ClaimTransport(read, time.Now(), historyClaimTimeout)
+	return job, due, nil, err
+}
+
+func (mycli *MyClient) claimHistoryPublication(ctx context.Context) (*qrauth.HistoryJob, time.Time, func(), error) {
+	session := mycli.run.receiptSession
+	read, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+	due, err := session.history.ReadyAt(read)
+	cancel()
+	if err != nil || due.IsZero() || time.Now().Before(due) {
+		return nil, due, nil, err
+	}
+	w := mycli.service.(*whatsmeowService)
+	release, err := w.reserveHistoryDelivery(ctx)
+	if err != nil {
+		return nil, time.Time{}, nil, err
+	}
+	read, cancel = context.WithTimeout(ctx, historyDatabaseTimeout)
+	job, due, err := session.history.ClaimReady(read, time.Now(), historyClaimTimeout)
+	cancel()
+	if job == nil || err != nil {
+		release()
+		return nil, due, nil, err
+	}
+	return job, due, release, nil
+}
+
+func wakeHistoryWorker(wake chan<- struct{}) {
+	select {
+	case wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -171,7 +212,11 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 		if err != nil {
 			return err
 		}
-		return session.history.SaveDownloaded(ctx, job, data)
+		if err := session.history.SaveDownloaded(ctx, job, data); err != nil {
+			return err
+		}
+		wakeHistoryWorker(session.historyReadyWake)
+		return nil
 	case qrauth.HistoryReady:
 		delivery := historyDelivery{Data: job.Payload}
 		if err := json.Unmarshal([]byte(job.ConfirmedDestinations), &delivery.Confirmed); err != nil {
@@ -213,7 +258,11 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 		}
 		finish, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 		defer cancel()
-		return withCurrentRoute(finish, func(ctx context.Context) error { return session.history.Accepted(ctx, job) })
+		if err := withCurrentRoute(finish, func(ctx context.Context) error { return session.history.Accepted(ctx, job) }); err != nil {
+			return err
+		}
+		wakeHistoryWorker(session.historyWake)
+		return nil
 	case qrauth.HistoryReceiptPending:
 		if err := socket.SendProtocolMessageReceipt(ctx, job.MessageID, types.ReceiptTypeHistorySync); err != nil {
 			return err
@@ -258,16 +307,11 @@ func (w *whatsmeowService) reserveHistoryDelivery(ctx context.Context) (func(), 
 	w.historyDeliverySlotsOnce.Do(func() {
 		w.historyDeliverySlots = make(chan struct{}, historyDeliveryLimit)
 	})
-	wait, cancel := context.WithTimeout(ctx, historyAdmissionTimeout)
-	defer cancel()
 	select {
 	case w.historyDeliverySlots <- struct{}{}:
 		return func() { <-w.historyDeliverySlots }, nil
-	case <-wait.Done():
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, errHistoryDeliveryCapacity
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -277,34 +321,19 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 	if delivery.Confirmed == nil {
 		delivery.Confirmed = make(map[string]struct{})
 	}
+	payload, err := json.Marshal(map[string]any{
+		"event": eventType, "data": delivery.Data, "historyNotificationId": messageID,
+		"instanceId": instance.Id, "instanceToken": instance.Token, "instanceName": instance.Name,
+	})
+	if err != nil {
+		return err
+	}
 	var deliveryErr error
-	var capacityBusy bool
-	attempt := func(kind, endpoint, destination string, publish func(context.Context, []byte) error) {
-		if capacityBusy {
-			return
-		}
+	attempt := func(kind, endpoint, destination string, publish func(context.Context) error) {
 		// Keep a stable destination identity without writing a broker URL or webhook token alongside the media.
 		digest := sha256.Sum256([]byte(kind + "\x00" + endpoint + "\x00" + destination))
 		key := fmt.Sprintf("%x", digest)
 		if _, confirmed := delivery.Confirmed[key]; confirmed {
-			return
-		}
-		releaseSlot, err := w.reserveHistoryDelivery(ctx)
-		if errors.Is(err, errHistoryDeliveryCapacity) {
-			capacityBusy = true
-			return
-		}
-		if err != nil {
-			deliveryErr = errors.Join(deliveryErr, err)
-			return
-		}
-		payload, err := json.Marshal(map[string]any{
-			"event": eventType, "data": delivery.Data, "historyNotificationId": messageID,
-			"instanceId": instance.Id, "instanceToken": instance.Token, "instanceName": instance.Name,
-		})
-		if err != nil {
-			releaseSlot()
-			deliveryErr = errors.Join(deliveryErr, err)
 			return
 		}
 		// The transaction has a separate budget, so a successful response
@@ -313,17 +342,16 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 		fenceDeadline, _ := fence.Deadline()
 		attemptCtx, cancel := context.WithDeadline(fence, fenceDeadline.Add(-time.Second))
 		confirmed := false
-		err = send(fence, func(context.Context) error {
+		err := send(fence, func(context.Context) error {
 			if err := attemptCtx.Err(); err != nil {
 				return err
 			}
-			err := publish(attemptCtx, payload)
+			err := publish(attemptCtx)
 			confirmed = err == nil
 			return err
 		})
 		cancel()
 		release()
-		releaseSlot()
 		// The fence does not write durable state. A closing error does
 		// not invalidate the acceptance already returned by a destination.
 		if !confirmed {
@@ -340,7 +368,7 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 		}
 	}
 	publish := func(producer producer_interfaces.Producer, kind, endpoint, destination string) {
-		attempt(kind, endpoint, destination, func(ctx context.Context, payload []byte) error {
+		attempt(kind, endpoint, destination, func(ctx context.Context) error {
 			publisher, ok := producer.(historyPublisher)
 			if !ok {
 				return errors.New("history producer cannot confirm publication")
@@ -365,7 +393,7 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 				deliveryErr = errors.Join(deliveryErr, errors.New("history webhook cannot confirm delivery"))
 			} else {
 				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
-					attempt("webhook", endpoint, "", func(ctx context.Context, payload []byte) error {
+					attempt("webhook", endpoint, "", func(ctx context.Context) error {
 						return webhook.DeliverHistory(ctx, payload, endpoint, eventID)
 					})
 				}
@@ -379,9 +407,6 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 	}
 	if w.receiptHistoryNATSGlobal() {
 		publish(w.natsProducer, "nats", w.config.NatsUrl, "historysync")
-	}
-	if capacityBusy && deliveryErr == nil {
-		return errHistoryDeliveryCapacity
 	}
 	return deliveryErr
 }
