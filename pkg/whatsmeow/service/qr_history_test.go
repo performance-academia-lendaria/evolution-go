@@ -124,11 +124,11 @@ func retryWithSQLiteWriter(t *testing.T, ctx context.Context, raw *sql.DB, opera
 	t.Helper()
 	writer, err := raw.BeginTx(ctx, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("begin competing writer: %v", err)
 	}
 	defer writer.Rollback()
 	if _, err := writer.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = generation"); err != nil {
-		t.Fatal(err)
+		t.Fatalf("hold competing writer lock: %v", err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- operation() }()
@@ -137,11 +137,12 @@ func retryWithSQLiteWriter(t *testing.T, ctx context.Context, raw *sql.DB, opera
 		t.Fatalf("operation returned while a SQLite writer held the lock: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
-	if err := writer.Commit(); err != nil {
-		t.Fatal(err)
+	// The fixture only reserves the writer lock, with no data to commit.
+	if err := writer.Rollback(); err != nil {
+		t.Fatalf("release competing writer lock: %v", err)
 	}
 	if err := <-done; err != nil {
-		t.Fatal(err)
+		t.Fatalf("operation did not recover from contention: %v", err)
 	}
 }
 

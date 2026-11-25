@@ -399,7 +399,7 @@ evolution.{instance}.{event_type}
 
 ### Histórico de pareamentos com recibo
 
-Se `QR_PAIRING_RECEIPTS` estiver ativo, o envio de `HISTORY_SYNC` por NATS
+No fluxo de pareamento com recibo, o envio de `HISTORY_SYNC` por NATS
 requer JetStream com confirmação de publicação. Provisione antes do
 pareamento um stream que cubra `<instance-id>.historysync` para o envio por
 instância e `historysync` para o envio global, de acordo com as rotas
