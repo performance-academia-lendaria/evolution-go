@@ -67,6 +67,27 @@ func (i *instanceRepository) WithQRAuthStore(ctx context.Context, storeID, gener
 	})
 }
 
+func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func() error) error {
+	return i.withQRDeviceAssignment(ctx, expected.Id, expected.Jid, func(tx *gorm.DB) error {
+		if err := checkQRCompanionUnassigned(tx, expected.Id, expected.Jid); err != nil {
+			return err
+		}
+		var current instance_model.Instance
+		if err := tx.Select("id", "qr_auth_store_id", "qr_auth_generation").
+			Where("id = ? AND jid = ? AND client_name = ? AND pending_pairing_jid IS NULL",
+				expected.Id, expected.Jid, expected.ClientName).
+			Where("qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?",
+				expected.QRAuthStoreID, expected.QRAuthGeneration, expected.QRCredentialFingerprint).
+			Take(&current).Error; err != nil {
+			return err
+		}
+		if err := checkQRAuthStore(tx, current.QRAuthStoreID, current.QRAuthGeneration); err != nil {
+			return err
+		}
+		return read()
+	})
+}
+
 func checkQRAuthStore(db *gorm.DB, storeID, generation *uuid.UUID) error {
 	if storeID == nil || generation == nil || *storeID == uuid.Nil || *generation == uuid.Nil {
 		return ErrQRPairingCredentialUncertain
@@ -172,6 +193,12 @@ func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id
 				Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}))
 		}
 		if checkpoint.HasQRAuthProof() {
+			if err := lockQRDevice(tx, jid); err != nil {
+				return err
+			}
+			if err := checkQRCompanionUnassigned(tx, id, jid); err != nil {
+				return err
+			}
 			if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
 				return err
 			}

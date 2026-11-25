@@ -56,7 +56,14 @@ func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error)
 		query += ` AND (SELECT count(*) = 3 AND count(DISTINCT relnamespace) = 1
 			FROM pg_catalog.pg_class WHERE oid IN (
 				to_regclass('whatsmeow_device'), to_regclass('qr_auth_store_identity'), to_regclass('qr_auth_pairing_attempts')
-			))`
+			))
+			AND (SELECT count(*) FROM pg_catalog.pg_attribute
+				WHERE attrelid = pg_catalog.to_regclass('qr_auth_pairing_attempts')
+				AND attnum > 0 AND NOT attisdropped AND attnotnull
+				AND (
+					(attname IN ('attempt_id', 'generation') AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
+					OR (attname IN ('jid', 'credential_fingerprint', 'status') AND atttypid = 'pg_catalog.text'::pg_catalog.regtype)
+				)) = 5`
 		if lock {
 			query += " FOR SHARE"
 		}

@@ -164,7 +164,7 @@ func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qr
 	defer cancel()
 	identity := qrauth.Identity{StoreID: *instance.QRAuthStoreID, Generation: *instance.QRAuthGeneration}
 	var device *store.Device
-	err = w.instanceRepository.WithQRAuthStore(ctx, identity.StoreID, identity.Generation, func() error {
+	err = w.instanceRepository.WithQRPromotedDevice(ctx, instance, func() error {
 		var err error
 		device, err = devices.RecoverPromotedDevice(ctx, identity, jid, *instance.QRCredentialFingerprint)
 		return err

@@ -194,6 +194,17 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 		identity.StoreID, identity.Generation); err != nil {
 		t.Fatal(err)
 	}
+	if driver == "postgres" {
+		if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_pairing_attempts RENAME COLUMN status TO retired_status"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := devices.Identity(ctx); !errors.Is(err, qrauth.ErrPairingProof) {
+			t.Fatalf("PostgreSQL authorized an incomplete receipt table: %v", err)
+		}
+		if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_pairing_attempts RENAME COLUMN retired_status TO status"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	verified := time.Now().UTC()
 	if err := db.Create(&instance_model.QRAuthStoreBinding{
 		StoreID: identity.StoreID, Generation: identity.Generation, Status: "active", VerifiedAt: &verified,
@@ -264,6 +275,9 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if err := db.Create(&legacy).Error; err != nil {
 		t.Fatal(err)
 	}
+	if loaded, _, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); loaded != nil || !errors.Is(err, instance_repository.ErrQRCommandConflict) {
+		t.Fatalf("pairing recovery returned a companion assigned to another instance: %v", err)
+	}
 	if err := session.persistQRPairing(jid); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
 		t.Fatalf("the receipt was promoted despite the legacy companion assignment: %v", err)
 	}
@@ -307,6 +321,15 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 		t.Fatalf("a pairing retry rejected the original authorized credential: %v", err)
 	}
 	service := whatsmeowService{instanceRepository: repo}
+	if err := db.Model(&legacy).Update("jid", jid).Error; err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); restored != nil || !errors.Is(err, instance_repository.ErrQRCommandConflict) {
+		t.Fatalf("promoted recovery returned a companion assigned to another instance: %v", err)
+	}
+	if err := db.Model(&legacy).Update("jid", "").Error; err != nil {
+		t.Fatal(err)
+	}
 	if driver == "postgres" {
 		if err := repo.WithQRAuthStore(ctx, identity.StoreID, identity.Generation, func() error {
 			var id uuid.UUID
