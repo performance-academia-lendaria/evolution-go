@@ -29,6 +29,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -152,7 +153,7 @@ func retryWithSQLiteWriter(t *testing.T, ctx context.Context, raw *sql.DB, opera
 	}
 }
 
-func testHistoryRuntimePermissions(t *testing.T, raw *sql.DB, devices *qrauth.DeviceStore, schema string) {
+func testHistoryRuntimePermissions(t *testing.T, raw *sql.DB, devices *qrauth.DeviceStore, device *store.Device, schema string) {
 	t.Helper()
 	ctx := t.Context()
 	raw.SetMaxOpenConns(1)
@@ -175,6 +176,19 @@ func testHistoryRuntimePermissions(t *testing.T, raw *sql.DB, devices *qrauth.De
 		}
 	}()
 	exec("GRANT USAGE ON SCHEMA " + pgx.Identifier{schema}.Sanitize() + " TO " + role)
+	exec("GRANT SELECT, DELETE ON whatsmeow_device TO " + role)
+	exec("SET ROLE " + role)
+	legacy := confirmedLogoutStore{DeviceContainer: devices, beforeDelete: func(context.Context, *store.Device) error { return nil }}
+	if err := legacy.DeleteDevice(ctx, device); err != nil {
+		t.Fatalf("legacy logout required access to the history table: %v", err)
+	}
+	exec("RESET ROLE")
+	if saved, err := devices.GetDevice(ctx, device.GetJID()); err != nil || saved != nil {
+		t.Fatalf("legacy logout did not delete the SDK credential: %v", err)
+	}
+	if err := device.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
 	exec("GRANT SELECT ON qr_auth_history_notifications TO " + role)
 	exec("SET ROLE " + role)
 	var count int
@@ -236,9 +250,6 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if dialect == "postgres" {
-				testHistoryRuntimePermissions(t, raw, devices, schema)
-			}
 			if _, err := raw.ExecContext(ctx, "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", uuid.New(), uuid.New()); err != nil {
 				t.Fatal(err)
 			}
@@ -249,6 +260,9 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 				AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
 			if err := device.Save(ctx); err != nil {
 				t.Fatal(err)
+			}
+			if dialect == "postgres" {
+				testHistoryRuntimePermissions(t, raw, devices, device, schema)
 			}
 			exe, err := os.Executable()
 			if err != nil {
@@ -282,8 +296,11 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			client := historyFixtureClient(t, devices, id, server.URL)
 			queue := client.run.receiptSession.history
 			event := receiptHistoryMessage(t, "history-00")
-			if !client.handleReceiptEvent(event) {
-				t.Fatal("an exact duplicate could not be acknowledged after the process restarted")
+			client.run.writes.historyRoutes.Lock()
+			accepted := client.handleReceiptEvent(event)
+			client.run.writes.historyRoutes.Unlock()
+			if !accepted {
+				t.Fatal("a routing settings update blocked acknowledgement of a retained notification")
 			}
 			if dialect == "postgres" {
 				loseCommit.Store(true)
@@ -443,7 +460,7 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 				t.Fatalf("history cleanup changed the guarded credential: %v", err)
 			}
 
-			remove := func() error { return devices.DeleteDevice(ctx, device) }
+			remove := func() error { return devices.DeleteDeviceWithHistory(ctx, device) }
 			if dialect == "sqlite" {
 				retryWithSQLiteWriter(t, ctx, raw, remove)
 			} else if err := remove(); err != nil {

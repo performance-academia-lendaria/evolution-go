@@ -3,6 +3,7 @@ package whatsmeow_service
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -202,8 +203,8 @@ func (w *whatsmeowService) qrRemovalWorker(ctx context.Context, id string) (bool
 	}
 }
 
-func (writes *instanceWrites) lock(ctx context.Context) error {
-	for !writes.mu.TryLock() {
+func lockQRWrite(ctx context.Context, gate *sync.RWMutex) error {
+	for !gate.TryLock() {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -211,7 +212,7 @@ func (writes *instanceWrites) lock(ctx context.Context) error {
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		writes.mu.Unlock()
+		gate.Unlock()
 		return err
 	}
 	return nil
@@ -241,7 +242,7 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 	var fence *qrRemovalFence
 	if value, found := w.instanceWrites.Load(id); found {
 		writes = value.(*instanceWrites)
-		if err := writes.lock(ctx); err != nil {
+		if err := lockQRWrite(ctx, &writes.mu); err != nil {
 			return err
 		}
 		fence = &qrRemovalFence{done: make(chan struct{})}

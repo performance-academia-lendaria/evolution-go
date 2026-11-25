@@ -176,9 +176,10 @@ type clientRun struct {
 }
 
 type instanceWrites struct {
-	fence   atomic.Pointer[qrRemovalFence]
-	mu      sync.RWMutex
-	retired bool
+	fence         atomic.Pointer[qrRemovalFence]
+	mu            sync.RWMutex
+	historyRoutes sync.RWMutex
+	retired       bool
 }
 
 type reconnectResult struct {
@@ -699,6 +700,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			beforeDelete: func(_ context.Context, device *store.Device) error {
 				return w.recordClientLogout(run, id, device.GetJID().String())
 			},
+		}
+		if receiptIdentity != nil || recoveredProof != nil {
+			containerGuard.deleteDevice = container.DeleteDeviceWithHistory
 		}
 		if recoveredProof != nil {
 			containerGuard.putDevice = w.guardRecoveredDeviceSave(run, container, *recoveredProof)

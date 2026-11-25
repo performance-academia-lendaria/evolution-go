@@ -186,6 +186,11 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 		}
 		withCurrentRoute := func(ctx context.Context, use func(context.Context) error) error {
 			return mycli.withReceiptHistoryGate(ctx, func(ctx context.Context) error {
+				routes := &mycli.run.writes.historyRoutes
+				if !routes.TryRLock() {
+					return ErrQRPairingPending
+				}
+				defer routes.RUnlock()
 				if err := check(ctx); err != nil {
 					return err
 				}
@@ -206,7 +211,7 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 	}
 }
 
-// Serialize history changes and bounded sends with removal and route changes.
+// Serialize history intake and work with retirement without locking its delivery routes.
 func (mycli *MyClient) withReceiptHistoryGate(ctx context.Context, use func(context.Context) error) error {
 	writes := mycli.run.writes
 	if writes == nil || !writes.mu.TryRLock() {
@@ -247,7 +252,7 @@ func (mycli *MyClient) purgeRevokedReceiptHistory(event *events.LoggedOut) error
 	// preserves the credential. Stop using its history and erase only its queue.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), 7*time.Second)
 	defer cancel()
-	if err := run.writes.lock(ctx); err != nil {
+	if err := lockQRWrite(ctx, &run.writes.mu); err != nil {
 		return err
 	}
 	defer run.writes.mu.Unlock()
@@ -363,13 +368,10 @@ func (w *whatsmeowService) ConfigureReceiptHistory(ctx context.Context, desired 
 	return w.WithQRInstanceLifecycle(ctx, desired.Id, func() error {
 		if value, active := w.instanceWrites.Load(desired.Id); active {
 			writes := value.(*instanceWrites)
-			if err := writes.lock(ctx); err != nil {
+			if err := lockQRWrite(ctx, &writes.historyRoutes); err != nil {
 				return err
 			}
-			defer writes.mu.Unlock()
-			if writes.retired {
-				return ErrQRPairingPending
-			}
+			defer writes.historyRoutes.Unlock()
 		}
 		current, err := w.instanceRepository.GetInstanceByIDContext(ctx, desired.Id)
 		if err != nil {

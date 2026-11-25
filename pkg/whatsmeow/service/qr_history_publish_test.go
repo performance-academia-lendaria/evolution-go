@@ -175,11 +175,11 @@ func TestQRHistorySettingsSerializeWithAnAuthorizedSend(t *testing.T) {
 	w := &whatsmeowService{config: &config.Config{}, instanceRepository: repo}
 	w.instanceWrites.Store(id, writes)
 	desired := &instance_model.Instance{Id: id, Webhook: "https://new.example.test"}
-	writes.mu.RLock() // An authorized send owns this gate until it finishes.
+	writes.historyRoutes.RLock() // An authorized send owns its route until it finishes.
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()
 	err := w.ConfigureReceiptHistory(ctx, desired, false)
-	writes.mu.RUnlock()
+	writes.historyRoutes.RUnlock()
 	if !errors.Is(err, context.DeadlineExceeded) || repo.current == desired {
 		t.Fatalf("settings cut across an already authorized send: %v", err)
 	}

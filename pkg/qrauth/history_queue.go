@@ -219,9 +219,9 @@ func (q *HistoryQueue) Accepted(ctx context.Context, job *HistoryJob) error {
 		" AND state = 'ready'", time.Now().UnixMilli())
 }
 
-// DeleteDevice erases history together with the exact saved companion. Legacy
+// DeleteDeviceWithHistory erases history together with the exact saved companion. Legacy
 // stores without the additive table continue to use the SDK's deletion path.
-func (s *DeviceStore) DeleteDevice(ctx context.Context, device *store.Device) error {
+func (s *DeviceStore) DeleteDeviceWithHistory(ctx context.Context, device *store.Device) error {
 	exists, err := s.historyTableInCredentialSchema(ctx)
 	if err != nil {
 		return err
