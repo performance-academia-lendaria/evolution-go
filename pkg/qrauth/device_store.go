@@ -50,10 +50,22 @@ func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 		if config.TLSConfig == nil && network == "tcp" {
 			return nil, errReceiptPostgresConfig
 		}
-		config.Fallbacks = slices.DeleteFunc(config.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {
+		usesPlaintextFallback := slices.ContainsFunc(config.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {
 			network, _ := pgconn.NetworkAddress(fallback.Host, fallback.Port)
 			return network == "tcp" && fallback.TLSConfig == nil
 		})
+		if usesPlaintextFallback {
+			// In addition to removing the fallback, parsing in require
+			// mode installs CA verification if a root CA was supplied.
+			dsn, err = requirePostgresTLS(dsn)
+			if err != nil {
+				return nil, err
+			}
+			config, err = pgx.ParseConfig(dsn)
+			if err != nil {
+				return nil, errReceiptPostgresConfig
+			}
+		}
 	}
 	if fallback, ok := config.RuntimeParams["fallback_application_name"]; ok {
 		if _, explicit := config.RuntimeParams["application_name"]; !explicit {
@@ -68,6 +80,20 @@ func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 	// prepared statements to a physical PostgreSQL connection.
 	config.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
 	return config, nil
+}
+
+func requirePostgresTLS(dsn string) (string, error) {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		address, err := url.Parse(dsn)
+		if err != nil {
+			return "", errReceiptPostgresConfig
+		}
+		params := address.Query()
+		params.Set("sslmode", "require")
+		address.RawQuery = params.Encode()
+		return address.String(), nil
+	}
+	return dsn + " sslmode=require", nil
 }
 
 func withLegacyPostgresDefaults(dsn string) (string, error) {

@@ -227,6 +227,15 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 		if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_pairing_attempts ADD PRIMARY KEY (attempt_id)"); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := raw.ExecContext(ctx, "ALTER TABLE whatsmeow_device RENAME COLUMN companion_meta_nonce TO retired_nonce"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := devices.Identity(ctx); !errors.Is(err, qrauth.ErrPairingProof) {
+			t.Fatalf("PostgreSQL authorized an incomplete SDK device table: %v", err)
+		}
+		if _, err := raw.ExecContext(ctx, "ALTER TABLE whatsmeow_device RENAME COLUMN retired_nonce TO companion_meta_nonce"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	verified := time.Now().UTC()
 	if err := db.Create(&instance_model.QRAuthStoreBinding{

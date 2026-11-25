@@ -2,10 +2,16 @@ package qrauth
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"database/sql"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +46,33 @@ func TestReceiptPostgresConfigPreservesDefaultsAndRedactsErrors(t *testing.T) {
 	_, err = ReceiptPostgresConnector("postgresql://localhost/fixture?password=synthetic-proof-secret&sslmode=invalid")
 	if !errors.Is(err, errReceiptPostgresConfig) || strings.Contains(err.Error(), "synthetic-proof-secret") {
 		t.Fatal("receipt connector exposed the supplied authentication URL")
+	}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	root := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, root, root, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "fixture-ca.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	params := url.Values{"sslmode": {""}, "sslrootcert": {path}}
+	for _, dsn := range []string{"postgresql://localhost/fixture?" + params.Encode(), "dbname=fixture sslmode='' sslrootcert='" + path + "'"} {
+		config, err := receiptPostgresConfig(dsn)
+		if err != nil || config.TLSConfig == nil || config.TLSConfig.VerifyPeerCertificate == nil {
+			t.Fatalf("an empty sslmode lost CA verification: %v", err)
+		}
+		if err := config.TLSConfig.VerifyPeerCertificate([][]byte{der}, nil); err != nil {
+			t.Fatalf("could not verify the synthetic CA: %v", err)
+		}
 	}
 }
 

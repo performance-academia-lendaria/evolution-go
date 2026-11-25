@@ -53,7 +53,7 @@ func (s *DeviceStore) Identity(ctx context.Context) (Identity, error) {
 	err := s.doPairingTxn(ctx, func(txCtx context.Context) error {
 		var err error
 		identity, err = s.identity(txCtx, false)
-		if err == nil && s.db.Dialect == dbutil.SQLite {
+		if err == nil {
 			_, deviceErr := s.GetDevice(txCtx, types.EmptyJID)
 			if deviceErr != nil {
 				return errors.Join(ErrPairingProof, deviceErr)
