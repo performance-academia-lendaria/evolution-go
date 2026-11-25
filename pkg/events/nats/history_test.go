@@ -117,7 +117,11 @@ func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	legacy := connectLegacyPeerFixture(t, peer)
+	configured, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := connectLegacyPeerFixture(t, peer, configured.Addr().String())
 	defer legacy.Close()
 	go func() {
 		stalled, err := peer.Accept()
@@ -129,10 +133,6 @@ func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
 		_ = stalled.SetDeadline(time.Now().Add(4 * time.Second))
 		_, _ = io.Copy(io.Discard, stalled)
 	}()
-	configured, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	checkLogoutCorePublish(t, configured, &natsProducer{url: "nats://" + configured.Addr().String(), conn: legacy})
 }
 
@@ -165,6 +165,51 @@ func TestLogoutKeepsThePeerHandshakeAliveDuringFallback(t *testing.T) {
 	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: peer}, &natsProducer{
 		url: "nats://127.0.0.1:0", conn: legacy,
 	})
+}
+
+func TestLogoutPrefersHealthyPeerAcrossNATSAccounts(t *testing.T) {
+	peer, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	other, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	legacy := connectLegacyPeerFixture(t, peer, other.Addr().String())
+	defer legacy.Close()
+	wrongAccount := serveLogoutCoreFixture(other)
+	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: peer}, &natsProducer{
+		url: "nats://other-account:fixture-only@" + other.Addr().String(), conn: legacy,
+	})
+	select {
+	case <-wrongAccount:
+		t.Fatal("logout was published to a different NATS account")
+	default:
+	}
+}
+
+func TestLogoutFallbackFollowsConfiguredTransport(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serveLogoutCoreFixture(listener)
+	producer := &natsProducer{url: "nats://" + listener.Addr().String()}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = producer.withBoundedConnection(ctx, natsPeer{endpoint: "nats://127.0.0.1:0", tls: &tls.Config{ServerName: "peer.fixture"}}, func(conn *nats.Conn) error {
+		if conn.ConnectedUrl() != producer.url {
+			t.Fatal("fallback selected an unexpected endpoint")
+		}
+		return conn.FlushWithContext(ctx)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestLogoutKeepsTLSForTheSameEndpoint(t *testing.T) {
@@ -208,7 +253,7 @@ func TestLogoutKeepsTLSForTheSameEndpoint(t *testing.T) {
 	producer := &natsProducer{url: endpoint}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	err = producer.withBoundedConnection(ctx, endpoint, &tls.Config{RootCAs: trust}, func(*nats.Conn) error { return nil })
+	err = producer.withBoundedConnection(ctx, natsPeer{endpoint: endpoint, tls: &tls.Config{RootCAs: trust}}, func(*nats.Conn) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +281,7 @@ func (listener slowNATSHandshakeListener) Accept() (net.Conn, error) {
 	return conn, err
 }
 
-func connectLegacyPeerFixture(t *testing.T, peer net.Listener) *nats.Conn {
+func connectLegacyPeerFixture(t *testing.T, peer net.Listener, advertised ...string) *nats.Conn {
 	t.Helper()
 	go func() {
 		legacy, err := peer.Accept()
@@ -245,7 +290,11 @@ func connectLegacyPeerFixture(t *testing.T, peer net.Listener) *nats.Conn {
 		}
 		defer legacy.Close()
 		_ = legacy.SetDeadline(time.Now().Add(4 * time.Second))
-		_, _ = io.WriteString(legacy, "INFO {\"server_id\":\"legacy-peer\",\"version\":\"2.11.0\",\"proto\":1,\"max_payload\":1048576}\r\n")
+		info, _ := json.Marshal(map[string]any{
+			"server_id": "legacy-peer", "cluster": "fixture-cluster", "version": "2.11.0",
+			"proto": 1, "max_payload": 1048576, "connect_urls": advertised,
+		})
+		_, _ = io.WriteString(legacy, "INFO "+string(info)+"\r\n")
 		lines := bufio.NewScanner(legacy)
 		for lines.Scan() {
 			if lines.Text() == "PING" {
@@ -263,28 +312,7 @@ func connectLegacyPeerFixture(t *testing.T, peer net.Listener) *nats.Conn {
 func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsProducer) {
 	t.Helper()
 	defer listener.Close()
-	published := make(chan bool, 1)
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-		_, _ = io.WriteString(conn, "INFO {\"server_id\":\"fixture\",\"version\":\"2.1.9\",\"proto\":1,\"headers\":false,\"max_payload\":1048576}\r\n")
-		lines := bufio.NewScanner(conn)
-		for lines.Scan() {
-			command := lines.Text()
-			switch {
-			case command == "PING":
-				if _, err := io.WriteString(conn, "PONG\r\n"); err != nil {
-					return
-				}
-			case strings.HasPrefix(command, "PUB "):
-				published <- command == "PUB fixture.loggedout 7" && lines.Scan() && lines.Text() == "fixture"
-			}
-		}
-	}()
+	published := serveLogoutCoreFixture(listener)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	if err := producer.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "event"); err != nil {
@@ -298,6 +326,32 @@ func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsP
 	default:
 		t.Fatal("logout was confirmed before receiving PUB")
 	}
+}
+
+func serveLogoutCoreFixture(listener net.Listener) <-chan bool {
+	published := make(chan bool, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = io.WriteString(conn, "INFO {\"server_id\":\"fixture\",\"cluster\":\"fixture-cluster\",\"version\":\"2.1.9\",\"proto\":1,\"headers\":false,\"max_payload\":1048576}\r\n")
+		lines := bufio.NewScanner(conn)
+		for lines.Scan() {
+			command := lines.Text()
+			switch {
+			case command == "PING":
+				if _, err := io.WriteString(conn, "PONG\r\n"); err != nil {
+					return
+				}
+			case strings.HasPrefix(command, "PUB "):
+				published <- command == "PUB fixture.loggedout 7" && lines.Scan() && lines.Text() == "fixture"
+			}
+		}
+	}()
+	return published
 }
 
 func TestHistoryConnectionCancellationInterruptsHandshake(t *testing.T) {

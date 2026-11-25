@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,7 +53,7 @@ func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, us
 	if p.url == "" {
 		return errors.New("NATS history publisher is unconfigured")
 	}
-	return p.withBoundedConnection(ctx, "", nil, func(conn *nats.Conn) error {
+	return p.withBoundedConnection(ctx, natsPeer{}, func(conn *nats.Conn) error {
 		js, err := conn.JetStream()
 		if err != nil {
 			return err
@@ -71,20 +72,7 @@ func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, us
 // PublishLogout preserves Core NATS routing. Flush confirms that the server
 // processed the publish, with no reconnect buffer or subscriber ack.
 func (p *natsProducer) PublishLogout(ctx context.Context, subject string, payload []byte, eventID string) error {
-	var peer string
-	var peerTLS *tls.Config
-	if p.conn != nil {
-		// The connected URL carries the same credentials used by the
-		// ordinary producer, including for an implicitly discovered peer.
-		peer = p.conn.ConnectedUrl()
-		if state, err := p.conn.TLSConnectionState(); err == nil {
-			peerTLS = &tls.Config{ServerName: state.ServerName}
-		}
-		if peer != p.conn.ConnectedUrl() {
-			peer = ""
-		}
-	}
-	return p.withBoundedConnection(ctx, peer, peerTLS, func(conn *nats.Conn) error {
+	return p.withBoundedConnection(ctx, connectedNATSPeer(p.conn), func(conn *nats.Conn) error {
 		message := nats.NewMsg(subject)
 		message.Data = payload
 		message.Header.Set("Nats-Msg-Id", eventIDForSubject(subject, eventID))
@@ -106,7 +94,56 @@ func eventIDForSubject(subject, eventID string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(subject+"\x00"+eventID)))
 }
 
-func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, peerTLS *tls.Config, use func(*nats.Conn) error) error {
+type natsPeer struct {
+	endpoint   string
+	serverID   string
+	discovered []string
+	tls        *tls.Config
+}
+
+func connectedNATSPeer(conn *nats.Conn) natsPeer {
+	if conn == nil {
+		return natsPeer{}
+	}
+	// The URL includes the credentials inherited from the configured
+	// connection, including when the client discovered this peer.
+	peer := natsPeer{
+		endpoint:   conn.ConnectedUrl(),
+		serverID:   conn.ConnectedServerId(),
+		discovered: conn.DiscoveredServers(),
+	}
+	if state, err := conn.TLSConnectionState(); err == nil {
+		peer.tls = &tls.Config{ServerName: state.ServerName}
+	}
+	if peer.endpoint != conn.ConnectedUrl() || peer.serverID != conn.ConnectedServerId() {
+		return natsPeer{}
+	}
+	return peer
+}
+
+func (peer natsPeer) sameRoute(conn *nats.Conn) bool {
+	// A broker can acknowledge a publish from another account without
+	// reaching the original subscribers. Check the broker and credentials.
+	endpoint := conn.ConnectedUrl()
+	sameServer := peer.serverID != "" && peer.serverID == conn.ConnectedServerId()
+	if !sameServer && !slices.ContainsFunc(peer.discovered, func(advertised string) bool {
+		return sameNATSDialTarget(advertised, endpoint)
+	}) {
+		return false
+	}
+	active, activeErr := url.Parse(peer.endpoint)
+	other, otherErr := url.Parse(endpoint)
+	if activeErr != nil || otherErr != nil || active.User.String() != other.User.String() {
+		return false
+	}
+	if peer.tls == nil {
+		return true
+	}
+	_, err := conn.TLSConnectionState()
+	return err == nil || other.Scheme == "wss"
+}
+
+func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer, use func(*nats.Conn) error) error {
 	deadline, bounded := ctx.Deadline()
 	if !bounded {
 		return errors.New("NATS history publication requires a deadline")
@@ -114,37 +151,33 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, p
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if peer == "" {
+	if peer.endpoint == "" {
 		return withNATSConnection(ctx, p.url, nil, use)
 	}
-	if sameNATSDialTarget(p.url, peer) {
-		return withNATSConnection(ctx, peer, peerTLS, use)
+	configured, configuredTLS := natsFallback(p.url, peer.endpoint)
+	if configured == "" {
+		return withNATSConnection(ctx, peer.endpoint, peer.tls, use)
 	}
 
 	// A discovered peer may be the only reachable broker. Give it a head
 	// start, then try the configured servers without shortening its deadline.
-	preferred, stopPreferred := startNATSConnection(ctx, peer, peerTLS)
+	preferred, stopPreferred := startNATSConnection(ctx, peer.endpoint, peer.tls)
 	defer stopPreferred()
 	delay := time.NewTimer(min(250*time.Millisecond, time.Until(deadline)/4))
 	defer delay.Stop()
-	configuredTLS := peerTLS.Clone()
-	if configuredTLS != nil {
-		// The NATS client selects the verification name for each configured
-		// server. The discovered peer's inherited name applies only to it.
-		configuredTLS.ServerName = ""
-	}
 	select {
 	case conn := <-preferred:
 		if conn != nil {
 			return useNATSConnection(ctx, conn, use)
 		}
-		return withNATSConnection(ctx, p.url, configuredTLS, use)
+		return withNATSConnection(ctx, configured, configuredTLS, use)
 	case <-delay.C:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	fallback, stopFallback := startNATSConnection(ctx, p.url, configuredTLS)
+	fallback, stopFallback := startNATSConnection(ctx, configured, configuredTLS)
 	defer stopFallback()
+	var parkedFallback *nats.Conn
 	for preferred != nil || fallback != nil {
 		select {
 		case conn := <-preferred:
@@ -152,12 +185,18 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, p
 				stopFallback()
 				return useNATSConnection(ctx, conn, use)
 			}
+			if parkedFallback != nil {
+				return useNATSConnection(ctx, parkedFallback, use)
+			}
 			preferred = nil
 		case conn := <-fallback:
-			if conn != nil {
+			if conn != nil && (preferred == nil || peer.sameRoute(conn)) {
 				stopPreferred()
 				return useNATSConnection(ctx, conn, use)
 			}
+			// Keep a different route ready for a definite failure of the
+			// active peer. It cannot claim a delivery for the active route.
+			parkedFallback = conn
 			fallback = nil
 		case <-ctx.Done():
 			return ctx.Err()
@@ -220,22 +259,36 @@ func useNATSConnection(ctx context.Context, conn *nats.Conn, use func(*nats.Conn
 	return use(conn)
 }
 
-func sameNATSDialTarget(configured, peer string) bool {
+func natsFallback(configured, peer string) (string, *tls.Config) {
 	// Match the SDK's treatment of trailing slashes and empty list entries.
-	var endpoint string
+	var entries []string
 	for _, entry := range strings.Split(configured, ",") {
-		entry = strings.TrimSuffix(strings.TrimSpace(entry), "/")
-		if entry == "" {
+		if strings.TrimSuffix(strings.TrimSpace(entry), "/") != "" {
+			entries = append(entries, entry)
+		}
+	}
+	if len(entries) == 0 {
+		entries = append(entries, nats.DefaultURL)
+	}
+	remaining := entries[:0]
+	var tlsConfig *tls.Config
+	for _, entry := range entries {
+		endpoint := strings.TrimSuffix(strings.TrimSpace(entry), "/")
+		if !sameNATSDialTarget(endpoint, peer) {
+			remaining = append(remaining, entry)
 			continue
 		}
-		if endpoint != "" {
-			return false
+		// The SDK applies an explicit TLS scheme to the entire list. Keep
+		// that policy if the explicit TLS endpoint is handled as the peer.
+		scheme, _, _ := strings.Cut(strings.ToLower(endpoint), "://")
+		if scheme == "tls" || scheme == "wss" {
+			tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
-		endpoint = entry
 	}
-	if endpoint == "" {
-		endpoint = nats.DefaultURL
-	}
+	return strings.Join(remaining, ","), tlsConfig
+}
+
+func sameNATSDialTarget(endpoint, peer string) bool {
 	if !strings.Contains(endpoint, "://") {
 		endpoint = "nats://" + endpoint
 	}
