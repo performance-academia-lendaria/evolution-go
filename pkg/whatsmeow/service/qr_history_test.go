@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
@@ -36,6 +37,27 @@ import (
 )
 
 const historyFixtureJID = "15551234007:42@s.whatsapp.net"
+
+func TestQRHistoryRechecksWithoutLocalWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		client := &MyClient{run: &clientRun{receiptSession: &receiptSession{}}}
+		checks := make(chan struct{}, 2)
+		go client.consumeReceiptHistory(ctx, nil, func(context.Context) (*qrauth.HistoryJob, time.Time, func(), error) {
+			checks <- struct{}{}
+			return nil, time.Time{}, nil, nil
+		})
+		<-checks
+		time.Sleep(historyIdleRecheck)
+		synctest.Wait()
+		select {
+		case <-checks:
+		default:
+			t.Fatal("idle history worker missed the scheduled durable queue check")
+		}
+	})
+}
 
 type historyFixtureRepository struct {
 	instance_repository.InstanceRepository

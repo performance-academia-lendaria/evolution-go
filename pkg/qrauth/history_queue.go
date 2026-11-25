@@ -102,18 +102,26 @@ func (q *HistoryQueue) args(extra ...any) []any {
 }
 
 func (q *HistoryQueue) withStore(ctx context.Context, work func(context.Context) error) error {
-	s := q.devices
-	return s.doPairingTxn(ctx, func(tx context.Context) error {
-		if s.db.Dialect == dbutil.Postgres {
-			if err := s.lockPairingJID(tx, q.proof.JID); err != nil {
-				return err
-			}
-			exists, err := s.historyTableInCredentialSchema(tx)
+	return q.withProofStore(ctx, func(tx context.Context) error {
+		if q.devices.db.Dialect == dbutil.Postgres {
+			exists, err := q.devices.historyTableInCredentialSchema(tx)
 			if err != nil {
 				return err
 			}
 			if !exists {
 				return ErrPairingProof
+			}
+		}
+		return work(tx)
+	})
+}
+
+func (q *HistoryQueue) withProofStore(ctx context.Context, work func(context.Context) error) error {
+	s := q.devices
+	return s.doPairingTxn(ctx, func(tx context.Context) error {
+		if s.db.Dialect == dbutil.Postgres {
+			if err := s.lockPairingJID(tx, q.proof.JID); err != nil {
+				return err
 			}
 		}
 		if err := s.verifyIdentity(tx, q.proof.Identity); err != nil {

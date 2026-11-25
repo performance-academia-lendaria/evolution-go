@@ -2,6 +2,7 @@ package whatsmeow_service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -24,8 +25,10 @@ type historyRevocationKey struct {
 	proof    qrauth.PairingAttempt
 }
 
+const historyRevocationReason = events.ConnectFailureLoggedOut
+
 func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut) (bool, error) {
-	if event.Reason != events.ConnectFailureLoggedOut {
+	if event.Reason != historyRevocationReason {
 		return true, nil
 	}
 	run := mycli.run
@@ -68,13 +71,20 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 	if job.queue != nil {
 		save, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 		// Start with the auth transaction so a stalled instance connection
-		// cannot delay recording and purging the exact proof. The delay gives
+		// cannot delay recording the exact proof. The delay gives
 		// the live callback the first chance to publish the offline transition.
 		authErr = job.queue.RecordRevocation(save, job.ClientName, 15*time.Second)
 		cancel()
 		durable = authErr == nil
+		if durable {
+			purge, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+			// The durable workers can retry a failed purge independently of
+			// this socket. Never undo a recorded proof after an I/O error.
+			_ = job.queue.PurgeRevoked(purge)
+			cancel()
+		}
 	}
-	reason := events.ConnectFailureLoggedOut.String()
+	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, instanceTimeout)
 	current, err = repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
 	cancel()
@@ -96,7 +106,10 @@ func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) 
 			return false
 		}
 		pending := value.(deferredHistoryRevocation)
-		_, durable, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending, historyDatabaseTimeout)
+		current, durable, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending, historyDatabaseTimeout)
+		if current {
+			w.notifyRecoveredHistoryLogout(ctx, pending.QRHistoryRevocation)
+		}
 		if durable {
 			w.deferredHistoryRevocations.Delete(key)
 		}
@@ -123,9 +136,9 @@ func (w *whatsmeowService) ResumeQRHistoryRevocations(ctx context.Context) {
 			if err := w.reconcileQRHistoryRevocation(ctx, auth, owner); err != nil && ctx.Err() == nil {
 				w.loggerWrapper.GetLogger(owner).LogWarn("QR history revocation reconciliation remains pending")
 			}
-		}
-		if err := w.resumeQRHistoryRevocation(ctx, owner); err != nil && ctx.Err() == nil {
-			w.loggerWrapper.GetLogger(owner).LogWarn("QR history revocation cleanup remains pending")
+			if err := w.resumeQRHistoryRevocation(ctx, auth, owner); err != nil && ctx.Err() == nil {
+				w.loggerWrapper.GetLogger(owner).LogWarn("QR history revocation cleanup remains pending")
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -142,21 +155,37 @@ func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, aut
 	if err != nil || job == nil {
 		return err
 	}
-	save, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
-	_, err = w.instanceRepository.RecordQRHistoryRevocation(save, instance_model.QRHistoryRevocation{
+	purge, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+	purgeErr := auth.HistoryQueue(job.InstanceID, job.Proof).PurgeRevoked(purge)
+	cancel()
+	revocation := instance_model.QRHistoryRevocation{
 		InstanceID: job.InstanceID, AuthStoreID: job.Proof.StoreID, AuthGeneration: job.Proof.Generation,
 		JID: job.Proof.JID.String(), CredentialFingerprint: job.Proof.Fingerprint, ClientName: owner,
-	}, events.ConnectFailureLoggedOut.String())
-	cancel()
-	if err != nil {
-		return err
 	}
+	reason := historyRevocationReason.String()
+	save, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+	current, err := w.instanceRepository.RecordQRHistoryRevocation(save, revocation, reason)
+	cancel()
+	if errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
+		status, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+		var statusErr error
+		current, statusErr = w.instanceRepository.MarkQRHistoryRevocationOffline(status, revocation, reason)
+		cancel()
+		err = errors.Join(err, statusErr)
+	}
+	if current {
+		w.notifyRecoveredHistoryLogout(ctx, revocation)
+	}
+	if err != nil {
+		return errors.Join(err, purgeErr)
+	}
+	// The instance ledger now owns any remaining cleanup.
 	ack, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 	defer cancel()
 	return auth.CompleteHistoryRevocation(ack, job)
 }
 
-func (w *whatsmeowService) resumeQRHistoryRevocation(ctx context.Context, owner string) error {
+func (w *whatsmeowService) resumeQRHistoryRevocation(ctx context.Context, devices *qrauth.DeviceStore, owner string) error {
 	claim, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 	job, err := w.instanceRepository.ClaimQRHistoryRevocation(claim, owner)
 	stop()
@@ -170,10 +199,6 @@ func (w *whatsmeowService) resumeQRHistoryRevocation(ctx context.Context, owner 
 	if err != nil {
 		return err
 	}
-	devices, err := w.openCredentialStore(cleanup, true)
-	if err != nil {
-		return err
-	}
 	queue := devices.HistoryQueue(job.InstanceID, qrauth.PairingAttempt{
 		Identity: qrauth.Identity{StoreID: job.AuthStoreID, Generation: job.AuthGeneration},
 		JID:      jid, Fingerprint: job.CredentialFingerprint,
@@ -184,4 +209,32 @@ func (w *whatsmeowService) resumeQRHistoryRevocation(ctx context.Context, owner 
 	save, finish := context.WithTimeout(ctx, historyDatabaseTimeout)
 	defer finish()
 	return w.instanceRepository.CompleteQRHistoryRevocation(save, job)
+}
+
+func (w *whatsmeowService) notifyRecoveredHistoryLogout(ctx context.Context, job instance_model.QRHistoryRevocation) {
+	read, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+	defer cancel()
+	instance, err := w.instanceRepository.GetInstanceByIDContext(read, job.InstanceID.String())
+	if err != nil || instance == nil || instance.Connected || instance.PendingPairingJID != nil ||
+		instance.ClientName != job.ClientName || instance.Jid != job.JID || instance.DisconnectReason != historyRevocationReason.String() ||
+		instance.QRAuthStoreID == nil || *instance.QRAuthStoreID != job.AuthStoreID ||
+		instance.QRAuthGeneration == nil || *instance.QRAuthGeneration != job.AuthGeneration ||
+		instance.QRCredentialFingerprint == nil || *instance.QRCredentialFingerprint != job.CredentialFingerprint {
+		return
+	}
+	if w.userInfoCache != nil {
+		w.userInfoCache.Delete(instance.Token)
+	}
+	const event = "LoggedOut"
+	payload, err := json.Marshal(map[string]any{
+		"event": event, "instanceToken": instance.Token, "instanceId": instance.Id, "instanceName": instance.Name,
+		"data": map[string]any{"Reason": historyRevocationReason, "reason": historyRevocationReason.String()},
+	})
+	if err != nil {
+		return
+	}
+	go w.CallWebhook(instance, instance.Id+".loggedout", payload)
+	if w.config.AmqpGlobalEnabled || w.config.NatsGlobalEnabled {
+		go w.SendToGlobalQueues(event, payload, instance.Id)
+	}
 }

@@ -96,12 +96,12 @@ func (q *HistoryQueue) checkNotRevoked(ctx context.Context, required bool) error
 	return err
 }
 
-// RecordRevocation keeps the exact proof and removes its history atomically,
-// even if the SDK credential is already absent or has been replaced.
+// RecordRevocation persists the fence independently of cleanup. A failed
+// purge must not undo the proof needed to retry it after a restart.
 func (q *HistoryQueue) RecordRevocation(ctx context.Context, owner string, retryAfter time.Duration) error {
 	now := time.Now()
 	return q.devices.retryAuthWrite(ctx, func() error {
-		return q.withStore(ctx, func(tx context.Context) error {
+		return q.withProofStore(ctx, func(tx context.Context) error {
 			s := q.devices
 			present, err := s.historyRevocationTablePresent(tx)
 			if err != nil {
@@ -110,12 +110,10 @@ func (q *HistoryQueue) RecordRevocation(ctx context.Context, owner string, retry
 			if !present {
 				return ErrPairingProof
 			}
-			if _, err := s.db.Exec(tx, "INSERT INTO "+s.historyRevocationTable()+" ("+authRevocationKey+", client_name, confirmed_at, retry_at)"+
+			_, err = s.db.Exec(tx, "INSERT INTO "+s.historyRevocationTable()+" ("+authRevocationKey+", client_name, confirmed_at, retry_at)"+
 				" VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT ("+authRevocationKey+") DO NOTHING",
-				q.args(owner, now.UnixMilli(), now.Add(retryAfter).UnixMilli())...); err != nil {
-				return err
-			}
-			return q.purgeHistory(tx)
+				q.args(owner, now.UnixMilli(), now.Add(retryAfter).UnixMilli())...)
+			return err
 		})
 	})
 }
@@ -183,7 +181,7 @@ func (s *DeviceStore) ClaimHistoryRevocation(ctx context.Context, owner string, 
 func (s *DeviceStore) CompleteHistoryRevocation(ctx context.Context, job *HistoryRevocation) error {
 	queue := s.HistoryQueue(job.InstanceID, job.Proof)
 	return s.retryAuthWrite(ctx, func() error {
-		return queue.withStore(ctx, func(tx context.Context) error {
+		return queue.withProofStore(ctx, func(tx context.Context) error {
 			present, err := s.historyRevocationTablePresent(tx)
 			if err != nil {
 				return err

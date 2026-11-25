@@ -24,6 +24,7 @@ const historyWorkTimeout = 45 * time.Second
 const historyClaimTimeout = 2 * time.Minute
 const historyDeliveryTimeout = 5 * time.Second
 const historyDeliveryLimit = 4
+const historyIdleRecheck = 30 * time.Second
 
 type historySocket interface {
 	DownloadHistorySync(context.Context, *waE2E.HistorySyncNotification, bool) (*waHistorySync.HistorySync, error)
@@ -130,20 +131,19 @@ func (mycli *MyClient) consumeReceiptHistory(ctx context.Context, wake <-chan st
 			}
 			continue
 		}
-		var timer *time.Timer
-		var dueSignal <-chan time.Time
+		// A different process can advance the durable queue without waking
+		// this worker, even when this phase currently has no matching rows.
+		delay := historyIdleRecheck
 		if !due.IsZero() {
-			timer = time.NewTimer(time.Until(due))
-			dueSignal = timer.C
+			delay = min(delay, time.Until(due))
 		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 		case <-wake:
-		case <-dueSignal:
+		case <-timer.C:
 		}
-		if timer != nil {
-			timer.Stop()
-		}
+		timer.Stop()
 	}
 }
 
