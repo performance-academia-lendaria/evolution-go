@@ -18,9 +18,14 @@ type logoutPublisher interface {
 	PublishLogout(context.Context, string, []byte, string) error
 }
 
+type confirmedLogoutWebhook interface {
+	HistoryDestinations(string) []string
+	DeliverLogout(context.Context, []byte, string, string, func(func() error) error) error
+}
+
 type logoutDestination struct {
 	key  string
-	send func(context.Context, []byte, string) error
+	send func(context.Context, []byte, string, func(func() error) error) error
 }
 
 func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owner string) {
@@ -103,21 +108,20 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		hold, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
 		deadline, _ := hold.Deadline()
 		send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
-		accepted := false
-		err := w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance) error {
-			if err := checkRoute(current); err != nil {
-				return err
-			}
-			err := destination.send(send, payload, eventID)
-			accepted = err == nil
-			return err
+		err := destination.send(send, payload, eventID, func(dispatch func() error) error {
+			return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance) error {
+				if err := checkRoute(current); err != nil {
+					return err
+				}
+				return dispatch()
+			})
 		})
 		stop()
 		cancel()
 		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 			return err
 		}
-		if !accepted {
+		if err != nil {
 			deliveryErr = errors.Join(deliveryErr, err)
 			continue
 		}
@@ -157,17 +161,26 @@ func logoutPayload(instance *instance_model.Instance, onConnect *bool) ([]byte, 
 
 func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance) []logoutDestination {
 	var destinations []logoutDestination
-	add := func(kind, endpoint, address string, send func(context.Context, []byte, string) error) {
+	add := func(kind, endpoint, address string, send func(context.Context, []byte, string, func(func() error) error) error) {
 		key := fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+endpoint+"\x00"+address)))
 		destinations = append(destinations, logoutDestination{key: key, send: send})
 	}
 	publish := func(producer producer_interfaces.Producer, kind, endpoint, address string) {
-		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string) error {
+		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string, authorize func(func() error) error) error {
 			target, ok := producer.(logoutPublisher)
 			if !ok {
 				return errors.New("configured producer cannot confirm a logout")
 			}
-			return target.PublishLogout(ctx, address, payload, eventID)
+			accepted := false
+			err := authorize(func() error {
+				err := target.PublishLogout(ctx, address, payload, eventID)
+				accepted = err == nil
+				return err
+			})
+			if accepted {
+				return nil
+			}
+			return err
 		})
 	}
 
@@ -184,15 +197,15 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 			publish(w.websocketProducer, "websocket", "", instance.Id)
 		}
 		if instance.Webhook != "" && instance.Webhook != "disabled" {
-			webhook, ok := w.webhookProducer.(confirmedWebhook)
+			webhook, ok := w.webhookProducer.(confirmedLogoutWebhook)
 			if !ok {
-				add("webhook", instance.Webhook, "", func(context.Context, []byte, string) error {
+				add("webhook", instance.Webhook, "", func(context.Context, []byte, string, func(func() error) error) error {
 					return errors.New("configured webhook cannot confirm a logout")
 				})
 			} else {
 				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
-					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string) error {
-						return webhook.DeliverHistory(ctx, payload, endpoint, eventID)
+					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string, authorize func(func() error) error) error {
+						return webhook.DeliverLogout(ctx, payload, endpoint, eventID, authorize)
 					})
 				}
 			}

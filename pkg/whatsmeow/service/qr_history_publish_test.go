@@ -2,8 +2,10 @@ package whatsmeow_service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -332,7 +334,8 @@ func TestQRHistoryBrokerConfirmation(t *testing.T) {
 		_ = js.DeleteStream(stream + "_NO_ACK")
 		_ = js.DeleteStream(stream + "_SEALED")
 	})
-	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{queue, queue + ".global"}}); err != nil {
+	localLogoutSubject, globalLogoutSubject := queue+".local.loggedout", queue+".global.loggedout"
+	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{queue, queue + ".global", localLogoutSubject, globalLogoutSubject}}); err != nil {
 		t.Fatal(err)
 	}
 	producer := nats_producer.NewNatsProducer(natsURL, false, nil, log)
@@ -410,7 +413,17 @@ func TestQRHistoryBrokerConfirmation(t *testing.T) {
 		t.Fatalf("Core NATS rejected the existing logout route: %v", err)
 	}
 	coreMessage, err := core.NextMsg(time.Second)
-	if err != nil || string(coreMessage.Data) != string(logout) || coreMessage.Header.Get("Nats-Msg-Id") != logoutID {
+	expectedCoreID := fmt.Sprintf("%x", sha256.Sum256([]byte(unregistered+"\x00"+logoutID)))
+	if err != nil || string(coreMessage.Data) != string(logout) || coreMessage.Header.Get("Nats-Msg-Id") != expectedCoreID {
 		t.Fatalf("Core NATS did not receive the logout on the expected route: %v", err)
+	}
+	for _, subject := range []string{localLogoutSubject, globalLogoutSubject, localLogoutSubject} {
+		if err := producer.(logoutPublisher).PublishLogout(ctx, subject, logout, logoutID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err = js.StreamInfo(stream, nats.Context(ctx))
+	if err != nil || info.State.Msgs != 4 {
+		t.Fatalf("JetStream deduplicated different logout subjects in the same stream: %v", err)
 	}
 }

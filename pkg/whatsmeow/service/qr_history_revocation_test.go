@@ -296,7 +296,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_history_revocation_outbox RENAME TO fixture_revocation_outbox"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
+			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); dispatch || !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 				t.Fatalf("missing migration did not defer the exact verified revocation: %v", err)
 			}
 			if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1", id).Scan(&kept); err != nil || kept != 0 {
@@ -306,6 +306,17 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatalf("fallback left the exact revoked credential marked online: %v", err)
 			}
 			if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN notification_due_at TO fixture_due_at").Error; err != nil {
+				t.Fatal(err)
+			}
+			recovery.retryDeferredHistoryRevocations(ctx)
+			key := historyRevocationKey{id, newClient.run.receiptSession.historyProof}
+			if _, pending := recovery.deferredHistoryRevocations.Load(key); !pending {
+				t.Fatal("the staged instance ledger discarded the only pending notification")
+			}
+			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at").Error; err != nil {
 				t.Fatal(err)
 			}
 			if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_revocation_outbox RENAME TO qr_auth_history_revocation_outbox"); err != nil {
@@ -454,6 +465,18 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		// Model a callback that must mutate the very same instance before
+		// acknowledging. The publisher must have released its DB fences.
+		update := db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 1299755))", id).Error; err != nil {
+				return err
+			}
+			return tx.Exec("UPDATE instances SET connected = false WHERE id = ?", id).Error
+		})
+		if update != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		data["key"] = r.Header.Get("Idempotency-Key")
 		payloads <- data
 		w.WriteHeader(http.StatusNoContent)
@@ -534,6 +557,12 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		t.Fatalf("notification did not reach the broker: %v", err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("notification did not attempt the broker")
+	}
+	var locked uuid.UUID
+	lockErr := db.Raw("SELECT id FROM instances WHERE id = ? FOR UPDATE NOWAIT", id).Scan(&locked).Error
+	var conflict interface{ SQLState() string }
+	if !errors.As(lockErr, &conflict) || conflict.SQLState() != "55P03" {
+		t.Fatalf("a route update could pass the dispatch fence: %v", lockErr)
 	}
 	if err := recovery.resumeQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
 		t.Fatalf("broker activity blocked revocation cleanup: %v", err)
@@ -641,7 +670,7 @@ func checkAuthDeliveryFence(t *testing.T, queue *qrauth.HistoryQueue, job *qraut
 		t.Fatalf("could not start a fenced history delivery: %v", err)
 	}
 	probe, stop := context.WithTimeout(ctx, 120*time.Millisecond)
-	err := other.HistoryQueue(id, proof).RecordRevocation(probe, receiptTestOwner, nil)
+	_, err := other.HistoryQueue(id, proof).RecordRevocation(probe, receiptTestOwner, nil)
 	stop()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("another authentication pool committed a revocation during a delivery: %v", err)

@@ -61,7 +61,22 @@ func (p *webhookProducer) HistoryDestinations(instanceURL string) []string {
 // DeliverHistory reports the HTTP result so the history queue can retain a
 // failed destination and record confirmed ones independently.
 func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, endpoint string, key string) error {
-	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	return deliverConfirmedWebhook(ctx, payload, endpoint, key, nil)
+}
+
+func (p *webhookProducer) DeliverLogout(ctx context.Context, payload []byte, endpoint, key string, authorize func(func() error) error) error {
+	// A fresh connection prevents transport retries after the fence has
+	// released a request which may have reached the recipient.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
+	defer transport.CloseIdleConnections()
+	return deliverConfirmedWebhook(ctx, payload, endpoint, key, fencedWebhookTransport{
+		RoundTripper: transport, authorize: authorize,
+	})
+}
+
+func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper) error {
+	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || req.Method != http.MethodPost || req.Response == nil ||
 			(req.Response.StatusCode != http.StatusTemporaryRedirect && req.Response.StatusCode != http.StatusPermanentRedirect) {
 			return http.ErrUseLastResponse
@@ -80,6 +95,10 @@ func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, en
 	req.Header.Set("Idempotency-Key", key)
 	resp, err := client.Do(req)
 	if err != nil {
+		var fence *webhookFenceError
+		if errors.As(err, &fence) {
+			return fence.cause
+		}
 		return errors.New("history webhook request failed")
 	}
 	defer resp.Body.Close()

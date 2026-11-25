@@ -57,25 +57,29 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut) (boo
 	if run.pairingDevices != nil {
 		job.queue = run.pairingDevices.HistoryQueue(id, proof)
 	}
-	current, durable, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job, 8*time.Second)
-	if !durable {
+	handedOff, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job, 8*time.Second)
+	if !handedOff {
 		if w, ok := mycli.service.(*whatsmeowService); ok {
 			w.deferredHistoryRevocations.LoadOrStore(historyRevocationKey{id, proof}, job)
 		}
 	}
-	return current, err
+	// Protected revocations use the durable dispatcher for both live and
+	// recovered events. A partial migration can defer that dispatch.
+	return false, err
 }
 
-func persistHistoryRevocation(ctx context.Context, repo instance_repository.InstanceRepository, job deferredHistoryRevocation, instanceTimeout time.Duration) (current, durable bool, err error) {
+func persistHistoryRevocation(ctx context.Context, repo instance_repository.InstanceRepository, job deferredHistoryRevocation, instanceTimeout time.Duration) (bool, error) {
 	var authErr error
+	var metadataSaved bool
+	var proofSaved bool
 	if job.queue != nil {
 		save, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+2*historyDatabaseTimeout)
 		// Start with the auth transaction so a stalled instance connection
 		// cannot delay recording the exact proof.
-		authErr = job.queue.RecordRevocation(save, job.ClientName, job.OnConnect)
+		metadataSaved, authErr = job.queue.RecordRevocation(save, job.ClientName, job.OnConnect)
 		cancel()
-		durable = authErr == nil
-		if durable {
+		proofSaved = authErr == nil
+		if proofSaved {
 			purge, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 			// The durable workers can retry a failed purge independently of
 			// this socket. Never undo a recorded proof after an I/O error.
@@ -85,33 +89,33 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 	}
 	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, instanceTimeout)
-	current, err = repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
+	_, err := repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
 	cancel()
 	if err == nil {
-		return false, true, nil
+		return true, nil
 	}
 	if errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
-		// In a staged upgrade the instance proof is already committed.
-		// A live callback can still dispatch when auth has no durable copy.
-		return current && !durable, true, err
+		// The instance proof is already committed, but only an auth
+		// record with the original metadata can retry the notification.
+		return metadataSaved, err
 	}
 	if job.queue != nil && errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
-		if !durable {
+		if !proofSaved {
 			// Keep the exact legacy cleanup during a staggered migration.
 			// The durable confirmation still needs to be retried.
 			purge, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 			purgeErr := job.queue.PurgeRevoked(purge)
 			cancel()
 			if purgeErr != nil {
-				return false, false, errors.Join(err, authErr, purgeErr)
+				return false, errors.Join(err, authErr, purgeErr)
 			}
 		}
 		status, finish := context.WithTimeout(ctx, historyDatabaseTimeout)
 		defer finish()
-		current, statusErr := repo.MarkQRHistoryRevocationOffline(status, job.QRHistoryRevocation, reason)
-		return current && !durable, durable, errors.Join(err, authErr, statusErr)
+		_, statusErr := repo.MarkQRHistoryRevocationOffline(status, job.QRHistoryRevocation, reason)
+		return metadataSaved, errors.Join(err, authErr, statusErr)
 	}
-	return false, durable, errors.Join(err, authErr)
+	return metadataSaved, errors.Join(err, authErr)
 }
 
 func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) {
@@ -120,8 +124,8 @@ func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) 
 			return false
 		}
 		pending := value.(deferredHistoryRevocation)
-		_, durable, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending, historyDatabaseTimeout)
-		if durable {
+		handedOff, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending, historyDatabaseTimeout)
+		if handedOff {
 			w.deferredHistoryRevocations.Delete(key)
 		}
 		return true

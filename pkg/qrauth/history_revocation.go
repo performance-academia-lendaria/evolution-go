@@ -112,17 +112,22 @@ func (q *HistoryQueue) checkNotRevoked(ctx context.Context, required bool) error
 
 // RecordRevocation persists the fence independently of cleanup. A failed
 // purge must not undo the proof needed to retry it after a restart.
-func (q *HistoryQueue) RecordRevocation(ctx context.Context, owner string, onConnect *bool) error {
+func (q *HistoryQueue) RecordRevocation(ctx context.Context, owner string, onConnect *bool) (bool, error) {
 	now := time.Now()
-	return q.devices.retryAuthWrite(ctx, func() error {
+	var metadataSaved bool
+	err := q.devices.retryAuthWrite(ctx, func() error {
 		return q.withHistoryDeliveryLock(ctx, func(fence context.Context) error {
-			return q.recordRevocation(fence, owner, onConnect, now)
+			var err error
+			metadataSaved, err = q.recordRevocation(fence, owner, onConnect, now)
+			return err
 		})
 	})
+	return err == nil && metadataSaved, err
 }
 
-func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, onConnect *bool, now time.Time) error {
-	return q.withProofStore(ctx, func(tx context.Context) error {
+func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, onConnect *bool, now time.Time) (bool, error) {
+	var metadataSaved bool
+	err := q.withProofStore(ctx, func(tx context.Context) error {
 		s := q.devices
 		present, err := s.historyRevocationTablePresent(tx)
 		if err != nil {
@@ -148,8 +153,10 @@ func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, onCon
 				".on_connect IS NULL AND excluded.on_connect IS NOT NULL"
 		}
 		_, err = s.db.Exec(tx, "INSERT INTO "+table+" ("+columns+") VALUES ("+values+") ON CONFLICT ("+authRevocationKey+") "+conflict, args...)
+		metadataSaved = available && err == nil
 		return err
 	})
+	return err == nil && metadataSaved, err
 }
 
 func (s *DeviceStore) ClaimHistoryRevocation(ctx context.Context, owner string, lease time.Duration) (job *HistoryRevocation, err error) {

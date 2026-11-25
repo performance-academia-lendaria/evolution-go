@@ -92,7 +92,10 @@ func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *in
 			return gorm.ErrRecordNotFound
 		}
 		var current instance_model.Instance
-		err := qrRevokedAssignment(tx, job.QRHistoryRevocation).Where("connected = false").Take(&current).Error
+		// Ordinary config writes also take a row lock. Hold a share lock
+		// through dispatch, even if the writer doesn't use QR advisory locks.
+		err := qrRevokedAssignment(tx, job.QRHistoryRevocation).Where("connected = false").
+			Clauses(clause.Locking{Strength: "SHARE"}).Take(&current).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrQRLogoutAssignmentChanged
 		}

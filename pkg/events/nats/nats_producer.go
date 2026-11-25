@@ -18,8 +18,7 @@ func (p *natsProducer) PublishHistory(ctx context.Context, subject string, paylo
 	return p.withHistoryStream(ctx, subject, func(js nats.JetStreamContext, stream string) error {
 		message := nats.NewMsg(subject)
 		message.Data = payload
-		key := sha256.Sum256([]byte(subject + "\x00" + eventID))
-		ack, err := js.PublishMsg(message, nats.ExpectStream(stream), nats.MsgId(fmt.Sprintf("%x", key)), nats.Context(ctx))
+		ack, err := js.PublishMsg(message, nats.ExpectStream(stream), nats.MsgId(eventIDForSubject(subject, eventID)), nats.Context(ctx))
 		if err != nil {
 			return err
 		}
@@ -69,7 +68,7 @@ func (p *natsProducer) PublishLogout(ctx context.Context, subject string, payloa
 	return p.withBoundedConnection(ctx, func(conn *nats.Conn) error {
 		message := nats.NewMsg(subject)
 		message.Data = payload
-		message.Header.Set("Nats-Msg-Id", eventID)
+		message.Header.Set("Nats-Msg-Id", eventIDForSubject(subject, eventID))
 		if err := conn.PublishMsg(message); err != nil {
 			return err
 		}
@@ -78,6 +77,10 @@ func (p *natsProducer) PublishLogout(ctx context.Context, subject string, payloa
 		}
 		return conn.LastError()
 	})
+}
+
+func eventIDForSubject(subject, eventID string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(subject+"\x00"+eventID)))
 }
 
 func (p *natsProducer) withBoundedConnection(ctx context.Context, use func(*nats.Conn) error) error {
