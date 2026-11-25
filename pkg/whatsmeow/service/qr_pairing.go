@@ -227,7 +227,7 @@ func (mycli *MyClient) confirmQRPairing(jid string, event any) bool {
 		return true
 	}
 	mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not confirm saved device pairing", mycli.userID)
-	if mycli.run != nil && terminalQRPairingError(err) {
+	if mycli.run != nil && mycli.terminalPairingConfirmation(err) {
 		mycli.retireFailedReceiptSession()
 	} else if mycli.run != nil {
 		retrying := &mycli.run.pairingRetry
@@ -250,6 +250,12 @@ func (mycli *MyClient) persistPairingEvent(jid string, event any) error {
 
 func terminalQRPairingError(err error) bool {
 	return errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, instance_repository.ErrQRCommandConflict)
+}
+
+func (mycli *MyClient) terminalPairingConfirmation(err error) bool {
+	session := mycli.run.receiptSession
+	return terminalQRPairingError(err) ||
+		(session != nil && session.restored != nil && errors.Is(err, qrauth.ErrPairingProof))
 }
 
 func (mycli *MyClient) hasConfirmedPairing(jid string) bool {
@@ -330,7 +336,7 @@ func (mycli *MyClient) retryQRPairingPersistence(jid string, event any, retrying
 				}
 				return
 			}
-			if terminalQRPairingError(err) {
+			if mycli.terminalPairingConfirmation(err) {
 				mycli.retireFailedReceiptSession()
 				return
 			}

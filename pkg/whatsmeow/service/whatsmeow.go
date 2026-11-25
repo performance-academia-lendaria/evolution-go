@@ -276,18 +276,7 @@ func (w *whatsmeowService) reconnectClient(instanceId string, expected *whatsmeo
 	}
 	for {
 		value, err, _ := w.reconnects.Do(instanceId, func() (interface{}, error) {
-			unlock := w.lockLifecycle(instanceId)
-			defer unlock()
-			current := w.PairingClient(instanceId)
-			if expected != nil && current != expected {
-				return reconnectResult{}, nil
-			}
-			if expected == nil {
-				if value, found := w.starts.Load(instanceId); found && value.(*clientRun).confirmingReceipt() {
-					return reconnectResult{executed: true, retired: current}, ErrQRPairingPending
-				}
-			}
-			return reconnectResult{executed: true, retired: current}, w.restartClient(instanceId)
+			return w.attemptReconnect(instanceId, expected)
 		})
 		result := value.(reconnectResult)
 		if expected != nil && result.retired != expected && w.PairingClient(instanceId) == expected {
@@ -300,6 +289,21 @@ func (w *whatsmeowService) reconnectClient(instanceId string, expected *whatsmeo
 		}
 		return err
 	}
+}
+
+func (w *whatsmeowService) attemptReconnect(instanceID string, expected *whatsmeow.Client) (reconnectResult, error) {
+	unlock := w.lockLifecycle(instanceID)
+	defer unlock()
+	current := w.PairingClient(instanceID)
+	if expected != nil && current != expected {
+		return reconnectResult{}, nil
+	}
+	if expected == nil {
+		if value, found := w.starts.Load(instanceID); found && value.(*clientRun).confirmingReceipt() {
+			return reconnectResult{}, ErrQRPairingPending
+		}
+	}
+	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID)
 }
 
 func (w *whatsmeowService) restartClient(instanceId string) error {

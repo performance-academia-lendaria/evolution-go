@@ -45,6 +45,13 @@ func (s receiptAppStateStore) PutAppStateVersion(ctx context.Context, name strin
 	return s.AppStateStore.PutAppStateVersion(ctx, name, version, hash)
 }
 
+func (s receiptAppStateStore) DeleteAppStateVersion(ctx context.Context, name string) error {
+	if err := s.run.waitReceiptReady(ctx); err != nil {
+		return err
+	}
+	return s.AppStateStore.DeleteAppStateVersion(ctx, name)
+}
+
 func (run *clientRun) waitReceiptReady(ctx context.Context) error {
 	select {
 	case <-run.ctx.Done():
