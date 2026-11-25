@@ -250,7 +250,7 @@ func (mycli *MyClient) hasConfirmedPairing(jid string) bool {
 
 func (mycli *MyClient) persistQRPairing(jid string) error {
 	if mycli.run == nil {
-		return mycli.instanceRepository.UpdatePairing(context.Background(), mycli.userID, jid, "")
+		return mycli.instanceRepository.UpdatePairing(context.Background(), mycli.userID, jid, "", nil)
 	}
 	mycli.run.pairingWrite.Lock()
 	defer mycli.run.pairingWrite.Unlock()
@@ -265,7 +265,23 @@ func (mycli *MyClient) persistQRPairing(jid string) error {
 	if pending := mycli.pendingQRPairing(); pending != nil && pending.jid == jid {
 		attemptID = pending.attemptID
 	}
-	err := mycli.instanceRepository.UpdatePairing(mycli.run.ctx, mycli.userID, jid, attemptID)
+	ctx, cancel := context.WithTimeout(mycli.run.ctx, 4*time.Second)
+	defer cancel()
+	err := mycli.instanceRepository.UpdatePairing(ctx, mycli.userID, jid, attemptID,
+		func(verifyCtx context.Context, checkpoint instance_model.QRPairingCheckpoint) error {
+			if mycli.run.pairingDevices == nil || mycli.WAClient == nil || mycli.WAClient.Store == nil {
+				return ErrQRPairingPending
+			}
+			attempt, err := pairingAttempt(mycli.WAClient.Store.GetJID(), checkpoint)
+			if err != nil {
+				return err
+			}
+			if attempt.JID.String() != jid || attempt.Fingerprint != qrauth.Fingerprint(mycli.WAClient.Store) {
+				return ErrQRPairingPending
+			}
+			_, err = mycli.run.pairingDevices.RecoverPairing(verifyCtx, attempt)
+			return err
+		})
 	if err == nil {
 		mycli.run.pairedJID.Store(&jid)
 		mycli.run.pairingSaved.Store(true)

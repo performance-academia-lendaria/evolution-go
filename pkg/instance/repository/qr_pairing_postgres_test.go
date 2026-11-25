@@ -50,7 +50,7 @@ func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 		pending.PendingPairingJID == nil || *pending.PendingPairingJID != jid {
 		t.Fatalf("checkpoint did not survive restart or was prematurely confirmed: %v", err)
 	}
-	if err := restarted.UpdatePairing(ctx, id, "different", attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := restarted.UpdatePairing(ctx, id, "different", attempt, nil); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("another device confirmed this pairing: %v", err)
 	}
 	alias := uuid.NewString()
@@ -68,7 +68,7 @@ func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 	if _, _, err := restarted.DeleteQR(ctx, command, nil); !errors.Is(err, ErrQRCommandConflict) {
 		t.Fatalf("force deletion discarded pending credential proof: %v", err)
 	}
-	if err := restarted.UpdatePairing(ctx, id, jid, attempt); err != nil {
+	if err := restarted.UpdatePairing(ctx, id, jid, attempt, nil); err != nil {
 		t.Fatal(err)
 	}
 	if outcome, _, err := restarted.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
@@ -98,7 +98,7 @@ func TestQRPairingConfirmationIsAtomicAndCanBeRetriedAfterRestart(t *testing.T) 
 	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid+"-different", attempt, credentialSaved); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("another device cleared the pending assignment: %v", err)
 	}
-	if err := repo.UpdatePairing(ctx, id, jid, attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repo.UpdatePairing(ctx, id, jid, attempt, nil); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("an unstarted credential was marked connected: %v", err)
 	}
 	if err := repo.BeginQRPairingCredential(ctx, id, owner, jid, attempt, "fixture"); err != nil {
@@ -107,11 +107,11 @@ func TestQRPairingConfirmationIsAtomicAndCanBeRetriedAfterRestart(t *testing.T) 
 	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid, attempt, credentialSaved); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.UpdatePairing(ctx, id, jid, attempt); err != nil {
+	if err := repo.UpdatePairing(ctx, id, jid, attempt, nil); err != nil {
 		t.Fatal(err)
 	}
 	restarted := NewInstanceRepository(db.Session(&gorm.Session{NewDB: true}))
-	if err := restarted.UpdatePairing(ctx, id, jid, attempt); err != nil {
+	if err := restarted.UpdatePairing(ctx, id, jid, attempt, nil); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := restarted.GetInstanceByID(id)
@@ -121,7 +121,7 @@ func TestQRPairingConfirmationIsAtomicAndCanBeRetriedAfterRestart(t *testing.T) 
 	if err := restarted.UpdateLoggedOut(id, jid, "confirmed logout"); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.UpdatePairing(ctx, id, jid, attempt); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := restarted.UpdatePairing(ctx, id, jid, attempt, nil); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("stale event revived a revoked pairing: %v", err)
 	}
 }

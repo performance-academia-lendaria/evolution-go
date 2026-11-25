@@ -47,7 +47,7 @@ type InstanceRepository interface {
 	WithQRAuthStore(ctx context.Context, storeID, generation uuid.UUID, read func() error) error
 	ReleaseUnwrittenQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
 	ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error
-	UpdatePairing(ctx context.Context, id, jid, attemptID string) error
+	UpdatePairing(ctx context.Context, id, jid, attemptID string, verifyReceipt func(context.Context, instance_model.QRPairingCheckpoint) error) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error
 	UpdateProxy(userId string, proxy string) error

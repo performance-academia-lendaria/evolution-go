@@ -33,6 +33,7 @@ func pairingAttempt(jid types.JID, checkpoint instance_model.QRPairingCheckpoint
 
 func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner string, devices *qrauth.DeviceStore, identity qrauth.Identity) func(context.Context, *store.Device) error {
 	var verified *qrauth.PairingAttempt // Protected by pairingWrite.
+	writeMayHaveCommitted := false
 	return func(ctx context.Context, device *store.Device) error {
 		run.pairingWrite.Lock()
 		defer run.pairingWrite.Unlock()
@@ -58,10 +59,6 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 		if err != nil {
 			return err
 		}
-		if err := w.instanceRepository.BeginQRPairingReceipt(saveCtx, id, owner, pending.jid, checkpoint,
-			func(reserveCtx context.Context) error { return devices.ReservePairing(reserveCtx, attempt) }); err != nil {
-			return err
-		}
 		resolve := func(resolveCtx context.Context, write func(context.Context) (bool, error)) error {
 			return w.instanceRepository.ResolveQRPairingReservation(resolveCtx, id, owner, pending.jid, pending.attemptID,
 				func(writeCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
@@ -72,11 +69,26 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 					return write(writeCtx)
 				})
 		}
-		err = resolve(saveCtx, func(writeCtx context.Context) (bool, error) {
-			err := devices.SavePairing(writeCtx, attempt, device)
-			return err == nil, err
-		})
-		if errors.Is(err, qrauth.ErrPairingRolledBack) {
+		var committed bool
+		err = w.instanceRepository.BeginQRPairingReceipt(saveCtx, id, owner, pending.jid, checkpoint,
+			func(reserveCtx context.Context) error { return devices.ReservePairing(reserveCtx, attempt) })
+		if err == nil {
+			err = resolve(saveCtx, func(writeCtx context.Context) (bool, error) {
+				err := devices.SavePairing(writeCtx, attempt, device)
+				if !errors.Is(err, qrauth.ErrPairingRolledBack) {
+					writeMayHaveCommitted = true
+				}
+				committed = err == nil
+				return committed, err
+			})
+		}
+		if committed {
+			// Let the SDK acknowledge the pair. The event handler verifies
+			// the receipt again before publishing the instance as connected.
+			verified = &attempt
+			return nil
+		}
+		if !writeMayHaveCommitted {
 			// The write transaction has ended. Take fresh instance and
 			// authorization locks so cancellation cannot interrupt cleanup.
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -87,10 +99,10 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 				}
 				return false, instance_repository.ErrQRPairingAbandoned
 			})
-			return errors.Join(err, cleanupErr)
+			err = errors.Join(err, cleanupErr)
 		}
 		if err == nil {
-			verified = &attempt
+			return ErrQRPairingPending
 		}
 		return err
 	}

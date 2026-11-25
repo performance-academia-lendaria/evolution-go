@@ -157,6 +157,7 @@ type clientRun struct {
 	pairingGate     sync.Mutex
 	pairingWrite    sync.Mutex
 	pairingWriteJID string // protected by pairingWrite
+	pairingDevices  *qrauth.DeviceStore
 	socket          atomic.Pointer[whatsmeow.Client]
 	writes          *instanceWrites
 	dataMu          sync.Mutex
@@ -551,6 +552,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to create container: %v", cd.Instance.Id, err)
 		return
 	}
+	run.pairingDevices = container
 
 	if cd.Instance.PendingPairingJID != nil {
 		deviceStore, recoveredProof, err = loadQRPairingDevice(clientCtx, w.instanceRepository, cd.Instance, w.config.ClientName, container)

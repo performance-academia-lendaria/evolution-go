@@ -86,7 +86,7 @@ func (r *pairingTestRepository) ResolveQRPairingReservation(ctx context.Context,
 	return nil
 }
 
-func (r *pairingTestRepository) UpdatePairing(_ context.Context, _, jid, attempt string) error {
+func (r *pairingTestRepository) UpdatePairing(_ context.Context, _, jid, attempt string, _ func(context.Context, instance_model.QRPairingCheckpoint) error) error {
 	if r.reserved == nil || *r.reserved != jid {
 		return gorm.ErrRecordNotFound
 	}

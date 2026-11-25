@@ -175,7 +175,7 @@ func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id
 	})
 }
 
-func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid, attemptID string) error {
+func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid, attemptID string, verifyReceipt func(context.Context, instance_model.QRPairingCheckpoint) error) error {
 	return i.withQRDeviceAssignment(ctx, id, jid, func(tx *gorm.DB) error {
 		var instance instance_model.Instance
 		if err := tx.Select("id", "jid", "pending_pairing_jid", "pending_pairing_checkpoint").Where("id = ?", id).Take(&instance).Error; err != nil {
@@ -190,7 +190,9 @@ func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid, attempt
 		}
 		checkpoint := instance.PendingPairingCheckpoint
 		if checkpoint != nil {
-			if checkpoint.AttemptID != attemptID || checkpoint.Phase != instance_model.QRPairingCanConfirm {
+			canConfirm := checkpoint.Phase == instance_model.QRPairingCanConfirm ||
+				(checkpoint.Phase == instance_model.QRPairingWriting && checkpoint.HasQRAuthProof())
+			if checkpoint.AttemptID != attemptID || !canConfirm {
 				return gorm.ErrRecordNotFound
 			}
 		} else if attemptID != "" {
@@ -202,6 +204,12 @@ func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid, attempt
 		}
 		if checkpoint.HasQRAuthProof() {
 			if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
+				return err
+			}
+			if verifyReceipt == nil {
+				return ErrQRPairingCredentialUncertain
+			}
+			if err := verifyReceipt(ctx, *checkpoint); err != nil {
 				return err
 			}
 			updates["qr_auth_store_id"] = checkpoint.AuthStoreID
