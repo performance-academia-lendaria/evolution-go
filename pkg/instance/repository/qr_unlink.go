@@ -85,6 +85,10 @@ func lockQRDevice(tx *gorm.DB, jid string) error {
 func (i *instanceRepository) withQRDeviceAssignment(ctx context.Context, id, jid string, assign func(*gorm.DB) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	return i.withQRDeviceAssignmentContext(ctx, id, jid, assign)
+}
+
+func (i *instanceRepository) withQRDeviceAssignmentContext(ctx context.Context, id, jid string, assign func(*gorm.DB) error) error {
 	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
 		if jid != "" {
 			if err := lockQRDevice(tx, jid); err != nil {

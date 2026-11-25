@@ -249,7 +249,7 @@ func (mycli *MyClient) persistPairingEvent(jid string, event any) error {
 }
 
 func terminalQRPairingError(err error) bool {
-	return errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, instance_repository.ErrQRCommandConflict)
+	return errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, instance_repository.ErrQRCommandConflict) || errors.Is(err, instance_repository.ErrQRHistoryRevoked)
 }
 
 func (mycli *MyClient) terminalPairingConfirmation(err error) bool {

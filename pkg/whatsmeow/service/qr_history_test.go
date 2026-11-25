@@ -41,6 +41,7 @@ type historyFixtureRepository struct {
 	instance_repository.InstanceRepository
 	instance     *instance_model.Instance
 	readInstance func() *instance_model.Instance
+	historyFence *atomic.Bool
 }
 
 func (r historyFixtureRepository) GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error) {
@@ -51,6 +52,10 @@ func (r historyFixtureRepository) GetInstanceByIDContext(context.Context, string
 }
 
 func (r historyFixtureRepository) WithQRActiveHistory(_ context.Context, _ *instance_model.Instance, read func() error) error {
+	if r.historyFence != nil {
+		r.historyFence.Store(true)
+		defer r.historyFence.Store(false)
+	}
 	return read()
 }
 
@@ -331,7 +336,11 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			}
 
 			var requests atomic.Int32
+			var fence atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if !fence.Load() {
+					t.Error("history delivery started outside the revocation fence")
+				}
 				var event struct {
 					Event                 string
 					HistoryNotificationID string `json:"historyNotificationId"`
@@ -346,6 +355,9 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			}))
 			defer server.Close()
 			client := historyFixtureClient(t, devices, id, server.URL)
+			repository := client.instanceRepository.(historyFixtureRepository)
+			repository.historyFence = &fence
+			client.instanceRepository = repository
 			queue := client.run.receiptSession.history
 			event := receiptHistoryMessage(t, "history-00")
 			client.run.writes.historyRoutes.Lock()

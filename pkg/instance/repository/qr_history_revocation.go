@@ -69,11 +69,12 @@ func checkQRHistoryNotRevoked(tx *gorm.DB, instance *instance_model.Instance, re
 	return err
 }
 
-func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job *instance_model.QRHistoryRevocation, reason string) error {
+func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job instance_model.QRHistoryRevocation, reason string) (bool, error) {
 	// The socket can report the old credential after the instance's
 	// assignment changed. Retain its exact cleanup without updating the
 	// status of a replacement connection.
-	return i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
+	var updated bool
+	err := i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
 		available, err := qrHistoryRevocationTable(tx)
 		if err != nil {
 			return err
@@ -81,15 +82,19 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if !available {
 			return ErrQRHistoryRevocationSchema
 		}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(job).Error; err != nil {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error; err != nil {
 			return err
 		}
-		return tx.Model(&instance_model.Instance{}).
+		result := tx.Model(&instance_model.Instance{}).
 			Where("id = ? AND client_name = ? AND jid = ? AND pending_pairing_jid IS NULL", job.InstanceID, job.ClientName, job.JID).
 			Where("qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?",
 				job.AuthStoreID, job.AuthGeneration, job.CredentialFingerprint).
-			Updates(map[string]any{"connected": false, "disconnect_reason": reason}).Error
+			Where("connected IS DISTINCT FROM false OR disconnect_reason IS DISTINCT FROM ?", reason).
+			Updates(map[string]any{"connected": false, "disconnect_reason": reason})
+		updated = result.RowsAffected == 1
+		return result.Error
 	})
+	return updated && err == nil, err
 }
 
 func (i *instanceRepository) ClaimQRHistoryRevocation(ctx context.Context, owner string) (*instance_model.QRHistoryRevocation, error) {

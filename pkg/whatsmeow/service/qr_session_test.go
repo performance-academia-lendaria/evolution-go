@@ -274,7 +274,7 @@ func TestReceiptTerminalConfirmationRetiresTheUnpublishedWorker(t *testing.T) {
 }
 
 func TestReceiptTerminatedOnDefinitiveRestoredCredentialMismatch(t *testing.T) {
-	for _, err := range []error{qrauth.ErrPairingProof, context.DeadlineExceeded} {
+	for _, err := range []error{qrauth.ErrPairingProof, instance_repository.ErrQRHistoryRevoked, context.DeadlineExceeded} {
 		t.Run(err.Error(), func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -292,7 +292,7 @@ func TestReceiptTerminatedOnDefinitiveRestoredCredentialMismatch(t *testing.T) {
 			if client.confirmQRPairing(jid.String(), &events.Connected{}) {
 				t.Fatal("a failed confirmation published the restored socket")
 			}
-			if (ctx.Err() != nil) != errors.Is(err, qrauth.ErrPairingProof) {
+			if (ctx.Err() != nil) != (errors.Is(err, qrauth.ErrPairingProof) || errors.Is(err, instance_repository.ErrQRHistoryRevoked)) {
 				t.Fatalf("restored socket retirement did not match the error: %v", err)
 			}
 		})

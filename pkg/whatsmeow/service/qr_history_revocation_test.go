@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/driver/postgres"
@@ -107,7 +108,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if !client.handleReceiptEvent(receiptHistoryMessage(t, "retained")) {
 				t.Fatal("the protected history intake failed before revocation")
 			}
-			if err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureMainDeviceGone}); err != nil {
+			if _, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureMainDeviceGone}); err != nil {
 				t.Fatal(err)
 			}
 			if job, err := repo.ClaimQRHistoryRevocation(ctx, receiptTestOwner); err != nil || job != nil {
@@ -154,8 +155,16 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if !newClient.handleReceiptEvent(receiptHistoryMessage(t, "replacement")) {
 				t.Fatal("the tombstone blocked another credential using the same JID")
 			}
-			if err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); err != nil {
-				t.Fatal(err)
+			live, stop := context.WithCancel(ctx)
+			defer stop()
+			client.run.ctx, client.run.cancel = live, stop
+			client.ctx = live
+			client.killSignal = make(chan bool, 1)
+			client.Instance = opened
+			client.userInfoCache = cache.New(cache.NoExpiration, 0)
+			client.handleReceiptEvent(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
+			if live.Err() == nil || len(client.killSignal) != 0 {
+				t.Fatal("the old socket used the generic shutdown status write")
 			}
 			if current, err := repo.GetInstanceByID(id.String()); err != nil || !current.Connected {
 				t.Fatalf("replayed revocation marked the replacement offline: %v", err)
@@ -190,12 +199,33 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if saved, err := devices.GetDevice(ctx, jid); err != nil || qrauth.Fingerprint(saved) != newFingerprint {
 				t.Fatalf("cleanup changed the replacement credential: %v", err)
 			}
-			if err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); err != nil {
+			if _, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); err != nil {
 				t.Fatal(err)
 			}
 			var completed int64
 			if err := db.Model(&instance_model.QRHistoryRevocation{}).Where("instance_id = ? AND completed_at IS NOT NULL", id).Count(&completed).Error; err != nil || completed != 1 {
 				t.Fatalf("an exact duplicate reopened the cleanup: %v", err)
+			}
+			newClient.service = recovery
+			newClient.run.pairingDevices = devices
+			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME TO fixture_history_revocations").Error; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
+				t.Fatalf("missing migration did not defer the exact verified revocation: %v", err)
+			}
+			if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1", id).Scan(&kept); err != nil || kept != 0 {
+				t.Fatalf("missing migration left reachable revoked history on disk: count=%d error=%v", kept, err)
+			}
+			if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
+				t.Fatal(err)
+			}
+			recovery.retryDeferredHistoryRevocations(ctx)
+			if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
+				t.Fatalf("the socket-independent retry did not record the revocation: %v", err)
+			}
+			if err := recovery.resumeQRHistoryRevocation(ctx, receiptTestOwner); err != nil {
+				t.Fatal(err)
 			}
 			t.Log("recovered durable cleanup after killing the socket process, covering failed attempts and replacement isolation")
 		})
@@ -217,7 +247,7 @@ func recordQRHistoryRevocationChild(t *testing.T, repo instance_repository.Insta
 	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: t.TempDir()}
 	client := &MyClient{
 		userID: id, config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
-		run: &clientRun{ctx: ctx, writes: &instanceWrites{}, receiptSession: &receiptSession{
+		run: &clientRun{ctx: ctx, cancel: cancel, writes: &instanceWrites{}, receiptSession: &receiptSession{
 			restored: &qrauth.PairingAttempt{
 				Identity: qrauth.Identity{StoreID: *instance.QRAuthStoreID, Generation: *instance.QRAuthGeneration},
 				JID:      jid, Fingerprint: *instance.QRCredentialFingerprint,

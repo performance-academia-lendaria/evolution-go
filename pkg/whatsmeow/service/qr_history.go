@@ -51,7 +51,7 @@ func (mycli *MyClient) queueReceiptHistory(messageID types.MessageID, notificati
 	ctx, cancel := context.WithTimeout(mycli.run.ctx, historyDatabaseTimeout)
 	defer cancel()
 	err = mycli.withReceiptHistoryGate(ctx, func(ctx context.Context) error {
-		_, err := mycli.withHistoryInstance(ctx, func() error {
+		_, err := mycli.withHistoryInstance(ctx, func(*instance_model.Instance) error {
 			return session.history.Enqueue(ctx, messageID, payload)
 		})
 		return err
@@ -67,7 +67,7 @@ func (mycli *MyClient) queueReceiptHistory(messageID types.MessageID, notificati
 	return true
 }
 
-func (mycli *MyClient) withHistoryInstance(ctx context.Context, check func() error) (*instance_model.Instance, error) {
+func (mycli *MyClient) withHistoryInstance(ctx context.Context, check func(*instance_model.Instance) error) (*instance_model.Instance, error) {
 	proof := &mycli.run.receiptSession.historyProof
 	jid := proof.JID.String()
 	run := mycli.run
@@ -84,7 +84,7 @@ func (mycli *MyClient) withHistoryInstance(ctx context.Context, check func() err
 		instance.QRCredentialFingerprint == nil || *instance.QRCredentialFingerprint != proof.Fingerprint {
 		return nil, qrauth.ErrPairingProof
 	}
-	return instance, mycli.instanceRepository.WithQRActiveHistory(ctx, instance, check)
+	return instance, mycli.instanceRepository.WithQRActiveHistory(ctx, instance, func() error { return check(instance) })
 }
 
 func (mycli *MyClient) runReceiptHistory() {
@@ -137,7 +137,9 @@ func (mycli *MyClient) runReceiptHistory() {
 func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket historySocket, job *qrauth.HistoryJob) error {
 	session := mycli.run.receiptSession
 	inspect := func() (*instance_model.Instance, error) {
-		return mycli.withHistoryInstance(ctx, func() error { return session.history.CheckClaim(ctx, job) })
+		inspection, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+		defer cancel()
+		return mycli.withHistoryInstance(inspection, func(*instance_model.Instance) error { return session.history.CheckClaim(inspection, job) })
 	}
 	instance, err := inspect()
 	if err != nil {
@@ -174,15 +176,6 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 			return session.history.SaveDeliveryProgress(ctx, job, string(confirmations))
 		}
 		w := mycli.service.(*whatsmeowService)
-		check := func(ctx context.Context) error {
-			current, err := mycli.withHistoryInstance(ctx, func() error { return session.history.CheckClaim(ctx, job) })
-			if err == nil && (current.Webhook != instance.Webhook || current.Events != instance.Events ||
-				current.RabbitmqEnable != instance.RabbitmqEnable || current.NatsEnable != instance.NatsEnable ||
-				current.WebSocketEnable != instance.WebSocketEnable || current.Token != instance.Token) {
-				return ErrQRPairingPending
-			}
-			return err
-		}
 		withCurrentRoute := func(ctx context.Context, use func(context.Context) error) error {
 			return mycli.withReceiptHistoryGate(ctx, func(ctx context.Context) error {
 				routes := &mycli.run.writes.historyRoutes
@@ -190,16 +183,28 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 					return ErrQRPairingPending
 				}
 				defer routes.RUnlock()
-				if err := check(ctx); err != nil {
-					return err
-				}
-				return use(ctx)
+				// Keep the per-instance database lock until the bounded send
+				// finishes. A revocation from another process uses this lock.
+				_, err := mycli.withHistoryInstance(ctx, func(current *instance_model.Instance) error {
+					if current.Webhook != instance.Webhook || current.Events != instance.Events ||
+						current.RabbitmqEnable != instance.RabbitmqEnable || current.NatsEnable != instance.NatsEnable ||
+						current.WebSocketEnable != instance.WebSocketEnable || current.Token != instance.Token {
+						return ErrQRPairingPending
+					}
+					if err := session.history.CheckClaim(ctx, job); err != nil {
+						return err
+					}
+					return use(ctx)
+				})
+				return err
 			})
 		}
 		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, withCurrentRoute, save); err != nil {
 			return err
 		}
-		return withCurrentRoute(ctx, func(ctx context.Context) error { return session.history.Accepted(ctx, job) })
+		finish, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+		defer cancel()
+		return withCurrentRoute(finish, func(ctx context.Context) error { return session.history.Accepted(ctx, job) })
 	case qrauth.HistoryReceiptPending:
 		if err := socket.SendProtocolMessageReceipt(ctx, job.MessageID, types.ReceiptTypeHistorySync); err != nil {
 			return err

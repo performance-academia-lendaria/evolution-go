@@ -86,33 +86,34 @@ type WhatsmeowService interface {
 }
 
 type whatsmeowService struct {
-	reconnects         singleflight.Group
-	starts             sync.Map
-	instanceWrites     sync.Map
-	qrRetirements      sync.Map
-	receiptRollbacks   sync.Map
-	lifecycles         exsync.KeyedMutex[string]
-	deviceStore        deviceStoreInitializer
-	instanceRepository instance_repository.InstanceRepository
-	authDB             *sql.DB
-	messageRepository  message_repository.MessageRepository
-	labelRepository    label_repository.LabelRepository
-	pollService        poll_service.PollService // NOVO: Serviço de enquetes
-	config             *config.Config
-	killChannel        *runtime_registry.Map[chan bool]
-	userInfoCache      *cache.Cache
-	clientPointer      *runtime_registry.Map[*whatsmeow.Client]
-	myClientPointer    *runtime_registry.Map[*MyClient]
-	rabbitmqProducer   producer_interfaces.Producer
-	webhookProducer    producer_interfaces.Producer
-	websocketProducer  producer_interfaces.Producer
-	sqliteDB           *sql.DB
-	exPath             string
-	mediaStorage       storage_interfaces.MediaStorage
-	processedMessages  *cache.Cache
-	natsProducer       producer_interfaces.Producer
-	loggerWrapper      *logger_wrapper.LoggerManager
-	passkeyCeremony    *ceremony.Store
+	reconnects                 singleflight.Group
+	starts                     sync.Map
+	instanceWrites             sync.Map
+	qrRetirements              sync.Map
+	receiptRollbacks           sync.Map
+	deferredHistoryRevocations sync.Map
+	lifecycles                 exsync.KeyedMutex[string]
+	deviceStore                deviceStoreInitializer
+	instanceRepository         instance_repository.InstanceRepository
+	authDB                     *sql.DB
+	messageRepository          message_repository.MessageRepository
+	labelRepository            label_repository.LabelRepository
+	pollService                poll_service.PollService // NOVO: Serviço de enquetes
+	config                     *config.Config
+	killChannel                *runtime_registry.Map[chan bool]
+	userInfoCache              *cache.Cache
+	clientPointer              *runtime_registry.Map[*whatsmeow.Client]
+	myClientPointer            *runtime_registry.Map[*MyClient]
+	rabbitmqProducer           producer_interfaces.Producer
+	webhookProducer            producer_interfaces.Producer
+	websocketProducer          producer_interfaces.Producer
+	sqliteDB                   *sql.DB
+	exPath                     string
+	mediaStorage               storage_interfaces.MediaStorage
+	processedMessages          *cache.Cache
+	natsProducer               producer_interfaces.Producer
+	loggerWrapper              *logger_wrapper.LoggerManager
+	passkeyCeremony            *ceremony.Store
 }
 
 type MyClient struct {
@@ -2280,8 +2281,11 @@ func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 			}
 		}
 
-		// Agora mata o canal DEPOIS de enviar o evento
-		mycli.signalStop()
+		// The receipt handler retires a confirmed revocation without the
+		// kill channel, whose shutdown persists an unscoped status update.
+		if mycli.run == nil || mycli.run.receiptSession == nil || !mycli.run.receiptSession.historyRevoked.Load() {
+			mycli.signalStop()
+		}
 	case *events.ChatPresence:
 		doWebhook = true
 		postMap["event"] = "ChatPresence"

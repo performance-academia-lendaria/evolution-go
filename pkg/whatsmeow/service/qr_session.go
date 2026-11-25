@@ -101,11 +101,15 @@ func (s *receiptSession) release(ctx context.Context, dispatch func(any)) {
 func (mycli *MyClient) handleReceiptEvent(event any) bool {
 	run := mycli.run
 	if logout, ok := event.(*events.LoggedOut); ok && logout.Reason == events.ConnectFailureLoggedOut {
-		if err := mycli.recordRevokedReceiptHistory(logout); err != nil {
+		current, err := mycli.recordRevokedReceiptHistory(logout)
+		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not durably record the history revocation", mycli.userID)
 		}
-		if run.ctx.Err() == nil {
+		if current && run.ctx.Err() == nil {
 			mycli.handleEvent(event, "")
+		}
+		if run.receiptSession.historyRevoked.Load() {
+			run.cancel()
 		}
 		return true
 	}

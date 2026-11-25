@@ -86,7 +86,12 @@ func (i *instanceRepository) ConfirmQRRestoredSession(ctx context.Context, expec
 }
 
 func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, requireHistorySchema bool, use func(*gorm.DB) error) error {
-	return i.withQRDeviceAssignment(ctx, expected.Id, expected.Jid, func(tx *gorm.DB) error {
+	if !requireHistorySchema {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+	}
+	return i.withQRDeviceAssignmentContext(ctx, expected.Id, expected.Jid, func(tx *gorm.DB) error {
 		if err := checkQRCompanionUnassigned(tx, expected.Id, expected.Jid); err != nil {
 			return err
 		}
