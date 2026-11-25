@@ -152,6 +152,16 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			hide:    "ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE text USING notification_due_at::text",
 			restore: "ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE timestamptz USING notification_due_at::timestamptz",
 		},
+		{
+			name:    "base cleanup column",
+			hide:    "ALTER TABLE qr_history_revocations RENAME COLUMN retry_at TO fixture_retry_at",
+			restore: "ALTER TABLE qr_history_revocations RENAME COLUMN fixture_retry_at TO retry_at",
+		},
+		{
+			name:    "base cleanup key",
+			hide:    "ALTER TABLE qr_history_revocations DROP CONSTRAINT qr_history_revocations_pkey",
+			restore: "ALTER TABLE qr_history_revocations ADD PRIMARY KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)",
+		},
 	} {
 		t.Run(layout.name, func(t *testing.T) {
 			if err := db.Exec(layout.hide).Error; err != nil {

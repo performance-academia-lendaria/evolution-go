@@ -16,6 +16,51 @@ import (
 	"github.com/google/uuid"
 )
 
+type cutoverCleanupRepository struct {
+	instance_repository.InstanceRepository
+	cleanup, delivery chan struct{}
+}
+
+func (r cutoverCleanupRepository) ClaimQRHistoryRevocation(context.Context, string) (*instance_model.QRHistoryRevocation, error) {
+	r.cleanup <- struct{}{}
+	return nil, nil
+}
+
+func (r cutoverCleanupRepository) ClaimQRLogoutNotification(context.Context, string, time.Duration) (*instance_model.QRLogoutNotification, error) {
+	select {
+	case r.delivery <- struct{}{}:
+	default:
+	}
+	return nil, nil
+}
+
+func TestIncompleteCutoverStillRunsRevocationCleanup(t *testing.T) {
+	cfg := &config.Config{ClientName: "fixture-host", LogDirectory: t.TempDir(), QRReceiptSchemasUnavailable: true}
+	repo := cutoverCleanupRepository{cleanup: make(chan struct{}, 1), delivery: make(chan struct{}, 1)}
+	w := &whatsmeowService{config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), exPath: t.TempDir()}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		w.ResumeQRHistoryRevocations(ctx)
+		close(done)
+	}()
+	select {
+	case <-repo.cleanup:
+	case <-done:
+		t.Fatal("the incomplete cutover disabled the existing revocation cleanup")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the existing revocation cleanup did not run")
+	}
+	cancel()
+	<-done
+	select {
+	case <-repo.delivery:
+		t.Fatal("the incomplete cutover started the new notification worker")
+	default:
+	}
+}
+
 type logoutRetryRepository struct {
 	instance_repository.InstanceRepository
 	job      *instance_model.QRLogoutNotification

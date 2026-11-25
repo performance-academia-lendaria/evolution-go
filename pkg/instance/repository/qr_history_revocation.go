@@ -32,6 +32,28 @@ func (i *instanceRepository) CheckQRHistoryRevocations(ctx context.Context) erro
 	if !available {
 		return ErrQRHistoryRevocationSchema
 	}
+	err = db.Raw(`SELECT count(*) = 10 AND EXISTS (
+			SELECT 1 FROM pg_catalog.pg_index AS key
+			WHERE key.indrelid = pg_catalog.to_regclass('qr_history_revocations')
+				AND key.indisprimary AND key.indisvalid AND key.indimmediate AND key.indnkeyatts = 5
+				AND (SELECT count(*) FROM pg_catalog.pg_attribute AS key_column
+					WHERE key_column.attrelid = key.indrelid AND key_column.attnum = ANY(key.indkey)
+						AND key_column.attname IN ('instance_id', 'auth_store_id', 'auth_generation', 'jid', 'credential_fingerprint')) = 5
+		) FROM pg_catalog.pg_attribute
+		WHERE attrelid = pg_catalog.to_regclass('qr_history_revocations')
+			AND attnum > 0 AND NOT attisdropped AND (
+				(attname IN ('instance_id', 'auth_store_id', 'auth_generation') AND attnotnull AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
+				OR (attname IN ('jid', 'credential_fingerprint', 'client_name') AND attnotnull AND atttypid = 'pg_catalog.text'::pg_catalog.regtype)
+				OR (attname IN ('confirmed_at', 'retry_at') AND attnotnull AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
+				OR (attname = 'claim_id' AND NOT attnotnull AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
+				OR (attname = 'completed_at' AND NOT attnotnull AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
+			)`).Scan(&available).Error
+	if err != nil {
+		return err
+	}
+	if !available {
+		return ErrQRHistoryRevocationSchema
+	}
 	var allowed bool
 	err = db.Raw(`SELECT pg_catalog.has_table_privilege('qr_history_revocations', 'SELECT')
 		AND pg_catalog.has_table_privilege('qr_history_revocations', 'INSERT')

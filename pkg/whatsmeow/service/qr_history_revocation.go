@@ -147,10 +147,12 @@ func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) 
 
 func (w *whatsmeowService) ResumeQRHistoryRevocations(ctx context.Context) {
 	owner := w.config.ClientName
-	if strings.TrimSpace(owner) == "" || w.config.QRReceiptSchemasUnavailable {
+	if strings.TrimSpace(owner) == "" {
 		return
 	}
-	go w.resumeQRLogoutNotifications(ctx, owner)
+	if !w.config.QRReceiptSchemasUnavailable {
+		go w.resumeQRLogoutNotifications(ctx, owner)
+	}
 	auth, err := qrauth.OpenDeviceStoreForRevocation(w.config.PostgresAuthDB, w.exPath)
 	if err != nil {
 		w.loggerWrapper.GetLogger(owner).LogWarn("Could not configure QR history revocation reconciliation")
@@ -190,7 +192,7 @@ func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, aut
 	revocation := instance_model.QRHistoryRevocation{
 		InstanceID: job.InstanceID, AuthStoreID: job.Proof.StoreID, AuthGeneration: job.Proof.Generation,
 		JID: job.Proof.JID.String(), CredentialFingerprint: job.Proof.Fingerprint, ClientName: owner,
-		OnConnect: job.OnConnect, NotifyLogout: true,
+		OnConnect: job.OnConnect, NotifyLogout: !w.config.QRReceiptSchemasUnavailable,
 	}
 	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
@@ -205,6 +207,10 @@ func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, aut
 	}
 	if err != nil {
 		return errors.Join(err, purgeErr)
+	}
+	if !revocation.NotifyLogout {
+		// Keep the auth entry available for delivery after the cutover.
+		return purgeErr
 	}
 	// The instance ledger now owns cleanup and notification independently.
 	ack, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)

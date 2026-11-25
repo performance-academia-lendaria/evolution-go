@@ -575,6 +575,19 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1 AND credential_fingerprint = $2", id, fingerprint).Scan(&retained); err != nil || retained != 0 {
 		t.Fatalf("reconciliation did not purge history with the instance ledger unavailable: %v", err)
 	}
+	legacyRecovery := &whatsmeowService{config: &config.Config{QRReceiptSchemasUnavailable: true}, instanceRepository: repo}
+	makeDue()
+	if err := legacyRecovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+		t.Fatalf("the incomplete cutover blocked the legacy auth handoff: %v", err)
+	}
+	var awaitingHandoff bool
+	if err := raw.QueryRowContext(ctx, "SELECT reconciled_at IS NULL FROM qr_auth_history_revocation_outbox WHERE instance_id = $1 AND credential_fingerprint = $2",
+		id, fingerprint).Scan(&awaitingHandoff); err != nil || !awaitingHandoff {
+		t.Fatalf("legacy cleanup acknowledged an undelivered notice: %v", err)
+	}
+	if job, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner, logoutClaimLease); err != nil || job != nil {
+		t.Fatalf("legacy cleanup scheduled delivery while cutover was incomplete: %v", err)
+	}
 	makeDue()
 	if job, err := devices.ClaimHistoryRevocation(ctx, "other-host", time.Minute); err != nil || job != nil {
 		t.Fatalf("another host claimed the outbox: %v", err)

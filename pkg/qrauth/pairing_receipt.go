@@ -76,11 +76,19 @@ func (s *DeviceStore) CheckPairingReceiptSchema(ctx context.Context) error {
 	if s.db.Dialect == dbutil.Postgres {
 		query += " FOR SHARE"
 	}
-	rows, err := s.db.Query(ctx, query)
-	if err != nil {
-		return err
+	for _, probe := range []string{
+		query,
+		"SELECT attempt_id, generation, jid, credential_fingerprint, status FROM qr_auth_pairing_attempts LIMIT 0",
+	} {
+		rows, err := s.db.Query(ctx, probe)
+		if err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
 	}
-	return rows.Close()
+	return nil
 }
 
 func (s *DeviceStore) pairingReceiptSchemaPredicate() string {
