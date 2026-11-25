@@ -16,13 +16,18 @@ func (s *deviceStoreInitializer) get(receipts bool, open func() (*qrauth.DeviceS
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	slot := &s.store
+	other := s.receipt
 	if receipts {
 		slot = &s.receipt
+		other = s.store
 	}
 	if *slot == nil {
 		container, err := open()
 		if err != nil {
 			return nil, err
+		}
+		if other != nil {
+			container.LIDMap = other.LIDMap
 		}
 		*slot = container
 	}

@@ -24,7 +24,10 @@ func (w *whatsmeowService) openDeviceStore(ctx context.Context) (*qrauth.DeviceS
 func (w *whatsmeowService) openCredentialStore(ctx context.Context, receipts bool) (*qrauth.DeviceStore, error) {
 	dialect, dsn := qrauth.DeviceStoreConnection(w.config.PostgresAuthDB, w.exPath)
 	receiptPostgres := receipts && dialect == "postgres"
-	return w.deviceStore.get(receiptPostgres, func() (*qrauth.DeviceStore, error) {
+	if receipts && dialect == "sqlite" {
+		dsn = qrauth.ReceiptSQLiteStoreDSN(w.exPath)
+	}
+	return w.deviceStore.get(receipts, func() (*qrauth.DeviceStore, error) {
 		var logger waLog.Logger
 		if w.config.WaDebug != "" {
 			logger = waLog.Stdout("Database", w.config.WaDebug, true)

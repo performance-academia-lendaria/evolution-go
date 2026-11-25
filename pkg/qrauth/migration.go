@@ -18,6 +18,14 @@ func DeviceStoreConnection(postgresDSN, basePath string) (driver, dsn string) {
 	return "sqlite", fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", basePath)
 }
 
+// ReceiptSQLiteStoreDSN avoids SQLite's uncancellable shared-cache wait.
+func ReceiptSQLiteStoreDSN(basePath string) string {
+	_, legacy := DeviceStoreConnection("", basePath)
+	path, parameters, _ := strings.Cut(legacy, "?")
+	parameters = strings.Replace(parameters, "&cache=shared&", "&cache=private&", 1)
+	return path + "?" + parameters + "&_pragma=busy_timeout(0)"
+}
+
 // SQLiteMigrationDSN targets the runtime file without implicitly creating it.
 func SQLiteMigrationDSN(basePath string, create bool) (string, error) {
 	if strings.Contains(basePath, "?") {

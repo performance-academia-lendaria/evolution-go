@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 )
 
 func TestDeviceStoreUpgradeRunsOnceAcrossConcurrentStarts(t *testing.T) {
@@ -38,7 +39,8 @@ func TestDeviceStoreUpgradeRunsOnceAcrossConcurrentStarts(t *testing.T) {
 func TestDeviceStoreUpgradesAreSerializedAcrossDrivers(t *testing.T) {
 	var initializer deviceStoreInitializer
 	var active, opened atomic.Int32
-	legacy, receipt := &qrauth.DeviceStore{}, &qrauth.DeviceStore{}
+	legacy := &qrauth.DeviceStore{Container: &sqlstore.Container{LIDMap: &sqlstore.CachedLIDMap{}}}
+	receipt := &qrauth.DeviceStore{Container: &sqlstore.Container{LIDMap: &sqlstore.CachedLIDMap{}}}
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for _, receipts := range []bool{false, true} {
@@ -66,6 +68,9 @@ func TestDeviceStoreUpgradesAreSerializedAcrossDrivers(t *testing.T) {
 	wg.Wait()
 	if opened.Load() != 2 {
 		t.Fatalf("expected initialization of both pools, got %d", opened.Load())
+	}
+	if legacy.LIDMap != receipt.LIDMap {
+		t.Fatal("the pools maintain independent caches of WhatsApp address mappings")
 	}
 }
 

@@ -99,7 +99,8 @@ func openReceiptFixtureStore(t *testing.T, dialect, dir, schema string, initiali
 		target, err := pgx.ParseConfig(source)
 		checkReceiptTestTarget(t, target, err, "evolution_qr_auth_test")
 		values := url.Values{"sslmode": {"disable"}, "search_path": {pgx.Identifier{schema}.Sanitize()},
-			"default_transaction_isolation": {"repeatable read"}, "fallback_application_name": {"qr-receipt-fixture"}}
+			"default_transaction_isolation": {"repeatable read"}, "fallback_application_name": {"qr-receipt-fixture"},
+			"binary_parameters": {"yes"}, "disable_prepared_binary_result": {"yes"}}
 		address := url.URL{Scheme: "postgresql", Host: fmt.Sprintf("127.0.0.1:%d", target.Port),
 			User: url.UserPassword(target.User, target.Password), Path: "/evolution_qr_auth_test", RawQuery: values.Encode()}
 		connector, err := qrauth.ReceiptPostgresConnector(address.String())
@@ -520,6 +521,25 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 				t.Fatalf("the exact committed receipt should recover the lost commit response: %v", err)
 			}
 			t.Log("recovered the exact SDK credential after the PostgreSQL driver lost the successful COMMIT response")
+
+			service, run, device, id = one()
+			for _, statement := range []string{
+				`CREATE FUNCTION reject_fixture_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RAISE EXCEPTION 'fixture deliberately rejected the commit'; END; $$`,
+				`CREATE CONSTRAINT TRIGGER reject_fixture_commit AFTER UPDATE ON qr_auth_pairing_attempts
+					DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.status = 'committed')
+					EXECUTE FUNCTION reject_fixture_commit()`,
+			} {
+				if _, err := raw.ExecContext(ctx, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			attemptID = uuid.MustParse(run.pendingPairing.Load().attemptID)
+			if err := service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(ctx, device); !errors.Is(err, qrauth.ErrPairingRolledBack) ||
+				errors.Is(err, qrauth.ErrPairingCommitUncertain) {
+				t.Fatalf("the deferred PostgreSQL exception was not treated as rollback: %v", err)
+			}
+			checkAbandonedReceipt(t, ctx, raw, repo, id, attemptID)
 		}
 	})
 }

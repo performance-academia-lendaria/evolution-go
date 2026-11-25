@@ -25,6 +25,9 @@ func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
 		}
 		delete(config.RuntimeParams, "fallback_application_name")
 	}
+	// These lib/pq flags choose wire formats inside that driver.
+	delete(config.RuntimeParams, "binary_parameters")
+	delete(config.RuntimeParams, "disable_prepared_binary_result")
 	// Keep parameter types discovered by the server without pinning named
 	// prepared statements to a physical PostgreSQL connection.
 	config.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe

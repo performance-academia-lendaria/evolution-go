@@ -145,6 +145,64 @@ func TestReceiptIdentityRequiresCompleteSQLiteSchema(t *testing.T) {
 	}
 }
 
+func TestSQLiteReceiptWriteReturnsWhileLegacyWriterHoldsTheLock(t *testing.T) {
+	ctx := t.Context()
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "dbdata"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, legacyDSN := DeviceStoreConnection("", base)
+	legacy, err := sql.Open("sqlite", legacyDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if _, err := NewDeviceStore(ctx, legacy, "sqlite", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, legacy, "sqlite"); err != nil {
+		t.Fatal(err)
+	}
+	identity := Identity{StoreID: uuid.New(), Generation: uuid.New()}
+	if _, err := legacy.ExecContext(ctx, "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", identity.StoreID, identity.Generation); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := sql.Open("sqlite", ReceiptSQLiteStoreDSN(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receipt.Close()
+	devices, err := NewDeviceStore(ctx, receipt, "sqlite", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := legacy.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = generation"); err != nil {
+		t.Fatal(err)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		result <- devices.ReservePairing(callCtx, PairingAttempt{
+			ID: uuid.New(), Identity: identity,
+			JID: types.JID{User: "15551239999", Device: 47, Server: types.DefaultUserServer}, Fingerprint: "fixture",
+		})
+	}()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("receipt wrote without waiting for the database lock")
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("receipt write remained blocked after its deadline")
+	}
+}
+
 func TestPairingCommitFailureDiscardsSQLiteConnection(t *testing.T) {
 	ctx := t.Context()
 	dsn := "file:" + filepath.Join(t.TempDir(), "rollback-journal.db") + "?_pragma=foreign_keys(1)"

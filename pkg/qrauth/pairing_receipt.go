@@ -171,7 +171,7 @@ func postgresCommitRejected(err error) bool {
 		return false
 	}
 	switch rejection.Code {
-	case "40001", "40002", "40P01":
+	case "40001", "40002", "40P01", "P0001":
 		return true
 	default:
 		return strings.HasPrefix(rejection.Code, "23")
