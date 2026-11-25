@@ -39,6 +39,24 @@ func (mycli *MyClient) callQRGuardedWebhook(queue string, data []byte) {
 	}
 }
 
+func (mycli *MyClient) dispatchReceiptLogoutFallback(queue string, data []byte) bool {
+	accepted := make(chan bool)
+	go func() {
+		if mycli.run.ctx.Err() != nil || !mycli.waitForQRRemoval() || mycli.run.ctx.Err() != nil {
+			accepted <- false
+			return
+		}
+		// Once admitted, the legacy publishers own this attempt. The
+		// socket can retire without cancelling their handoff.
+		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
+			go mycli.service.SendToGlobalQueues("LoggedOut", data, mycli.userID)
+		}
+		accepted <- true
+		mycli.service.CallWebhook(mycli.Instance, queue, data)
+	}()
+	return <-accepted
+}
+
 func (mycli *MyClient) claimQRExpiry() bool {
 	run := mycli.run
 	if run != nil {

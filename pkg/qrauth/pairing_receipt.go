@@ -92,6 +92,28 @@ func (s *DeviceStore) CheckPairingReceiptSchema(ctx context.Context) error {
 	return err
 }
 
+// CutoverIdentity checks the saved identity and SDK tables used by an
+// existing device. The SDK still owns updates to its schema at startup.
+func (s *DeviceStore) CutoverIdentity(ctx context.Context) (Identity, error) {
+	identity, err := s.identity(ctx, false)
+	if err != nil {
+		return Identity{}, err
+	}
+	for _, query := range []string{
+		"SELECT jid FROM whatsmeow_device LIMIT 0",
+		"SELECT our_jid, their_id, identity FROM whatsmeow_identity_keys LIMIT 0",
+	} {
+		rows, err := s.db.Query(ctx, query)
+		if err != nil {
+			return Identity{}, err
+		}
+		if err := rows.Close(); err != nil {
+			return Identity{}, err
+		}
+	}
+	return identity, nil
+}
+
 func (s *DeviceStore) pairingReceiptSchemaPredicate() string {
 	if s.db.Dialect == dbutil.Postgres {
 		return `(SELECT count(*) = 4 AND count(DISTINCT relnamespace) = 1

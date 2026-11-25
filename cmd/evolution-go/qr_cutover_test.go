@@ -159,6 +159,15 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 	if err := configureQRHost(ctx, db, cfg, basePath); err != nil || cfg.QRReceiptSchemasUnavailable {
 		t.Fatalf("the two migrations did not enable the receipt flow: %v", err)
 	}
+	if _, err := auth.Exec("ALTER TABLE whatsmeow_identity_keys RENAME TO fixture_identity_keys"); err != nil {
+		t.Fatal(err)
+	}
+	if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !cfg.QRReceiptSchemasUnavailable {
+		t.Error("cutover approved a SQLite store without its identity keys")
+	}
+	if _, err := auth.Exec("ALTER TABLE fixture_identity_keys RENAME TO whatsmeow_identity_keys"); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Exec(`UPDATE instances SET pending_pairing_checkpoint = jsonb_build_object('auth_store_id', ?::text, 'auth_generation', ?::text)
 		WHERE client_name = ?`, storeID.String(), generation.String(), pendingHost.ClientName).Error; err != nil {
 		t.Fatal(err)

@@ -3,6 +3,7 @@ package nats_producer
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -35,6 +36,75 @@ func TestLogoutUsesDefaultCoreServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkLogoutCorePublish(t, listener, "")
+}
+
+func TestLogoutUsesTheConnectedPeerAfterFailover(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	published := make(chan string, 1)
+	authenticated := make(chan bool, 2)
+	go func() {
+		for range 2 {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer connection.Close()
+				_ = connection.SetDeadline(time.Now().Add(4 * time.Second))
+				_, _ = io.WriteString(connection, "INFO {\"server_id\":\"cluster-peer\",\"version\":\"2.11.0\",\"proto\":1,\"auth_required\":true,\"headers\":false,\"max_payload\":1048576}\r\n")
+				lines := bufio.NewScanner(connection)
+				for lines.Scan() {
+					command := lines.Text()
+					switch {
+					case strings.HasPrefix(command, "CONNECT "):
+						var login struct {
+							User string
+							Pass string
+						}
+						err := json.Unmarshal([]byte(strings.TrimPrefix(command, "CONNECT ")), &login)
+						authenticated <- err == nil && login.User == "fixture" && login.Pass == "fixture-only"
+					case command == "PING":
+						_, _ = io.WriteString(connection, "PONG\r\n")
+					case command == "PUB fixture.loggedout 7" && lines.Scan():
+						published <- lines.Text()
+					}
+				}
+			}()
+		}
+	}()
+	legacy, err := nats.Connect("nats://fixture:fixture-only@" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	producer := &natsProducer{url: "nats://fixture:fixture-only@127.0.0.1:0", conn: legacy}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := producer.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "event"); err != nil {
+		t.Fatalf("logout could not reach the peer with its configured bootstrap unavailable: %v", err)
+	}
+	select {
+	case payload := <-published:
+		if payload != "fixture" {
+			t.Fatal("the peer received the wrong payload")
+		}
+	default:
+		t.Fatal("the bounded connection did not reach the peer")
+	}
+	for range 2 {
+		select {
+		case valid := <-authenticated:
+			if !valid {
+				t.Fatal("the bounded connection lost the peer's credentials")
+			}
+		default:
+			t.Fatal("the peer did not receive both authentications")
+		}
+	}
 }
 
 func checkLogoutCorePublish(t *testing.T, listener net.Listener, producerURL string) {

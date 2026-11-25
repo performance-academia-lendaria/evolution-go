@@ -3,6 +3,7 @@ package nats_producer
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -49,7 +50,7 @@ func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, us
 	if p.url == "" {
 		return errors.New("NATS history publisher is unconfigured")
 	}
-	return p.withBoundedConnection(ctx, func(conn *nats.Conn) error {
+	return p.withBoundedConnection(ctx, "", nil, func(conn *nats.Conn) error {
 		js, err := conn.JetStream()
 		if err != nil {
 			return err
@@ -68,7 +69,20 @@ func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, us
 // PublishLogout preserves Core NATS routing. Flush confirms that the server
 // processed the publish, with no reconnect buffer or subscriber ack.
 func (p *natsProducer) PublishLogout(ctx context.Context, subject string, payload []byte, eventID string) error {
-	return p.withBoundedConnection(ctx, func(conn *nats.Conn) error {
+	var peer string
+	var peerTLS *tls.Config
+	if p.conn != nil {
+		// The connected URL carries the same credentials used by the
+		// ordinary producer, including for an implicitly discovered peer.
+		peer = p.conn.ConnectedUrl()
+		if state, err := p.conn.TLSConnectionState(); err == nil {
+			peerTLS = &tls.Config{ServerName: state.ServerName}
+		}
+		if peer != p.conn.ConnectedUrl() {
+			peer = ""
+		}
+	}
+	return p.withBoundedConnection(ctx, peer, peerTLS, func(conn *nats.Conn) error {
 		message := nats.NewMsg(subject)
 		message.Data = payload
 		message.Header.Set("Nats-Msg-Id", eventIDForSubject(subject, eventID))
@@ -90,7 +104,7 @@ func eventIDForSubject(subject, eventID string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(subject+"\x00"+eventID)))
 }
 
-func (p *natsProducer) withBoundedConnection(ctx context.Context, use func(*nats.Conn) error) error {
+func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, peerTLS *tls.Config, use func(*nats.Conn) error) error {
 	deadline, bounded := ctx.Deadline()
 	if !bounded {
 		return errors.New("NATS history publication requires a deadline")
@@ -103,8 +117,23 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, use func(*nats
 	// nats.Connect supplies the ordinary Core default for an empty URL.
 	dialer := &historyNATSDialer{ctx: ctx}
 	defer dialer.close()
-	conn, err := nats.Connect(p.url, nats.NoReconnect(), nats.ReconnectBufSize(0), nats.SkipHostLookup(),
-		nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(dialer))
+	options := []nats.Option{nats.NoReconnect(), nats.ReconnectBufSize(0), nats.SkipHostLookup(),
+		nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(dialer)}
+	var conn *nats.Conn
+	var err error
+	if peer != "" {
+		peerOptions := options
+		if peerTLS != nil {
+			peerOptions = append(peerOptions, nats.Secure(peerTLS))
+		}
+		conn, err = nats.Connect(peer, peerOptions...)
+	}
+	if conn == nil && ctx.Err() == nil {
+		conn, err = nats.Connect(p.url, options...)
+	}
+	if err := ctx.Err(); err != nil && conn == nil {
+		return err
+	}
 	if err != nil {
 		return errors.New("NATS history connection failed")
 	}

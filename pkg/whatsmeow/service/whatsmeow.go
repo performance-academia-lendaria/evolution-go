@@ -2285,6 +2285,11 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING LOGGEDOUT EVENT ===== Queue: %s", mycli.userID, queueName)
 
+			if logoutDispatched != nil && mycli.run.receiptSession.historyRevoked.Load() {
+				*logoutDispatched = mycli.dispatchReceiptLogoutFallback(queueName, values)
+				return
+			}
+
 			// Enviar para webhook/RabbitMQ
 			go mycli.callQRGuardedWebhook(queueName, values)
 			if logoutDispatched != nil {

@@ -14,7 +14,48 @@ import (
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/google/uuid"
+	"github.com/patrickmn/go-cache"
+	"go.mau.fi/whatsmeow/types/events"
 )
+
+type fallbackLogoutService struct {
+	WhatsmeowService
+	calls chan struct{}
+}
+
+func (s fallbackLogoutService) CallWebhook(*instance_model.Instance, string, []byte) {
+	s.calls <- struct{}{}
+}
+
+func TestRevokedReceiptFallbackRequiresLiveDispatchAdmission(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	service := fallbackLogoutService{calls: make(chan struct{}, 4)}
+	run := &clientRun{ctx: ctx, writes: &instanceWrites{}, receiptSession: &receiptSession{}}
+	run.receiptSession.historyRevoked.Store(true)
+	client := &MyClient{
+		run: run, config: cfg, service: service,
+		Instance:      &instance_model.Instance{Id: "fixture"},
+		loggerWrapper: logger_wrapper.NewLoggerManager(cfg), userInfoCache: cache.New(cache.NoExpiration, 0),
+	}
+	var accepted bool
+	logout := &events.LoggedOut{Reason: historyRevocationReason}
+	client.handleEventWithLogoutDispatch(logout, "", &accepted)
+	if accepted || len(service.calls) != 0 {
+		t.Fatal("a cancelled fallback was considered dispatched before publication admission")
+	}
+	run.ctx = t.Context()
+	client.handleEventWithLogoutDispatch(logout, "", &accepted)
+	if !accepted {
+		t.Fatal("the live fallback did not reach the publisher")
+	}
+	select {
+	case <-service.calls:
+	case <-time.After(time.Second):
+		t.Fatal("the admitted legacy fallback never reached the publisher")
+	}
+}
 
 type cutoverCleanupRepository struct {
 	instance_repository.InstanceRepository

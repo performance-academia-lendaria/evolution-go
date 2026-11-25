@@ -434,7 +434,7 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 	if len(stores) == 0 {
 		return nil
 	}
-	identity, err := devices.Identity(ctx)
+	identity, err := devices.CutoverIdentity(ctx)
 	if err != nil {
 		return fmt.Errorf("QR cutover authentication database check: %w", err)
 	}
