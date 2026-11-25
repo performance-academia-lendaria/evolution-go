@@ -51,25 +51,19 @@ func (p *webhookProducer) Produce(
 	return nil
 }
 
-// DeliverHistory makes one delivery attempt per destination. The history
-// queue retains the job and schedules retries when any destination fails.
-func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, webhookURL string, idempotencyKey string) error {
+func (p *webhookProducer) HistoryDestinations(instanceURL string) []string {
+	if p.url == "" || p.url == instanceURL {
+		return []string{instanceURL}
+	}
+	return []string{p.url, instanceURL}
+}
+
+// DeliverHistory reports the HTTP result so the history queue can retain a
+// failed destination and record confirmed ones independently.
+func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, endpoint string, key string) error {
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	var deliveryErr error
-	for i, endpoint := range []string{p.url, webhookURL} {
-		if endpoint == "" || i == 1 && endpoint == p.url {
-			continue
-		}
-		attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
-		deliveryErr = errors.Join(deliveryErr, deliverHistoryWebhook(attempt, client, endpoint, payload, idempotencyKey))
-		cancel()
-	}
-	return deliveryErr
-}
-
-func deliverHistoryWebhook(ctx context.Context, client *http.Client, endpoint string, payload []byte, key string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return errors.New("invalid history webhook destination")

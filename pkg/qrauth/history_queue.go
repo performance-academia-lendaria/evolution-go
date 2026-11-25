@@ -28,11 +28,12 @@ type HistoryQueue struct {
 }
 
 type HistoryJob struct {
-	MessageID string
-	Payload   []byte
-	Failures  int
-	State     string
-	claimID   uuid.UUID
+	MessageID             string
+	Payload               []byte
+	ConfirmedDestinations string
+	Failures              int
+	State                 string
+	claimID               uuid.UUID
 }
 
 const HistoryPending = "pending"
@@ -54,7 +55,7 @@ func (s *DeviceStore) HistoryQueueReady(ctx context.Context) error {
 		}
 	}
 	rows, err := s.db.Query(ctx, `SELECT store_id, generation, instance_id, jid, credential_fingerprint, message_id,
-		digest, payload, state, retry_at, failures, claim_id FROM qr_auth_history_notifications LIMIT 0`)
+		digest, payload, state, retry_at, failures, confirmed_destinations, claim_id FROM qr_auth_history_notifications LIMIT 0`)
 	if err != nil {
 		return err
 	}
@@ -109,10 +110,10 @@ func (q *HistoryQueue) enqueue(ctx context.Context, messageID string, payload []
 	return q.withCredential(ctx, func(tx context.Context) error {
 		db := q.devices.db
 		_, err := db.Exec(tx, `INSERT INTO qr_auth_history_notifications
-			(store_id, generation, instance_id, jid, credential_fingerprint, message_id, digest, payload)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			(store_id, generation, instance_id, jid, credential_fingerprint, message_id, digest, payload, retry_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (store_id, generation, instance_id, jid, credential_fingerprint, message_id) DO NOTHING`,
-			q.args(messageID, digest[:], payload)...)
+			q.args(messageID, digest[:], payload, time.Now().UnixMilli())...)
 		if err != nil {
 			return err
 		}
@@ -148,8 +149,9 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time, lease time.Dura
 		}
 		item.claimID = uuid.New()
 		err = db.QueryRow(tx, `UPDATE qr_auth_history_notifications SET claim_id = $7, retry_at = $8 WHERE `+
-			historyJobSQL+` AND state <> 'complete' AND retry_at <= $9 RETURNING payload, failures, state`,
-			q.args(item.MessageID, item.claimID, now.Add(lease).UnixMilli(), now.UnixMilli())...).Scan(&item.Payload, &item.Failures, &item.State)
+			historyJobSQL+` AND state <> 'complete' AND retry_at <= $9 RETURNING payload, failures, state, confirmed_destinations`,
+			q.args(item.MessageID, item.claimID, now.Add(lease).UnixMilli(), now.UnixMilli())...).
+			Scan(&item.Payload, &item.Failures, &item.State, &item.ConfirmedDestinations)
 		if err == nil {
 			job = &item
 		}
@@ -162,11 +164,17 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time, lease time.Dura
 }
 
 func (q *HistoryQueue) SaveDownloaded(ctx context.Context, job *HistoryJob, payload []byte) error {
-	return q.updateClaim(ctx, job, "state = 'ready', payload = $9, failures = 0, claim_id = NULL, retry_at = 0", " AND state = 'pending'", payload)
+	return q.updateClaim(ctx, job, "state = 'ready', payload = $9, failures = 0, claim_id = NULL, retry_at = $10",
+		" AND state = 'pending'", payload, time.Now().UnixMilli())
+}
+
+func (q *HistoryQueue) SaveDeliveryProgress(ctx context.Context, job *HistoryJob, confirmations string) error {
+	return q.updateClaim(ctx, job, "confirmed_destinations = $9", " AND state = 'ready'", confirmations)
 }
 
 func (q *HistoryQueue) Accepted(ctx context.Context, job *HistoryJob) error {
-	return q.updateClaim(ctx, job, "state = 'receipt_pending', payload = NULL, failures = 0, claim_id = NULL, retry_at = 0", " AND state = 'ready'")
+	return q.updateClaim(ctx, job, "state = 'receipt_pending', payload = NULL, confirmed_destinations = '{}', failures = 0, claim_id = NULL, retry_at = $9",
+		" AND state = 'ready'", time.Now().UnixMilli())
 }
 
 // DeleteDevice erases history together with the exact saved companion. Legacy

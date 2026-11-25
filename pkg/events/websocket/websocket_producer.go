@@ -148,6 +148,9 @@ func (p *websocketProducer) send(ctx context.Context, queueName string, payload 
 	client := p.clients[instanceID]
 	broadcast := append([]*websocketWriter(nil), p.broadcast...)
 	p.clientsMux.RUnlock()
+	if history && client == nil && len(broadcast) == 0 {
+		return errors.New("history has no connected WebSocket recipients")
+	}
 	write := func(writer *websocketWriter) error {
 		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()

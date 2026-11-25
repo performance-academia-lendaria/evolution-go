@@ -2,6 +2,7 @@ package whatsmeow_service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	nats_producer "github.com/evolution-foundation/evolution-go/pkg/events/nats"
 	rabbitmq_producer "github.com/evolution-foundation/evolution-go/pkg/events/rabbitmq"
 	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
+	websocket_producer "github.com/evolution-foundation/evolution-go/pkg/events/websocket"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/google/uuid"
@@ -58,9 +60,27 @@ func TestQRHistoryPublisherDoesNotSkipHealthyRoutes(t *testing.T) {
 		}},
 	}
 	instance := &instance_model.Instance{Id: "test-instance", Events: "HISTORY_SYNC", Webhook: server.URL, RabbitmqEnable: "enabled"}
-	err := w.publishReceiptHistory(t.Context(), instance, "fixture-message", []byte(`{"Data":{}}`))
+	progress := &historyDelivery{Data: []byte(`{"Data":{}}`)}
+	var saved []byte
+	save := func() (err error) {
+		saved, err = json.Marshal(progress)
+		return err
+	}
+	err := w.publishReceiptHistory(t.Context(), instance, "fixture-message", progress, save)
 	if !errors.Is(err, rabbitErr) || webhookCalls.Load() != 1 || globalCalls != 1 {
 		t.Fatalf("a bad destination suppressed a healthy one: instance=%d, global=%d, error=%v", webhookCalls.Load(), globalCalls, err)
+	}
+	progress = &historyDelivery{}
+	if err := json.Unmarshal(saved, progress); err != nil {
+		t.Fatal(err)
+	}
+	err = w.publishReceiptHistory(t.Context(), instance, "fixture-message", progress, save)
+	if !errors.Is(err, rabbitErr) || webhookCalls.Load() != 1 || globalCalls != 1 {
+		t.Fatalf("the retry redelivered to a destination that already confirmed: %v", err)
+	}
+	websocket := websocket_producer.NewWebsocketProducer(log)
+	if err := websocket.PublishHistory(t.Context(), instance.Id, nil, "fixture"); err == nil {
+		t.Fatal("WebSocket confirmed history without an active receiver")
 	}
 }
 
@@ -110,20 +130,30 @@ func TestQRHistoryBrokerConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer receiver.Close()
-	subscription, err := receiver.SubscribeSync(queue)
+	js, err := receiver.JetStream()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := receiver.FlushWithContext(ctx); err != nil {
+	const stream = "QR_HISTORY_FIXTURE"
+	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{queue, queue + ".global"}}); err != nil {
 		t.Fatal(err)
 	}
 	publisher := nats_producer.NewNatsProducer(natsURL, false, nil, log).(historyPublisher)
 	if err := publisher.PublishHistory(ctx, queue, payload, eventID); err != nil {
 		t.Fatalf("NATS did not confirm the publication: %v", err)
 	}
-	event, err := subscription.NextMsgWithContext(ctx)
-	if err != nil || string(event.Data) != string(payload) || event.Header.Get("Nats-Msg-Id") != eventID {
-		t.Fatalf("the NATS subscription did not receive the confirmed event: %v", err)
+	if err := publisher.PublishHistory(ctx, queue+".global", payload, eventID); err != nil {
+		t.Fatal(err)
+	}
+	if err := publisher.PublishHistory(ctx, queue, payload, eventID); err != nil {
+		t.Fatal(err)
+	}
+	info, err := js.StreamInfo(stream, nats.Context(ctx))
+	if err != nil || info.State.Msgs != 2 {
+		t.Fatalf("JetStream did not preserve both unique subjects and deduplicate the replay: %v", err)
+	}
+	if err := publisher.PublishHistory(ctx, queue+".unregistered", payload, eventID); err == nil {
+		t.Fatal("NATS acknowledged a subject without a stream")
 	}
 	unavailable := nats_producer.NewNatsProducer("nats://127.0.0.1:0", false, nil, log).(historyPublisher)
 	if err := unavailable.PublishHistory(ctx, queue, payload, eventID); err == nil {

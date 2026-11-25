@@ -233,6 +233,21 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 				}
 				return job
 			}
+			consume := func(count int, state string) {
+				t.Helper()
+				for range count {
+					job := claim()
+					if job.State != state {
+						t.Fatalf("expected %s, got %s", state, job.State)
+					}
+					if err := client.processReceiptHistory(ctx, socket, job); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			const total = 25
+			// The enqueue and transition clocks are millisecond precision.
+			time.Sleep(2 * time.Millisecond)
 			job := claim()
 			if err := client.processReceiptHistory(ctx, socket, job); err == nil || requests.Load() != 0 {
 				t.Fatal("history was delivered despite a media download error")
@@ -241,17 +256,20 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			if err := client.processReceiptHistory(ctx, socket, job); err != nil {
 				t.Fatalf("could not persist the downloaded chunk: %v", err)
 			}
+			consume(total-1, qrauth.HistoryPending)
 			job = claim()
 			if job.State != qrauth.HistoryReady {
 				t.Fatalf("did not resume from the cached payload: %s", job.State)
 			}
+			downloads := socket.downloads
 			socket.failDownload = true
 			if err := client.processReceiptHistory(ctx, socket, job); err == nil || requests.Load() != 1 {
 				t.Fatal("history was completed despite the webhook error")
 			}
-			if err := client.processReceiptHistory(ctx, socket, job); err != nil || requests.Load() != 2 || socket.downloads != 2 {
+			if err := client.processReceiptHistory(ctx, socket, job); err != nil || requests.Load() != 2 || socket.downloads != downloads {
 				t.Fatalf("publisher retry downloaded the same chunk again or failed: %v", err)
 			}
+			consume(total-1, qrauth.HistoryReady)
 			job = claim()
 			socket.receiptErr = errors.New("fixture history receipt interrupted")
 			if err := client.processReceiptHistory(ctx, socket, job); !errors.Is(err, socket.receiptErr) {
@@ -268,22 +286,10 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 				t.Fatalf("old worker could complete a reclaimed job: %v", err)
 			}
 			socket.receiptErr = nil
-			if err := client.processReceiptHistory(ctx, socket, next); err != nil || requests.Load() != 2 {
+			if err := client.processReceiptHistory(ctx, socket, next); err != nil || requests.Load() != int32(total+1) {
 				t.Fatalf("retry re-published an accepted history chunk or failed: %v", err)
 			}
-			const total = 25
-			socket.failDownload = false
-			for range total - 1 {
-				for _, stage := range []string{qrauth.HistoryPending, qrauth.HistoryReady, qrauth.HistoryReceiptPending} {
-					job := claim()
-					if job.State != stage {
-						t.Fatalf("expected %s, got %s", stage, job.State)
-					}
-					if err := client.processReceiptHistory(ctx, socket, job); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
+			consume(total-1, qrauth.HistoryReceiptPending)
 			if job, due, err := queue.Claim(ctx, time.Now(), time.Minute); err != nil || job != nil || !due.IsZero() {
 				t.Fatalf("finished queue retained an extra job: %v", err)
 			}
@@ -292,6 +298,16 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			}
 			if !client.handleReceiptEvent(receiptHistoryMessage(t, "pending-during-unlink")) {
 				t.Fatal("could not stage pending data for verified deletion")
+			}
+			older := claim()
+			if err := queue.Retry(ctx, older, time.Now().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if !client.handleReceiptEvent(receiptHistoryMessage(t, "newer-during-unlink")) {
+				t.Fatal("could not stage another notification")
+			}
+			if retry := claim(); retry.MessageID != older.MessageID {
+				t.Fatal("a newer item overtook an overdue retry")
 			}
 			if err := devices.DeleteDevice(ctx, device); err != nil {
 				t.Fatal(err)

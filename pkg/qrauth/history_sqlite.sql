@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS qr_auth_history_notifications (
     state TEXT NOT NULL DEFAULT 'pending',
     retry_at INTEGER NOT NULL DEFAULT 0,
     failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0),
+    confirmed_destinations TEXT NOT NULL DEFAULT '{}',
     claim_id TEXT,
     PRIMARY KEY (store_id, generation, instance_id, jid, credential_fingerprint, message_id),
     CONSTRAINT qr_auth_history_state CHECK (

@@ -2,8 +2,10 @@ package whatsmeow_service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
@@ -156,8 +158,19 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 		}
 		return session.history.SaveDownloaded(ctx, job, data)
 	case qrauth.HistoryReady:
+		delivery := historyDelivery{Data: job.Payload}
+		if err := json.Unmarshal([]byte(job.ConfirmedDestinations), &delivery.Confirmed); err != nil {
+			return err
+		}
+		save := func() error {
+			confirmations, err := json.Marshal(delivery.Confirmed)
+			if err != nil {
+				return err
+			}
+			return session.history.SaveDeliveryProgress(ctx, job, string(confirmations))
+		}
 		w := mycli.service.(*whatsmeowService)
-		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, job.Payload); err != nil {
+		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, save); err != nil {
 			return err
 		}
 		return session.history.Accepted(ctx, job)
@@ -172,6 +185,7 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 }
 
 type confirmedWebhook interface {
+	HistoryDestinations(string) []string
 	DeliverHistory(context.Context, []byte, string, string) error
 }
 
@@ -179,55 +193,86 @@ type historyPublisher interface {
 	PublishHistory(context.Context, string, []byte, string) error
 }
 
-func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *instance_model.Instance, messageID string, data json.RawMessage) error {
+type historyDelivery struct {
+	Data      json.RawMessage     `json:"data"`
+	Confirmed map[string]struct{} `json:"confirmed,omitempty"`
+}
+
+func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *instance_model.Instance, messageID string, delivery *historyDelivery, save func() error) error {
 	const eventType = "HistorySync"
 	payload, err := json.Marshal(map[string]any{
-		"event": eventType, "data": data, "historyNotificationId": messageID,
+		"event": eventType, "data": delivery.Data, "historyNotificationId": messageID,
 		"instanceId": instance.Id, "instanceToken": instance.Token, "instanceName": instance.Name,
 	})
 	if err != nil {
 		return err
 	}
 	eventID := instance.Id + ":" + messageID
+	if delivery.Confirmed == nil {
+		delivery.Confirmed = make(map[string]struct{})
+	}
 	var deliveryErr error
-	publish := func(producer producer_interfaces.Producer, destination string) {
-		publisher, ok := producer.(historyPublisher)
-		if !ok {
-			deliveryErr = errors.Join(deliveryErr, errors.New("history producer cannot confirm publication"))
+	attempt := func(kind, endpoint, destination string, publish func(context.Context) error) {
+		// Keep a stable destination identity without writing a broker URL or webhook token alongside the media.
+		digest := sha256.Sum256([]byte(kind + "\x00" + endpoint + "\x00" + destination))
+		key := fmt.Sprintf("%x", digest)
+		if _, confirmed := delivery.Confirmed[key]; confirmed {
 			return
 		}
-		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		deliveryErr = errors.Join(deliveryErr, publisher.PublishHistory(attempt, destination, payload, eventID))
+		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := publish(attemptCtx)
+		cancel()
+		if err != nil {
+			deliveryErr = errors.Join(deliveryErr, err)
+			return
+		}
+		delivery.Confirmed[key] = struct{}{}
+		if err := save(); err != nil {
+			delete(delivery.Confirmed, key)
+			deliveryErr = errors.Join(deliveryErr, err)
+		}
+	}
+	publish := func(producer producer_interfaces.Producer, kind, endpoint, destination string) {
+		attempt(kind, endpoint, destination, func(ctx context.Context) error {
+			publisher, ok := producer.(historyPublisher)
+			if !ok {
+				return errors.New("history producer cannot confirm publication")
+			}
+			return publisher.PublishHistory(ctx, destination, payload, eventID)
+		})
 	}
 	subscriptions := w.eventSubscriptions(instance)
 	if contains(subscriptions, "ALL") || contains(subscriptions, "HISTORY_SYNC") {
 		queueName := instance.Id + ".historysync"
 		if historyDestinationEnabled(instance.RabbitmqEnable) {
-			publish(w.rabbitmqProducer, queueName)
+			publish(w.rabbitmqProducer, "rabbitmq", w.config.AmqpUrl, queueName)
 		}
 		if historyDestinationEnabled(instance.NatsEnable) {
-			publish(w.natsProducer, queueName)
+			publish(w.natsProducer, "nats", w.config.NatsUrl, queueName)
 		}
 		if historyDestinationEnabled(instance.WebSocketEnable) {
-			publish(w.websocketProducer, instance.Id)
+			publish(w.websocketProducer, "websocket", "", instance.Id)
 		}
 		if instance.Webhook != "" && instance.Webhook != "disabled" {
 			webhook, ok := w.webhookProducer.(confirmedWebhook)
 			if !ok {
 				deliveryErr = errors.Join(deliveryErr, errors.New("history webhook cannot confirm delivery"))
 			} else {
-				deliveryErr = errors.Join(deliveryErr, webhook.DeliverHistory(ctx, payload, instance.Webhook, eventID))
+				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
+					attempt("webhook", endpoint, "", func(ctx context.Context) error {
+						return webhook.DeliverHistory(ctx, payload, endpoint, eventID)
+					})
+				}
 			}
 		}
 	}
 	amqpHistory := utils.Find(w.config.AmqpSpecificEvents, eventType) ||
 		len(w.config.AmqpSpecificEvents) == 0 && utils.Find(w.config.AmqpGlobalEvents, "HISTORY_SYNC")
 	if w.config.AmqpGlobalEnabled && amqpHistory {
-		publish(w.rabbitmqProducer, "historysync")
+		publish(w.rabbitmqProducer, "rabbitmq", w.config.AmqpUrl, "historysync")
 	}
 	if w.config.NatsGlobalEnabled && utils.Find(w.config.NatsGlobalEvents, "HISTORY_SYNC") {
-		publish(w.natsProducer, "historysync")
+		publish(w.natsProducer, "nats", w.config.NatsUrl, "historysync")
 	}
 	return deliveryErr
 }

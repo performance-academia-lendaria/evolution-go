@@ -2,7 +2,12 @@ package nats_producer
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"net"
+	"time"
+
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/gomessguii/logger"
@@ -10,20 +15,49 @@ import (
 )
 
 func (p *natsProducer) PublishHistory(ctx context.Context, subject string, payload []byte, eventID string) error {
-	if p.conn == nil || !p.conn.IsConnected() {
-		return errors.New("NATS history publisher is disconnected")
+	conn := p.conn
+	if conn == nil || !conn.IsConnected() {
+		if p.url == "" {
+			return errors.New("NATS history publisher is unconfigured")
+		}
+		deadline, bounded := ctx.Deadline()
+		if !bounded {
+			return errors.New("NATS history publication requires a deadline")
+		}
+		var err error
+		conn, err = nats.Connect(p.url, nats.NoReconnect(), nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(historyNATSDialer{ctx}))
+		if err != nil {
+			return errors.New("NATS history connection failed")
+		}
+		defer conn.Close()
+	}
+	js, err := conn.JetStream()
+	if err != nil {
+		return err
 	}
 	message := nats.NewMsg(subject)
 	message.Data = payload
-	message.Header.Set("Nats-Msg-Id", eventID)
-	if err := p.conn.PublishMsg(message); err != nil {
+	key := sha256.Sum256([]byte(subject + "\x00" + eventID))
+	ack, err := js.PublishMsg(message, nats.MsgId(fmt.Sprintf("%x", key)), nats.Context(ctx))
+	if err != nil {
 		return err
 	}
-	return p.conn.FlushWithContext(ctx)
+	if ack == nil || ack.Stream == "" || ack.Sequence == 0 {
+		return errors.New("NATS did not confirm history publication")
+	}
+	return nil
+}
+
+type historyNATSDialer struct{ context.Context }
+
+func (d historyNATSDialer) Dial(network, address string) (net.Conn, error) {
+	dialer := net.Dialer{}
+	return dialer.DialContext(d.Context, network, address)
 }
 
 type natsProducer struct {
 	conn              *nats.Conn
+	url               string
 	natsGlobalEnabled bool
 	natsGlobalEvents  []string
 	loggerWrapper     *logger_wrapper.LoggerManager
@@ -40,6 +74,7 @@ func NewNatsProducer(
 		logger.LogError("Failed to connect to NATS: %v", err)
 		return &natsProducer{
 			conn:              nil,
+			url:               url,
 			natsGlobalEnabled: false,
 			natsGlobalEvents:  nil,
 			loggerWrapper:     loggerWrapper,
@@ -48,6 +83,7 @@ func NewNatsProducer(
 
 	return &natsProducer{
 		conn:              conn,
+		url:               url,
 		natsGlobalEnabled: natsGlobalEnabled,
 		natsGlobalEvents:  natsGlobalEvents,
 		loggerWrapper:     loggerWrapper,
