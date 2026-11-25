@@ -1,7 +1,6 @@
 package qrauth
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -152,20 +151,6 @@ func PairingSignalIdentity(device *store.Device) (string, [32]byte, error) {
 	return main.SignalAddress().String(), key, nil
 }
 
-func (s *DeviceStore) confirmPairingSignalIdentity(ctx context.Context, device *store.Device) error {
-	address, key, err := PairingSignalIdentity(device)
-	if err != nil {
-		return err
-	}
-	var found []byte
-	err = s.db.QueryRow(ctx, "SELECT identity FROM whatsmeow_identity_keys WHERE our_jid = $1 AND their_id = $2",
-		device.GetJID().String(), address).Scan(&found)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !bytes.Equal(found, key[:])) {
-		return ErrPairingProof
-	}
-	return err
-}
-
 // SavePairing commits everything needed before the SDK can acknowledge the pair.
 func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, device *store.Device) error {
 	if attempt.ID == uuid.Nil || attempt.JID.Device == 0 || attempt.Fingerprint == "" ||
@@ -178,11 +163,8 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 	}
 	err = s.writeAttempt(ctx, attempt, false, func(txCtx context.Context, status string) error {
 		if status == "committed" {
-			existing, err := s.matchingDevice(txCtx, attempt)
-			if err != nil {
-				return err
-			}
-			return s.confirmPairingSignalIdentity(txCtx, existing)
+			_, err := s.matchingDevice(txCtx, attempt)
+			return err
 		}
 		if status != "reserved" {
 			return ErrPairingProof
@@ -199,6 +181,8 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 		if _, err := s.matchingDevice(txCtx, attempt); err != nil {
 			return err
 		}
+		// The receipt attests to the first write. The SDK can move or
+		// replace identities after that, including during the first login.
 		return s.updateReceipt(txCtx, attempt, "committed")
 	})
 	switch {
@@ -456,10 +440,7 @@ func (s *DeviceStore) recoverCredential(ctx context.Context, attempt PairingAtte
 		}
 		var err error
 		device, err = s.matchingDevice(txCtx, attempt)
-		if err != nil || !requireReceipt {
-			return err
-		}
-		return s.confirmPairingSignalIdentity(txCtx, device)
+		return err
 	})
 	if err != nil {
 		return nil, err

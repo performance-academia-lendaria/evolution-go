@@ -7,6 +7,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
@@ -101,8 +102,36 @@ func (mycli *MyClient) dispatchWhenReceiptReady(event any) bool {
 	if jid == nil || !mycli.hasConfirmedPairing(*jid) || !mycli.waitForQRRemoval() {
 		return false
 	}
+	if msg, ok := event.(*events.Message); ok && !mycli.deliverReceiptHistory(msg, *jid) {
+		return false
+	}
 	mycli.handleEvent(event, *jid)
 	return mycli.hasConfirmedPairing(*jid)
+}
+
+func (mycli *MyClient) deliverReceiptHistory(event *events.Message, jid string) bool {
+	msg := event.RawMessage
+	if sent := msg.GetDeviceSentMessage().GetMessage(); sent != nil {
+		msg = sent
+	}
+	notification := msg.GetProtocolMessage().GetHistorySyncNotification()
+	if !event.Info.IsFromMe || notification == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(mycli.run.ctx, 45*time.Second)
+	defer cancel()
+	history, err := mycli.WAClient.DownloadHistorySync(ctx, notification, true)
+	if err != nil {
+		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not download receipt-backed history sync: %v", mycli.userID, err)
+		return false
+	}
+	if !mycli.hasConfirmedPairing(jid) || !mycli.waitForQRRemoval() {
+		return false
+	}
+	mycli.handleEvent(&events.HistorySync{Data: history, Notification: notification}, jid)
+	// Leave the media to WhatsApp's retention policy. Dispatch schedules
+	// the webhook but cannot confirm that the subscriber received it.
+	return mycli.WAClient.SendProtocolMessageReceipt(ctx, event.Info.ID, types.ReceiptTypeHistorySync) == nil
 }
 
 func (mycli *MyClient) openReceiptSession(event *events.Connected, jid string) {
@@ -122,6 +151,11 @@ func (mycli *MyClient) openReceiptSession(event *events.Connected, jid string) {
 
 	mycli.handleEvent(event, jid)
 	session.release(run.ctx, func(event any) { mycli.handleEvent(event, jid) })
+	run.receiptAwaiting.Store(false)
+}
+
+func (run *clientRun) confirmingReceipt() bool {
+	return run.receiptAwaiting.Load() && (run.pendingPairing.Load() != nil || run.pairedJID.Load() != nil) && run.live()
 }
 
 func (mycli *MyClient) publishReceiptSocket(jid string) bool {

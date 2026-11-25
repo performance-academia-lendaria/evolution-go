@@ -197,6 +197,15 @@ func (i *instanceRepository) RememberQRPairingRollback(ctx context.Context, id, 
 	})
 }
 
+func (i *instanceRepository) ListQRPairingRollbacks(ctx context.Context, owner string) ([]instance_model.Instance, error) {
+	var instances []instance_model.Instance
+	err := i.db.WithContext(ctx).Select("id", "client_name", "pending_pairing_jid", "pending_pairing_checkpoint").
+		Where("client_name = ? AND pending_pairing_jid IS NOT NULL", owner).
+		Where("to_jsonb(instances) -> 'pending_pairing_checkpoint' ->> 'rollback_known' = 'true'").
+		Find(&instances).Error
+	return instances, err
+}
+
 // The first SDK save and recovery both take the instance lock. The durable
 // writing phase remains even if the lock is lost before the auth store settles.
 func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error {

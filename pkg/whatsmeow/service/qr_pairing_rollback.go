@@ -3,11 +3,13 @@ package whatsmeow_service
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	"go.mau.fi/whatsmeow/types"
 	"gorm.io/gorm"
 )
 
@@ -52,13 +54,53 @@ func abandonReceipt(ctx context.Context, devices qrReceiptReader, proof qrauth.P
 func (w *whatsmeowService) ResumeQRPairingRollbacks(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	restored := false
 	for {
+		if !restored && ctx.Err() == nil {
+			scanCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			restored = w.restoreReceiptRollbacks(scanCtx) == nil
+			cancel()
+		}
+		w.retryReceiptRollbacks(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			w.retryReceiptRollbacks(ctx)
 		}
+	}
+}
+
+func (w *whatsmeowService) restoreReceiptRollbacks(ctx context.Context) error {
+	owner := w.config.ClientName
+	if strings.TrimSpace(owner) == "" {
+		return nil
+	}
+	instances, err := w.instanceRepository.ListQRPairingRollbacks(ctx, owner)
+	if err != nil || len(instances) == 0 {
+		return err
+	}
+	devices, err := w.openCredentialStore(ctx, true)
+	if err != nil {
+		return err
+	}
+	for _, instance := range instances {
+		w.enqueueRememberedRollback(&instance, devices)
+	}
+	return nil
+}
+
+func (w *whatsmeowService) enqueueRememberedRollback(instance *instance_model.Instance, devices *qrauth.DeviceStore) {
+	checkpoint := instance.PendingPairingCheckpoint
+	if instance.ClientName != w.config.ClientName || instance.PendingPairingJID == nil || checkpoint == nil || !checkpoint.RollbackKnown {
+		return
+	}
+	jid, err := types.ParseJID(*instance.PendingPairingJID)
+	if err != nil {
+		return
+	}
+	proof, err := pairingAttempt(jid, *checkpoint)
+	if err == nil {
+		w.receiptRollbacks.LoadOrStore(proof.ID, &receiptRollback{id: instance.Id, owner: instance.ClientName, proof: proof, devices: devices})
 	}
 }
 

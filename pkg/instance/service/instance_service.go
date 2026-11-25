@@ -134,9 +134,9 @@ type ForceReconnectStruct struct {
 	Number string `json:"number"`
 }
 
-func (i *instances) ensureClientConnected(instanceId string) (*whatsmeow.Client, error) {
+func (i *instances) ensureLifecycleClient(instanceId string) (*whatsmeow.Client, error) {
 	logger := i.loggerWrapper.GetLogger(instanceId)
-	client := i.clientPointer.Get(instanceId)
+	client := i.whatsmeowService.PairingClient(instanceId)
 	logger.LogInfo("[%s] Checking client connection status - Client exists: %v", instanceId, client != nil)
 
 	if client == nil {
@@ -150,7 +150,7 @@ func (i *instances) ensureClientConnected(instanceId string) (*whatsmeow.Client,
 		logger.LogInfo("[%s] Instance started, waiting 2 seconds...", instanceId)
 		time.Sleep(2 * time.Second)
 
-		client = i.clientPointer.Get(instanceId)
+		client = i.whatsmeowService.PairingClient(instanceId)
 		logger.LogInfo("[%s] Checking new client - Exists: %v, Connected: %v",
 			instanceId,
 			client != nil,
@@ -301,7 +301,7 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 }
 
 func (i instances) Reconnect(instance *instance_model.Instance) error {
-	_, err := i.ensureClientConnected(instance.Id)
+	_, err := i.ensureLifecycleClient(instance.Id)
 	if err != nil {
 		return err
 	}
@@ -310,7 +310,7 @@ func (i instances) Reconnect(instance *instance_model.Instance) error {
 }
 
 func (i instances) Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error) {
-	client, err := i.ensureClientConnected(instance.Id)
+	client, err := i.ensureLifecycleClient(instance.Id)
 	if err != nil {
 		return instance, err
 	}
@@ -355,9 +355,13 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 	if instance.HasQRAuthProof() {
 		return instance, instance_repository.ErrQRPairingCredentialUncertain
 	}
-	client, err := i.ensureClientConnected(instance.Id)
+	client, err := i.ensureLifecycleClient(instance.Id)
 	if err != nil {
 		return instance, err
+	}
+
+	if i.clientPointer.Get(instance.Id) != client {
+		return instance, i.whatsmeowService.CancelProvisionalQR(instance.Id, client)
 	}
 
 	stop := i.killChannel.Get(instance.Id)

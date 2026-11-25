@@ -445,6 +445,15 @@ func TestPairingReceiptFailureRollsBackSDKCredential(t *testing.T) {
 	if device, err := devices.RecoverPairing(ctx, attempt); err != nil || Fingerprint(device) != attempt.Fingerprint {
 		t.Fatalf("could not recover the committed SDK credential: %v", err)
 	}
+	t.Run("SDK updates the local LID on login", func(t *testing.T) {
+		newDevice.LID = types.JID{User: "123456", Device: jid.Device, Server: types.HiddenUserServer}
+		if err := devices.UpdatePairedDevice(ctx, attempt, newDevice); err != nil {
+			t.Fatal(err)
+		}
+		if restored, err := devices.RecoverPairing(ctx, attempt); err != nil || restored.GetLID() != newDevice.LID {
+			t.Fatalf("the first-write receipt did not survive a change to the current LID: %v", err)
+		}
+	})
 	t.Run("restored reservation is not proof of absence", func(t *testing.T) {
 		ctx := t.Context()
 		snapshotDB, err := sql.Open("sqlite", "file:"+snapshotPath+"?_pragma=foreign_keys(1)")

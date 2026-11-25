@@ -592,8 +592,22 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 					t.Fatal("the unfinished rollback was not queued")
 				}
 				if restart {
-					if device, _, err := loadQRPairingDevice(ctx, repo, pending, receiptTestOwner, devices); device != nil || err != nil {
-						t.Fatalf("the durable rollback could not finish after restart: %v", err)
+					other := &whatsmeowService{config: &config.Config{ClientName: "foreign-host"}, instanceRepository: repo}
+					if err := other.restoreReceiptRollbacks(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if _, queued := other.receiptRollbacks.Load(attemptID); queued {
+						t.Fatal("a foreign host loaded another host's pending rollback")
+					}
+					restarted := &whatsmeowService{
+						config: service.config, instanceRepository: repo, deviceStore: deviceStoreInitializer{receipt: devices},
+					}
+					if err := restarted.restoreReceiptRollbacks(ctx); err != nil {
+						t.Fatal(err)
+					}
+					restarted.retryReceiptRollbacks(ctx)
+					if _, queued := restarted.receiptRollbacks.Load(attemptID); queued {
+						t.Fatal("the durable rollback did not finish at restart without a socket")
 					}
 				} else {
 					service.retryReceiptRollbacks(ctx)

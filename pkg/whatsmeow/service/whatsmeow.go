@@ -64,6 +64,7 @@ type WhatsmeowService interface {
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
 	PairingClient(instanceID string) *whatsmeow.Client
+	CancelProvisionalQR(instanceID string, client *whatsmeow.Client) error
 	ReconnectClient(instanceId string) error
 	LogoutClient(context.Context, string, *whatsmeow.Client) error
 	ClearInstanceCache(instanceId string, token string) error
@@ -163,6 +164,7 @@ type clientRun struct {
 	pairingWriteJID string // protected by pairingWrite
 	pairingDevices  *qrauth.DeviceStore
 	receiptSession  *receiptSession
+	receiptAwaiting atomic.Bool
 	socket          atomic.Pointer[whatsmeow.Client]
 	writes          *instanceWrites
 	dataMu          sync.Mutex
@@ -279,6 +281,11 @@ func (w *whatsmeowService) reconnectClient(instanceId string, expected *whatsmeo
 			current := w.PairingClient(instanceId)
 			if expected != nil && current != expected {
 				return reconnectResult{}, nil
+			}
+			if expected == nil {
+				if value, found := w.starts.Load(instanceId); found && value.(*clientRun).confirmingReceipt() {
+					return reconnectResult{executed: true, retired: current}, ErrQRPairingPending
+				}
 			}
 			return reconnectResult{executed: true, retired: current}, w.restartClient(instanceId)
 		})
@@ -576,14 +583,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	if cd.Instance.PendingPairingJID != nil {
 		deviceStore, recoveredProof, err = loadQRPairingDevice(clientCtx, w.instanceRepository, cd.Instance, w.config.ClientName, container)
 		if err != nil {
-			if checkpoint := cd.Instance.PendingPairingCheckpoint; checkpoint != nil &&
-				checkpoint.RollbackKnown && cd.Instance.ClientName == w.config.ClientName {
-				jid, parseErr := types.ParseJID(*cd.Instance.PendingPairingJID)
-				proof, proofErr := pairingAttempt(jid, *checkpoint)
-				if parseErr == nil && proofErr == nil {
-					w.receiptRollbacks.Store(proof.ID, &receiptRollback{id: cd.Instance.Id, owner: cd.Instance.ClientName, proof: proof, devices: container})
-				}
-			}
+			w.enqueueRememberedRollback(cd.Instance, container)
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Could not recover pending device pairing: %v", cd.Instance.Id, err)
 			return
 		}
@@ -731,11 +731,14 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 		if receiptIdentity != nil || recoveredProof != nil {
 			run.receiptSession = &receiptSession{ready: make(chan struct{})}
+			run.receiptAwaiting.Store(true)
 			if recoveredProof != nil && recoveredProof.ID == uuid.Nil {
 				run.receiptSession.restored = recoveredProof
 			}
 			client.SynchronousAck = true
 			client.EnableDecryptedEventBuffer = true
+			client.ManualHistorySyncDownload = true
+			client.DisableManualHistorySyncReceipt = true
 		} else {
 			w.clientPointer.Set(cd.Instance.Id, client)
 		}
@@ -2435,6 +2438,11 @@ func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 			postMap["data"] = evt
 		} else if strings.HasPrefix(evt.Info.ID, "66") || strings.HasPrefix(evt.Info.ID, "67") {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] ID 66 or 67 found, reconnecting client", mycli.userID)
+			if mycli.run != nil && mycli.run.receiptSession != nil {
+				service := mycli.service.(*whatsmeowService)
+				go service.reconnectClient(mycli.userID, mycli.WAClient)
+				return
+			}
 			mycli.WAClient.Disconnect()
 			err := mycli.WAClient.Connect()
 			if err != nil {
