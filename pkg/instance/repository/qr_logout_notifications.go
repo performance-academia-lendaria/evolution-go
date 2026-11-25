@@ -83,6 +83,15 @@ func qrLogoutClaim(tx *gorm.DB, job *instance_model.QRLogoutNotification) *gorm.
 }
 
 func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance) error) error {
+	return i.withQRLogoutNotification(ctx, job, func(_ *gorm.DB, current *instance_model.Instance) error {
+		if current == nil {
+			return ErrQRLogoutAssignmentChanged
+		}
+		return use(current)
+	})
+}
+
+func (i *instanceRepository) withQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*gorm.DB, *instance_model.Instance) error) error {
 	return i.withQRInstanceLock(ctx, job.InstanceID.String(), true, func(tx *gorm.DB) error {
 		var claimed int64
 		if err := qrLogoutClaim(tx, job).Count(&claimed).Error; err != nil {
@@ -97,12 +106,12 @@ func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *in
 		err := qrRevokedAssignment(tx, job.QRHistoryRevocation).Where("connected = false").
 			Clauses(clause.Locking{Strength: "SHARE"}).Take(&current).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrQRLogoutAssignmentChanged
+			return use(tx, nil)
 		}
 		if err != nil {
 			return err
 		}
-		return use(&current)
+		return use(tx, &current)
 	})
 }
 
@@ -111,11 +120,18 @@ func (i *instanceRepository) SaveQRLogoutProgress(ctx context.Context, job *inst
 		Update("notification_confirmed_destinations", gorm.Expr("?::jsonb", confirmed)))
 }
 
-func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification) error {
-	return updateExistingInstance(qrLogoutClaim(i.db.WithContext(ctx), job).Updates(map[string]any{
-		"notification_completed_at":           gorm.Expr("statement_timestamp()"),
-		"notification_due_at":                 nil,
-		"notification_claim_id":               nil,
-		"notification_confirmed_destinations": nil,
-	}))
+func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
+	return i.withQRLogoutNotification(ctx, job, func(tx *gorm.DB, current *instance_model.Instance) error {
+		if current != nil {
+			if err := check(current); err != nil {
+				return err
+			}
+		}
+		return updateExistingInstance(qrLogoutClaim(tx, job).Updates(map[string]any{
+			"notification_completed_at":           gorm.Expr("statement_timestamp()"),
+			"notification_due_at":                 nil,
+			"notification_claim_id":               nil,
+			"notification_confirmed_destinations": nil,
+		}))
+	})
 }

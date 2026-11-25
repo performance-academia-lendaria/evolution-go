@@ -31,7 +31,7 @@ type InstanceRepository interface {
 	ClaimQRLogoutNotification(context.Context, string) (*instance_model.QRLogoutNotification, error)
 	WithQRLogoutAssignment(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance) error) error
 	SaveQRLogoutProgress(context.Context, *instance_model.QRLogoutNotification, string) error
-	CompleteQRLogoutNotification(context.Context, *instance_model.QRLogoutNotification) error
+	CompleteQRLogoutNotification(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance) error) error
 	ClaimQRUnlink(context.Context, string, time.Time) (*instance_model.QRCommand, error)
 	AcknowledgeQRUnlink(context.Context, *instance_model.QRCommand) error
 	CompleteQRUnlink(context.Context, *instance_model.QRCommand) error

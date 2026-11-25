@@ -54,12 +54,15 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 	work, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	err = w.deliverQRLogout(work, job)
-	if err != nil && !errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
+	if !errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 		return err
 	}
 	ack, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 	defer stop()
-	return w.instanceRepository.CompleteQRLogoutNotification(ack, job)
+	return w.instanceRepository.CompleteQRLogoutNotification(ack, job, func(*instance_model.Instance) error {
+		// If the exact assignment reappeared, retry against its routes.
+		return ErrQRPairingPending
+	})
 }
 
 func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_model.QRLogoutNotification) error {
@@ -145,7 +148,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 	}
 	check, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 	defer cancel()
-	return w.instanceRepository.WithQRLogoutAssignment(check, job, checkRoute)
+	return w.instanceRepository.CompleteQRLogoutNotification(check, job, checkRoute)
 }
 
 func logoutPayload(instance *instance_model.Instance, onConnect *bool) ([]byte, error) {

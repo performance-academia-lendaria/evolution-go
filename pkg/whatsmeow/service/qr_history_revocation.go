@@ -57,18 +57,17 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut) (boo
 	if run.pairingDevices != nil {
 		job.queue = run.pairingDevices.HistoryQueue(id, proof)
 	}
-	handedOff, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job, 8*time.Second)
-	if !handedOff {
+	handedOff, liveFallback, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job, 8*time.Second)
+	emitLive := liveFallback && run.ctx.Err() == nil
+	if !handedOff && !emitLive {
 		if w, ok := mycli.service.(*whatsmeowService); ok {
 			w.deferredHistoryRevocations.LoadOrStore(historyRevocationKey{id, proof}, job)
 		}
 	}
-	// Protected revocations use the durable dispatcher for both live and
-	// recovered events. A partial migration can defer that dispatch.
-	return false, err
+	return emitLive, err
 }
 
-func persistHistoryRevocation(ctx context.Context, repo instance_repository.InstanceRepository, job deferredHistoryRevocation, instanceTimeout time.Duration) (bool, error) {
+func persistHistoryRevocation(ctx context.Context, repo instance_repository.InstanceRepository, job deferredHistoryRevocation, instanceTimeout time.Duration) (handedOff, liveFallback bool, err error) {
 	var authErr error
 	var metadataSaved bool
 	var proofSaved bool
@@ -89,15 +88,15 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 	}
 	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, instanceTimeout)
-	_, err := repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
+	current, err := repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
 	cancel()
 	if err == nil {
-		return true, nil
+		return true, false, nil
 	}
 	if errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
-		// The instance proof is already committed, but only an auth
-		// record with the original metadata can retry the notification.
-		return metadataSaved, err
+		// The instance proof is already committed. If neither store can
+		// persist the notice, the matching live socket can still notify.
+		return metadataSaved, current && !metadataSaved, err
 	}
 	if job.queue != nil && errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 		if !proofSaved {
@@ -107,15 +106,15 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 			purgeErr := job.queue.PurgeRevoked(purge)
 			cancel()
 			if purgeErr != nil {
-				return false, errors.Join(err, authErr, purgeErr)
+				return false, false, errors.Join(err, authErr, purgeErr)
 			}
 		}
 		status, finish := context.WithTimeout(ctx, historyDatabaseTimeout)
 		defer finish()
 		_, statusErr := repo.MarkQRHistoryRevocationOffline(status, job.QRHistoryRevocation, reason)
-		return metadataSaved, errors.Join(err, authErr, statusErr)
+		return metadataSaved, false, errors.Join(err, authErr, statusErr)
 	}
-	return metadataSaved, errors.Join(err, authErr)
+	return metadataSaved, false, errors.Join(err, authErr)
 }
 
 func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) {
@@ -124,7 +123,7 @@ func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) 
 			return false
 		}
 		pending := value.(deferredHistoryRevocation)
-		handedOff, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending, historyDatabaseTimeout)
+		handedOff, _, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending, historyDatabaseTimeout)
 		if handedOff {
 			w.deferredHistoryRevocations.Delete(key)
 		}
@@ -177,7 +176,7 @@ func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, aut
 	revocation := instance_model.QRHistoryRevocation{
 		InstanceID: job.InstanceID, AuthStoreID: job.Proof.StoreID, AuthGeneration: job.Proof.Generation,
 		JID: job.Proof.JID.String(), CredentialFingerprint: job.Proof.Fingerprint, ClientName: owner,
-		OnConnect: job.OnConnect, NotifyLogout: true,
+		OnConnect: job.OnConnect, NotifyLogout: job.OnConnect != nil,
 	}
 	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)

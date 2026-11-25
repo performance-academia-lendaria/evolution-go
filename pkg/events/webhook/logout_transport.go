@@ -1,10 +1,63 @@
 package webhook_producer
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptrace"
+	"sync"
 )
+
+type webhookDispatchConn struct {
+	net.Conn
+	mu        sync.Mutex
+	writeDone chan<- struct{}
+}
+
+func (c *webhookDispatchConn) Write(data []byte) (int, error) {
+	n, err := c.Conn.Write(data)
+	if n > 0 && err == nil {
+		c.mu.Lock()
+		select {
+		case c.writeDone <- struct{}{}:
+		default:
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func trackWebhookWrites(conn net.Conn, done chan<- struct{}) {
+	// GotConn runs after the TLS and proxy handshakes. Only a subsequent
+	// write on the established connection counts for this request.
+	switch conn := conn.(type) {
+	case *webhookDispatchConn:
+		conn.mu.Lock()
+		conn.writeDone = done
+		conn.mu.Unlock()
+	case *tls.Conn:
+		trackWebhookWrites(conn.NetConn(), done)
+	}
+}
+
+func logoutHTTPTransport(base *http.Transport) *http.Transport {
+	transport := base.Clone()
+	dial := transport.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &webhookDispatchConn{Conn: conn}, nil
+	}
+	transport.DisableKeepAlives = true
+	return transport
+}
 
 type webhookFenceError struct{ cause error }
 
@@ -25,15 +78,19 @@ type webhookResponse struct {
 // bytes. The response may depend on the recipient updating this instance.
 func (t fencedWebhookTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	written := make(chan struct{}, 1)
+	wire := make(chan struct{}, 1)
 	finished := make(chan webhookResponse, 1)
-	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
-		if info.Err == nil {
-			select {
-			case written <- struct{}{}:
-			default:
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { trackWebhookWrites(info.Conn, wire) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				select {
+				case written <- struct{}{}:
+				default:
+				}
 			}
-		}
-	}}
+		},
+	}
 	started := false
 	var early *webhookResponse
 	err := t.authorize(func() error {
@@ -46,13 +103,19 @@ func (t fencedWebhookTransport) RoundTrip(request *http.Request) (*http.Response
 			response, err := t.RoundTripper.RoundTrip(outbound)
 			finished <- webhookResponse{response, err}
 		}()
-		select {
-		case <-written:
-			return nil
-		case result := <-finished:
-			early = &result
-			return result.err
+		writtenSignal, wireSignal := written, wire
+		for writtenSignal != nil || wireSignal != nil {
+			select {
+			case <-writtenSignal:
+				writtenSignal = nil
+			case <-wireSignal:
+				wireSignal = nil
+			case result := <-finished:
+				early = &result
+				return result.err
+			}
 		}
+		return nil
 	})
 	if !started {
 		if request.Body != nil {

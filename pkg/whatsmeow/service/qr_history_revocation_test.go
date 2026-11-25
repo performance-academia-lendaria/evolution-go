@@ -316,6 +316,14 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if _, pending := recovery.deferredHistoryRevocations.Load(key); !pending {
 				t.Fatal("the staged instance ledger discarded the only pending notification")
 			}
+			if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			newClient.run.pairingDevices = nil
+			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: true}); !dispatch || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
+				t.Fatalf("the legacy current socket could not report logout before restarting for migration: %v", err)
+			}
+			newClient.run.pairingDevices = devices
 			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at").Error; err != nil {
 				t.Fatal(err)
 			}
@@ -358,6 +366,18 @@ func (revocationLookupFailure) WithQRLogoutAssignment(context.Context, *instance
 
 type logoutFixtureBroker struct {
 	publish func(context.Context, string, string) error
+}
+
+type logoutRouteChangeBeforeCompletion struct {
+	instance_repository.InstanceRepository
+	change func() error
+}
+
+func (r logoutRouteChangeBeforeCompletion) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
+	if err := r.change(); err != nil {
+		return err
+	}
+	return r.InstanceRepository.CompleteQRLogoutNotification(ctx, job, check)
 }
 
 func (logoutFixtureBroker) Produce(string, []byte, string, string) error {
@@ -593,6 +613,18 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		if key != eventID {
 			return errors.New("notification retry changed the event identity")
 		}
+		return nil
+	}}
+	recovery.instanceRepository = logoutRouteChangeBeforeCompletion{InstanceRepository: repo, change: func() error {
+		return db.Exec("UPDATE instances SET events = 'ALL' WHERE id = ?", id).Error
+	}}
+	if err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("completion ignored a route changed before the acknowledgement: %v", err)
+	}
+	recovery.instanceRepository = repo
+	expireNotificationLease()
+	recovery.rabbitmqProducer = logoutFixtureBroker{publish: func(context.Context, string, string) error {
+		t.Fatal("completion retry resent an already confirmed broker notification")
 		return nil
 	}}
 	if err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); err != nil {
