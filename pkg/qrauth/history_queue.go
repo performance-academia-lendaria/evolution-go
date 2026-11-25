@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -236,6 +237,11 @@ func (s *DeviceStore) deleteDevice(ctx context.Context, device *store.Device, wi
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	// The legacy delete is a single atomic statement. A socket shutdown
+	// after its successful execution cannot roll back an open transaction.
+	if !withHistory {
+		return s.retrySQLiteWrite(ctx, func() error { return s.deleteExactCredential(ctx, jid, device.NoiseKey.Priv) })
+	}
 	return s.retrySQLiteWrite(ctx, func() error {
 		return s.doPairingTxn(ctx, func(tx context.Context) error {
 			if s.db.Dialect == dbutil.Postgres {
@@ -243,30 +249,8 @@ func (s *DeviceStore) deleteDevice(ctx context.Context, device *store.Device, wi
 					return err
 				}
 			}
-			// The pinned SDK stores the Noise private key in noise_key.
-			// Match it in the DELETE itself so a reused JID cannot erase
-			// another device, even while a different runtime writes it.
-			result, err := s.db.Exec(tx, `DELETE FROM whatsmeow_device WHERE jid = $1 AND noise_key = $2`,
-				jid.String(), device.NoiseKey.Priv[:])
-			if err != nil {
+			if err := s.deleteExactCredential(tx, jid, device.NoiseKey.Priv); err != nil {
 				return err
-			}
-			deleted, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if deleted == 0 {
-				var exists bool
-				if err := s.db.QueryRow(tx, `SELECT EXISTS (SELECT 1 FROM whatsmeow_device WHERE jid = $1)`, jid.String()).
-					Scan(&exists); err != nil {
-					return err
-				}
-				if exists {
-					return ErrPairingProof
-				}
-			}
-			if !withHistory {
-				return nil
 			}
 			exists, err := s.historyTableInCredentialSchema(tx)
 			if err != nil || !exists {
@@ -277,6 +261,25 @@ func (s *DeviceStore) deleteDevice(ctx context.Context, device *store.Device, wi
 			return err
 		})
 	})
+}
+
+func (s *DeviceStore) deleteExactCredential(ctx context.Context, jid types.JID, noiseKey *[32]byte) error {
+	// The pinned SDK stores the Noise private key in noise_key. Match it
+	// in the statement so a reused JID cannot erase another device.
+	result, err := s.db.Exec(ctx, `DELETE FROM whatsmeow_device WHERE jid = $1 AND noise_key = $2`, jid.String(), noiseKey[:])
+	if err != nil {
+		return err
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil || deleted != 0 {
+		return err
+	}
+	var exists bool
+	err = s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM whatsmeow_device WHERE jid = $1)`, jid.String()).Scan(&exists)
+	if err == nil && exists {
+		return ErrPairingProof
+	}
+	return err
 }
 
 // PurgeRevoked removes only the history belonging to this authorized proof.
