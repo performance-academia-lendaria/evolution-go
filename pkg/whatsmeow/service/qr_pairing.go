@@ -2,8 +2,6 @@ package whatsmeow_service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -11,6 +9,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
@@ -42,15 +41,27 @@ func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceR
 		var device *store.Device
 		err := repo.ResolveQRPairingReservation(ctx, instance.Id, owner, jid.String(), checkpoint.AttemptID,
 			func(checkCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
+				if current.HasQRAuthProof() {
+					reader, ok := devices.(qrReceiptReader)
+					if !ok {
+						return false, ErrQRPairingPending
+					}
+					attempt, err := pairingAttempt(jid, current)
+					if err != nil {
+						return false, err
+					}
+					device, err = reader.RecoverPairing(checkCtx, attempt)
+					return device != nil, err
+				}
 				var err error
 				device, err = devices.GetDevice(checkCtx, jid)
 				if err == nil && device != nil && current.Phase != instance_model.QRPairingReserved &&
-					(current.CredentialFingerprint == "" || deviceFingerprint(device) != current.CredentialFingerprint) {
+					(current.CredentialFingerprint == "" || qrauth.Fingerprint(device) != current.CredentialFingerprint) {
 					return false, instance_repository.ErrQRPairingCredentialUncertain
 				}
 				return device != nil, err
 			})
-		if errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
+		if errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) || errors.Is(err, qrauth.ErrPairingProof) {
 			return nil, ErrQRPairingPending
 		}
 		return device, err
@@ -88,14 +99,6 @@ func (mycli *MyClient) pendingQRPairing() *pendingQRPairing {
 		return nil
 	}
 	return mycli.run.pendingPairing.Load()
-}
-
-func deviceFingerprint(device *store.Device) string {
-	if device == nil || device.NoiseKey == nil || device.NoiseKey.Pub == nil {
-		return ""
-	}
-	hash := sha256.Sum256(device.NoiseKey.Pub[:])
-	return hex.EncodeToString(hash[:])
 }
 
 // A structured error permits checking whether the credential is absent.
@@ -136,7 +139,7 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 		defer cancel()
 		stop := context.AfterFunc(run.ctx, cancel)
 		defer stop()
-		fingerprint := deviceFingerprint(device)
+		fingerprint := qrauth.Fingerprint(device)
 		if fingerprint == "" {
 			return ErrQRPairingPending
 		}
@@ -163,7 +166,7 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 		}
 		err = w.instanceRepository.ResolveQRPairingReservation(saveCtx, id, owner, pending.jid, pending.attemptID,
 			func(writeCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
-				if current.Phase != instance_model.QRPairingWriting || current.CredentialFingerprint != fingerprint {
+				if current.HasQRAuthProof() || current.Phase != instance_model.QRPairingWriting || current.CredentialFingerprint != fingerprint {
 					return false, instance_repository.ErrQRPairingCredentialUncertain
 				}
 				existing, err := devices.GetDevice(writeCtx, jid)
@@ -187,7 +190,7 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 					return false, err
 				}
 				persisted, err := devices.GetDevice(writeCtx, jid)
-				return deviceFingerprint(persisted) == fingerprint, err
+				return qrauth.Fingerprint(persisted) == fingerprint, err
 			})
 		saved = err == nil
 		return err

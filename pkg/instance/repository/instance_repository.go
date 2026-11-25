@@ -41,6 +41,8 @@ type InstanceRepository interface {
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
+	BeginQRPairingReceipt(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint) error
+	CheckQRAuthStore(ctx context.Context, storeID, generation uuid.UUID) error
 	ReleaseUnwrittenQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
 	ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error
 	UpdatePairing(ctx context.Context, id, jid, attemptID string) error
@@ -168,10 +170,13 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason string) error {
 			updates["disconnect_reason"] = reason
 		}
 		var instance instance_model.Instance
-		if err := tx.Select("id", "client_name").
+		if err := tx.
 			Where("id = ? AND ((pending_pairing_jid IS NULL AND COALESCE(jid, '') = ?) OR pending_pairing_jid = ?)", id, jid, jid).
 			Take(&instance).Error; err != nil {
 			return err
+		}
+		if instance.HasQRAuthProof() {
+			return ErrQRPairingCredentialUncertain
 		}
 		if jid != "" {
 			if err := lockQRDevice(tx, jid); err != nil {
@@ -266,7 +271,8 @@ var ErrRequiredProxyRemoval = errors.New("required proxy cannot be removed")
 func (i *instanceRepository) UpdateJid(userId string, jid string) error {
 	return i.withQRDeviceAssignment(context.Background(), userId, jid, func(tx *gorm.DB) error {
 		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
-			Where("id = ? AND pending_pairing_jid IS NULL", userId).Update("jid", jid))
+			Where("id = ? AND pending_pairing_jid IS NULL", userId).
+			Where(qrInstanceWithoutPromotedProof).Update("jid", jid))
 	})
 }
 

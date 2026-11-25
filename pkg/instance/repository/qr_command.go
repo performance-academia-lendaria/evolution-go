@@ -279,6 +279,9 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 			if command.Cancel || command.AbsentOnly || (!command.Force && (current.Connected || unlinkJID != "" || isLive())) {
 				outcome = QRKept
 			} else {
+				if current.HasQRAuthProof() {
+					return ErrQRCommandConflict
+				}
 				if checkpoint := current.PendingPairingCheckpoint; current.PendingPairingJID != nil && checkpoint != nil {
 					switch checkpoint.Phase {
 					case instance_model.QRPairingReserved:

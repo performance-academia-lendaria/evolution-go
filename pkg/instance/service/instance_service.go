@@ -352,6 +352,9 @@ func (i instances) stopAndWait(instance *instance_model.Instance) error {
 }
 
 func (i instances) Logout(instance *instance_model.Instance) (*instance_model.Instance, error) {
+	if instance.HasQRAuthProof() {
+		return instance, instance_repository.ErrQRPairingCredentialUncertain
+	}
 	client, err := i.ensureClientConnected(instance.Id)
 	if err != nil {
 		return instance, err

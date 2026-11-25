@@ -2,6 +2,7 @@ package whatsmeow_service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -12,19 +13,26 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
-	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-func (w *whatsmeowService) openDeviceStore(ctx context.Context) (*sqlstore.Container, error) {
-	return w.deviceStore.get(func() (*sqlstore.Container, error) {
+func (w *whatsmeowService) openDeviceStore(ctx context.Context) (*qrauth.DeviceStore, error) {
+	return w.deviceStore.get(func() (*qrauth.DeviceStore, error) {
 		var logger waLog.Logger
 		if w.config.WaDebug != "" {
 			logger = waLog.Stdout("Database", w.config.WaDebug, true)
 		}
 		driver, dsn := qrauth.DeviceStoreConnection(w.config.PostgresAuthDB, w.exPath)
-		return sqlstore.New(ctx, driver, dsn, logger)
+		db, err := sql.Open(driver, dsn)
+		if err != nil {
+			return nil, err
+		}
+		devices, err := qrauth.NewDeviceStore(ctx, db, driver, logger)
+		if err != nil {
+			_ = db.Close()
+		}
+		return devices, err
 	})
 }
 

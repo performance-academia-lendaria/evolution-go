@@ -3,15 +3,15 @@ package whatsmeow_service
 import (
 	"sync"
 
-	"go.mau.fi/whatsmeow/store/sqlstore"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 )
 
 type deviceStoreInitializer struct {
 	mu    sync.Mutex
-	store *sqlstore.Container
+	store *qrauth.DeviceStore
 }
 
-func (s *deviceStoreInitializer) get(open func() (*sqlstore.Container, error)) (*sqlstore.Container, error) {
+func (s *deviceStoreInitializer) get(open func() (*qrauth.DeviceStore, error)) (*qrauth.DeviceStore, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.store == nil {

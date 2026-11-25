@@ -62,6 +62,10 @@ type Config struct {
 	QrcodeMaxCount       int
 	CheckUserExists      bool
 
+	// QRPairingReceipts is wired into the local integration fixture. The
+	// server configuration leaves it disabled until lease and unlink are ready.
+	QRPairingReceipts bool
+
 	// Logger configurations
 	LogMaxSize    int
 	LogMaxBackups int

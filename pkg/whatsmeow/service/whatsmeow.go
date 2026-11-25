@@ -48,6 +48,7 @@ import (
 	message_repository "github.com/evolution-foundation/evolution-go/pkg/message/repository"
 	"github.com/evolution-foundation/evolution-go/pkg/passkey/ceremony"
 	poll_service "github.com/evolution-foundation/evolution-go/pkg/poll/service"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	storage_interfaces "github.com/evolution-foundation/evolution-go/pkg/storage/interfaces"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 )
@@ -561,6 +562,12 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			// This worker loaded a credential instead of starting a ceremony.
 			run.pairingWriteJID = pending.jid
 		}
+	} else if cd.Instance.HasQRAuthProof() {
+		deviceStore, err = w.restoreReceiptDevice(clientCtx, container, cd.Instance)
+		if err != nil {
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Could not verify the saved device credential: %v", cd.Instance.Id, err)
+			return
+		}
 	} else if cd.Instance.Jid != "" {
 		jid, _ := utils.ParseJID(cd.Instance.Jid)
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Jid found. Getting device store for jid: %s", cd.Instance.Id, jid)
@@ -575,6 +582,10 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	}
 
 	if deviceStore == nil {
+		if w.config.QRPairingReceipts && cd.Instance.Jid != "" {
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Saved device unavailable; keeping the instance pending", cd.Instance.Id)
+			return
+		}
 		staleJID = cd.Instance.Jid
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] No store found. Creating new one", cd.Instance.Id)
 		deviceStore = container.NewDevice()
@@ -584,6 +595,16 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		if err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Error updating instance: %s", cd.Instance.Id, err)
 		}
+	}
+
+	var receiptIdentity *qrauth.Identity
+	if w.config.QRPairingReceipts && deviceStore.GetJID().IsEmpty() {
+		identity, err := w.authorizeReceiptStore(clientCtx, container)
+		if err != nil {
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] QR pairing store authorization unavailable: %v", cd.Instance.Id, err)
+			return
+		}
+		receiptIdentity = &identity
 	}
 
 	var client *whatsmeow.Client
@@ -632,7 +653,11 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			},
 		}
 		if deviceStore.GetJID().IsEmpty() {
-			containerGuard.putDevice = w.guardFirstQRDeviceSave(run, id, owner, container, deviceStore.Container.PutDevice)
+			if receiptIdentity != nil {
+				containerGuard.putDevice = w.guardReceiptDeviceSave(run, id, owner, container, *receiptIdentity)
+			} else {
+				containerGuard.putDevice = w.guardFirstQRDeviceSave(run, id, owner, container, deviceStore.Container.PutDevice)
+			}
 		}
 		deviceStore.Container = containerGuard
 		client = whatsmeow.NewClient(deviceStore, clientLog)

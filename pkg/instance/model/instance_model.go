@@ -28,6 +28,9 @@ type Instance struct {
 
 	PendingPairingJID        *string              `json:"-" gorm:"column:pending_pairing_jid"`
 	PendingPairingCheckpoint *QRPairingCheckpoint `json:"-" gorm:"type:jsonb;serializer:json"`
+	QRAuthStoreID            *uuid.UUID           `json:"-" gorm:"->;-:migration;column:qr_auth_store_id"`
+	QRAuthGeneration         *uuid.UUID           `json:"-" gorm:"->;-:migration;column:qr_auth_generation"`
+	QRCredentialFingerprint  *string              `json:"-" gorm:"->;-:migration;column:qr_credential_fingerprint"`
 
 	// Advanced Settings
 	AlwaysOnline  bool   `json:"alwaysOnline" gorm:"default:false"`
@@ -44,6 +47,15 @@ type QRPairingCheckpoint struct {
 	CredentialFingerprint string         `json:"credential_fingerprint,omitempty"`
 	AuthStoreID           *uuid.UUID     `json:"auth_store_id,omitempty"`
 	AuthGeneration        *uuid.UUID     `json:"auth_generation,omitempty"`
+}
+
+func (m *Instance) HasQRAuthProof() bool {
+	return m.QRAuthStoreID != nil || m.QRAuthGeneration != nil || m.QRCredentialFingerprint != nil ||
+		m.PendingPairingCheckpoint.HasQRAuthProof()
+}
+
+func (c *QRPairingCheckpoint) HasQRAuthProof() bool {
+	return c != nil && (c.AuthStoreID != nil || c.AuthGeneration != nil)
 }
 
 type QRPairingPhase string

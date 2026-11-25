@@ -2,6 +2,7 @@ package instance_repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -26,6 +27,7 @@ func (i *instanceRepository) ReserveQRPairing(ctx context.Context, id, owner, ex
 		}
 		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
 			Where("id = ? AND COALESCE(client_name, '') IN ('', ?) AND COALESCE(jid, '') = ? AND pending_pairing_jid IS NULL", id, owner, expectedJID).
+			Where(qrInstanceWithoutPromotedProof).
 			Updates(map[string]any{
 				"client_name": owner, "jid": "", "pending_pairing_jid": jid, "qrcode": "", "connected": false,
 				"pending_pairing_checkpoint": pairingCheckpoint(attemptID, instance_model.QRPairingReserved),
@@ -38,6 +40,48 @@ func pairingCheckpoint(attemptID string, phase instance_model.QRPairingPhase) cl
 }
 
 var ErrQRPairingCredentialUncertain = errors.New("companion credential write has no verified outcome")
+
+// Read the optional columns through the row to support databases where the
+// additive QR schema has not been installed yet.
+const qrInstanceWithoutPromotedProof = `to_jsonb(instances)->>'qr_auth_store_id' IS NULL
+	AND to_jsonb(instances)->>'qr_auth_generation' IS NULL AND to_jsonb(instances)->>'qr_credential_fingerprint' IS NULL`
+
+func (i *instanceRepository) CheckQRAuthStore(ctx context.Context, storeID, generation uuid.UUID) error {
+	return checkQRAuthStore(i.db.WithContext(ctx), &storeID, &generation)
+}
+
+func checkQRAuthStore(db *gorm.DB, storeID, generation *uuid.UUID) error {
+	if storeID == nil || generation == nil || *storeID == uuid.Nil || *generation == uuid.Nil {
+		return ErrQRPairingCredentialUncertain
+	}
+	var binding instance_model.QRAuthStoreBinding
+	err := db.Clauses(clause.Locking{Strength: "SHARE"}).
+		Where("store_id = ? AND generation = ? AND status = 'active' AND verified_at IS NOT NULL", *storeID, *generation).
+		Take(&binding).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrQRPairingCredentialUncertain
+	}
+	return err
+}
+
+func (i *instanceRepository) BeginQRPairingReceipt(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	checkpoint.Phase = instance_model.QRPairingWriting
+	value, err := json.Marshal(checkpoint)
+	if err != nil {
+		return err
+	}
+	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+		if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
+			return err
+		}
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
+			Where("id = ? AND COALESCE(client_name, '') = ? AND pending_pairing_jid = ?", id, owner, jid).
+			Where("pending_pairing_checkpoint = ?", pairingCheckpoint(checkpoint.AttemptID, instance_model.QRPairingReserved)).
+			Update("pending_pairing_checkpoint", gorm.Expr("?::jsonb", string(value))))
+	})
+}
 
 func (i *instanceRepository) BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -62,6 +106,7 @@ func (i *instanceRepository) ReleaseUnwrittenQRPairingCredential(ctx context.Con
 			Where("id = ? AND COALESCE(client_name, '') = ? AND pending_pairing_jid = ?", id, owner, jid).
 			Where("pending_pairing_checkpoint ->> 'attempt_id' = ? AND pending_pairing_checkpoint ->> 'phase' = ? AND pending_pairing_checkpoint ->> 'credential_fingerprint' = ?",
 				attemptID, instance_model.QRPairingWriting, fingerprint).
+			Where("pending_pairing_checkpoint ->> 'auth_store_id' IS NULL AND pending_pairing_checkpoint ->> 'auth_generation' IS NULL").
 			Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}))
 	})
 }
@@ -81,10 +126,18 @@ func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id
 		}
 		checkpoint := *instance.PendingPairingCheckpoint
 		if checkpoint.Phase == instance_model.QRPairingReserved {
+			if checkpoint.HasQRAuthProof() {
+				return ErrQRPairingCredentialUncertain
+			}
 			// No auth write can start without advancing this exact attempt
 			// under this same lock. An unrelated credential is untouched.
 			return updateExistingInstance(tx.Model(&instance).
 				Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}))
+		}
+		if checkpoint.HasQRAuthProof() {
+			if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
+				return err
+			}
 		}
 		saved, err := checkCredential(ctx, checkpoint)
 		if err != nil {
@@ -116,16 +169,26 @@ func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid, attempt
 		if instance.PendingPairingJID == nil || *instance.PendingPairingJID != jid {
 			return gorm.ErrRecordNotFound
 		}
-		if checkpoint := instance.PendingPairingCheckpoint; checkpoint != nil {
+		checkpoint := instance.PendingPairingCheckpoint
+		if checkpoint != nil {
 			if checkpoint.AttemptID != attemptID || checkpoint.Phase != instance_model.QRPairingCanConfirm {
 				return gorm.ErrRecordNotFound
 			}
 		} else if attemptID != "" {
 			return gorm.ErrRecordNotFound
 		}
-		return updateExistingInstance(tx.Model(&instance).Updates(map[string]any{
+		updates := map[string]any{
 			"qrcode": "", "connected": true, "disconnect_reason": "", "jid": jid,
 			"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil,
-		}))
+		}
+		if checkpoint.HasQRAuthProof() {
+			if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
+				return err
+			}
+			updates["qr_auth_store_id"] = checkpoint.AuthStoreID
+			updates["qr_auth_generation"] = checkpoint.AuthGeneration
+			updates["qr_credential_fingerprint"] = checkpoint.CredentialFingerprint
+		}
+		return updateExistingInstance(tx.Table("instances").Where("id = ?", id).Updates(updates))
 	})
 }
