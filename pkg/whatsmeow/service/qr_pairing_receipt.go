@@ -3,6 +3,7 @@ package whatsmeow_service
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -142,6 +143,9 @@ func (w *whatsmeowService) guardRecoveredDeviceSave(run *clientRun, devices *qra
 }
 
 func (w *whatsmeowService) authorizeReceiptStore(ctx context.Context, devices *qrauth.DeviceStore) (qrauth.Identity, error) {
+	if strings.TrimSpace(w.config.ClientName) == "" {
+		return qrauth.Identity{}, ErrQRPairingPending
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	identity, err := devices.Identity(ctx)
@@ -153,7 +157,7 @@ func (w *whatsmeowService) authorizeReceiptStore(ctx context.Context, devices *q
 }
 
 func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qrauth.DeviceStore, instance *instance_model.Instance) (*store.Device, error) {
-	if w.config.ClientName == "" || instance.ClientName != w.config.ClientName ||
+	if strings.TrimSpace(w.config.ClientName) == "" || instance.ClientName != w.config.ClientName ||
 		instance.QRAuthStoreID == nil || instance.QRAuthGeneration == nil || instance.QRCredentialFingerprint == nil {
 		return nil, ErrQRPairingPending
 	}

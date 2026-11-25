@@ -718,6 +718,15 @@ type stalledLogoutRepository struct {
 	instance_repository.InstanceRepository
 }
 
+func TestReceiptAuthorizationRequiresAHostBeforeOpeningTheQR(t *testing.T) {
+	for _, host := range []string{"", "  "} {
+		service := whatsmeowService{config: &config.Config{ClientName: host}}
+		if _, err := service.authorizeReceiptStore(t.Context(), nil); !errors.Is(err, ErrQRPairingPending) {
+			t.Fatalf("nameless host proceeded with a receipt-backed QR: %v", err)
+		}
+	}
+}
+
 func (stalledLogoutRepository) GetInstanceByIDContext(ctx context.Context, _ string) (*instance_model.Instance, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
