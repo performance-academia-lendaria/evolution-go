@@ -153,7 +153,8 @@ func (w *whatsmeowService) authorizeReceiptStore(ctx context.Context, devices *q
 }
 
 func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qrauth.DeviceStore, instance *instance_model.Instance) (*store.Device, error) {
-	if instance.QRAuthStoreID == nil || instance.QRAuthGeneration == nil || instance.QRCredentialFingerprint == nil {
+	if w.config.ClientName == "" || instance.ClientName != w.config.ClientName ||
+		instance.QRAuthStoreID == nil || instance.QRAuthGeneration == nil || instance.QRCredentialFingerprint == nil {
 		return nil, ErrQRPairingPending
 	}
 	jid, err := types.ParseJID(instance.Jid)

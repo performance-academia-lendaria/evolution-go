@@ -343,7 +343,13 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if err := retry.persistQRPairing(jid); err != nil {
 		t.Fatalf("a pairing retry rejected the original authorized credential: %v", err)
 	}
-	service := whatsmeowService{instanceRepository: repo}
+	service := whatsmeowService{instanceRepository: repo, config: &config.Config{ClientName: receiptTestOwner}}
+	for _, foreignHost := range []string{"", "foreign-host"} {
+		foreign := whatsmeowService{instanceRepository: repo, config: &config.Config{ClientName: foreignHost}}
+		if restored, err := foreign.restoreReceiptDevice(ctx, devices, promoted); restored != nil || !errors.Is(err, ErrQRPairingPending) {
+			t.Fatalf("foreign or unnamed host %q restored the promoted companion: %v", foreignHost, err)
+		}
+	}
 	if err := db.Model(&legacy).Update("jid", jid).Error; err != nil {
 		t.Fatal(err)
 	}
