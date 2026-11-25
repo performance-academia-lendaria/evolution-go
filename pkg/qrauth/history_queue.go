@@ -10,6 +10,9 @@ import (
 
 	"github.com/google/uuid"
 	"go.mau.fi/util/dbutil"
+	"go.mau.fi/whatsmeow/store"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const historyScopeSQL = "store_id = $1 AND generation = $2 AND instance_id = $3 AND jid = $4 AND credential_fingerprint = $5"
@@ -28,8 +31,13 @@ type HistoryJob struct {
 	MessageID string
 	Payload   []byte
 	Failures  int
+	State     string
 	claimID   uuid.UUID
 }
+
+const HistoryPending = "pending"
+const HistoryReady = "ready"
+const HistoryReceiptPending = "receipt_pending"
 
 func (s *DeviceStore) HistoryQueueReady(ctx context.Context) error {
 	if s.db.Dialect == dbutil.Postgres {
@@ -82,6 +90,22 @@ func (q *HistoryQueue) withCredential(ctx context.Context, work func(context.Con
 // Enqueue only returns success after a commit or an exact durable duplicate.
 func (q *HistoryQueue) Enqueue(ctx context.Context, messageID string, payload []byte) error {
 	digest := sha256.Sum256(payload)
+	for {
+		err := q.enqueue(ctx, messageID, payload, digest)
+		var contention *sqlite.Error
+		if q.devices.db.Dialect != dbutil.SQLite || !errors.As(err, &contention) ||
+			(contention.Code()&0xff != sqlite3.SQLITE_BUSY && contention.Code()&0xff != sqlite3.SQLITE_LOCKED) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func (q *HistoryQueue) enqueue(ctx context.Context, messageID string, payload []byte, digest [sha256.Size]byte) error {
 	return q.withCredential(ctx, func(tx context.Context) error {
 		db := q.devices.db
 		_, err := db.Exec(tx, `INSERT INTO qr_auth_history_notifications
@@ -124,8 +148,8 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time, lease time.Dura
 		}
 		item.claimID = uuid.New()
 		err = db.QueryRow(tx, `UPDATE qr_auth_history_notifications SET claim_id = $7, retry_at = $8 WHERE `+
-			historyJobSQL+` AND state <> 'complete' AND retry_at <= $9 RETURNING payload, failures`,
-			q.args(item.MessageID, item.claimID, now.Add(lease).UnixMilli(), now.UnixMilli())...).Scan(&item.Payload, &item.Failures)
+			historyJobSQL+` AND state <> 'complete' AND retry_at <= $9 RETURNING payload, failures, state`,
+			q.args(item.MessageID, item.claimID, now.Add(lease).UnixMilli(), now.UnixMilli())...).Scan(&item.Payload, &item.Failures, &item.State)
 		if err == nil {
 			job = &item
 		}
@@ -137,8 +161,62 @@ func (q *HistoryQueue) Claim(ctx context.Context, now time.Time, lease time.Dura
 	return job, due, nil
 }
 
+func (q *HistoryQueue) SaveDownloaded(ctx context.Context, job *HistoryJob, payload []byte) error {
+	return q.updateClaim(ctx, job, "state = 'ready', payload = $9, failures = 0, claim_id = NULL, retry_at = 0", " AND state = 'pending'", payload)
+}
+
 func (q *HistoryQueue) Accepted(ctx context.Context, job *HistoryJob) error {
-	return q.updateClaim(ctx, job, "state = 'receipt_pending', payload = NULL", " AND state = 'pending'")
+	return q.updateClaim(ctx, job, "state = 'receipt_pending', payload = NULL, failures = 0, claim_id = NULL, retry_at = 0", " AND state = 'ready'")
+}
+
+// DeleteDevice erases history together with the exact saved companion. Legacy
+// stores without the additive table continue to use the SDK's deletion path.
+func (s *DeviceStore) DeleteDevice(ctx context.Context, device *store.Device) error {
+	var exists bool
+	query := "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'qr_auth_history_notifications')"
+	if s.db.Dialect == dbutil.Postgres {
+		query = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS history
+			JOIN pg_catalog.pg_class AS device ON history.relnamespace = device.relnamespace
+			WHERE history.oid = pg_catalog.to_regclass('qr_auth_history_notifications')
+			AND device.oid = pg_catalog.to_regclass('whatsmeow_device'))`
+	}
+	if err := s.db.QueryRow(ctx, query).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return s.Container.DeleteDevice(ctx, device)
+	}
+	jid, fingerprint := device.GetJID(), Fingerprint(device)
+	if jid.IsEmpty() || fingerprint == "" {
+		return ErrPairingProof
+	}
+	return s.doPairingTxn(ctx, func(tx context.Context) error {
+		if s.db.Dialect == dbutil.Postgres {
+			if err := s.lockPairingJID(tx, jid); err != nil {
+				return err
+			}
+			var found int
+			err := s.db.QueryRow(tx, "SELECT 1 FROM whatsmeow_device WHERE jid = $1 FOR UPDATE", jid.String()).Scan(&found)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		current, err := s.GetDevice(tx, jid)
+		if err != nil {
+			return err
+		}
+		if current != nil && Fingerprint(current) != fingerprint {
+			return ErrPairingProof
+		}
+		if _, err := s.db.Exec(tx, `DELETE FROM qr_auth_history_notifications
+			WHERE jid = $1 AND credential_fingerprint = $2`, jid.String(), fingerprint); err != nil {
+			return err
+		}
+		if current == nil {
+			return nil
+		}
+		return s.Container.DeleteDevice(tx, device)
+	})
 }
 
 func (q *HistoryQueue) Complete(ctx context.Context, job *HistoryJob) error {

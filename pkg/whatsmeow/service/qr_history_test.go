@@ -165,6 +165,9 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			if logs, err := child.CombinedOutput(); err != nil {
 				t.Fatalf("history callback subprocess failed: %v\n%s", err, logs)
 			}
+			if err := qrauth.Migrate(ctx, raw, dialect); err != nil {
+				t.Fatal(err)
+			}
 
 			var requests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -193,6 +196,29 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 				if client.handleReceiptEvent(event) || !client.handleReceiptEvent(event) {
 					t.Fatal("the lost commit response did not require safe replay")
 				}
+			} else {
+				writer, err := raw.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer writer.Rollback()
+				if _, err := writer.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = generation"); err != nil {
+					t.Fatal(err)
+				}
+				accepted := make(chan bool, 1)
+				contendedEvent := receiptHistoryMessage(t, "history-24")
+				go func() { accepted <- client.handleReceiptEvent(contendedEvent) }()
+				select {
+				case <-accepted:
+					t.Fatal("the callback returned while the SQLite writer still held the lock")
+				case <-time.After(100 * time.Millisecond):
+				}
+				if err := writer.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				if !<-accepted {
+					t.Fatal("SQLite contention exhausted the ACK before its deadline")
+				}
 			}
 			otherInstance := historyFixtureClient(t, devices, uuid.New(), "")
 			if job, _, err := otherInstance.run.receiptSession.history.Claim(ctx, time.Now(), time.Minute); err != nil || job != nil {
@@ -212,9 +238,21 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 				t.Fatal("history was delivered despite a media download error")
 			}
 			socket.failDownload = false
-			if err := client.processReceiptHistory(ctx, socket, job); err == nil {
+			if err := client.processReceiptHistory(ctx, socket, job); err != nil {
+				t.Fatalf("could not persist the downloaded chunk: %v", err)
+			}
+			job = claim()
+			if job.State != qrauth.HistoryReady {
+				t.Fatalf("did not resume from the cached payload: %s", job.State)
+			}
+			socket.failDownload = true
+			if err := client.processReceiptHistory(ctx, socket, job); err == nil || requests.Load() != 1 {
 				t.Fatal("history was completed despite the webhook error")
 			}
+			if err := client.processReceiptHistory(ctx, socket, job); err != nil || requests.Load() != 2 || socket.downloads != 2 {
+				t.Fatalf("publisher retry downloaded the same chunk again or failed: %v", err)
+			}
+			job = claim()
 			socket.receiptErr = errors.New("fixture history receipt interrupted")
 			if err := client.processReceiptHistory(ctx, socket, job); !errors.Is(err, socket.receiptErr) {
 				t.Fatalf("could not reach the retained history receipt step: %v", err)
@@ -233,13 +271,17 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			if err := client.processReceiptHistory(ctx, socket, next); err != nil || requests.Load() != 2 {
 				t.Fatalf("retry re-published an accepted history chunk or failed: %v", err)
 			}
-			total := 24
-			if dialect == "postgres" {
-				total++
-			}
+			const total = 25
+			socket.failDownload = false
 			for range total - 1 {
-				if err := client.processReceiptHistory(ctx, socket, claim()); err != nil {
-					t.Fatal(err)
+				for _, stage := range []string{qrauth.HistoryPending, qrauth.HistoryReady, qrauth.HistoryReceiptPending} {
+					job := claim()
+					if job.State != stage {
+						t.Fatalf("expected %s, got %s", stage, job.State)
+					}
+					if err := client.processReceiptHistory(ctx, socket, job); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			if job, due, err := queue.Claim(ctx, time.Now(), time.Minute); err != nil || job != nil || !due.IsZero() {
@@ -247,6 +289,16 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			}
 			if !client.handleReceiptEvent(event) || requests.Load() != int32(total+1) {
 				t.Fatal("a completed notification did not remain deduplicated")
+			}
+			if !client.handleReceiptEvent(receiptHistoryMessage(t, "pending-during-unlink")) {
+				t.Fatal("could not stage pending data for verified deletion")
+			}
+			if err := devices.DeleteDevice(ctx, device); err != nil {
+				t.Fatal(err)
+			}
+			var retained int
+			if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications").Scan(&retained); err != nil || retained != 0 {
+				t.Fatalf("device deletion retained history data or tombstones: count=%d, err=%v", retained, err)
 			}
 			t.Logf("recovered %d notifications acknowledged before process exit and handled media, webhook and receipt retries", total)
 		})

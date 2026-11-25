@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS qr_auth_history_notifications (
     claim_id TEXT,
     PRIMARY KEY (store_id, generation, instance_id, jid, credential_fingerprint, message_id),
     CONSTRAINT qr_auth_history_state CHECK (
-        (state = 'pending' AND typeof(payload) = 'blob') OR
+        (state IN ('pending', 'ready') AND typeof(payload) = 'blob') OR
         (state = 'receipt_pending' AND payload IS NULL) OR
         (state = 'complete' AND payload IS NULL AND claim_id IS NULL)
     )
@@ -22,3 +22,6 @@ CREATE TABLE IF NOT EXISTS qr_auth_history_notifications (
 CREATE INDEX IF NOT EXISTS qr_auth_history_due
     ON qr_auth_history_notifications (store_id, generation, instance_id, jid, credential_fingerprint, retry_at, message_id)
     WHERE state <> 'complete';
+
+CREATE INDEX IF NOT EXISTS qr_auth_history_credential
+    ON qr_auth_history_notifications (jid, credential_fingerprint);

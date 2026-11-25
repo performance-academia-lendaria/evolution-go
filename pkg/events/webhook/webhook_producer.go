@@ -58,28 +58,33 @@ func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, we
 		return http.ErrUseLastResponse
 	}}
 	var deliveryErr error
-	for _, endpoint := range []string{p.url, webhookURL} {
-		if endpoint == "" {
+	for i, endpoint := range []string{p.url, webhookURL} {
+		if endpoint == "" || i == 1 && endpoint == p.url {
 			continue
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-		if err != nil {
-			return errors.New("invalid history webhook destination")
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", idempotencyKey)
-		resp, err := client.Do(req)
-		if err != nil {
-			deliveryErr = errors.Join(deliveryErr, errors.New("history webhook request failed"))
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			deliveryErr = errors.Join(deliveryErr, fmt.Errorf("history webhook returned HTTP %d", resp.StatusCode))
-		}
+		attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
+		deliveryErr = errors.Join(deliveryErr, deliverHistoryWebhook(attempt, client, endpoint, payload, idempotencyKey))
+		cancel()
 	}
 	return deliveryErr
+}
+
+func deliverHistoryWebhook(ctx context.Context, client *http.Client, endpoint string, payload []byte, key string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return errors.New("invalid history webhook destination")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", key)
+	resp, err := client.Do(req)
+	if err != nil {
+		return errors.New("history webhook request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("history webhook returned HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func (p *webhookProducer) sendWebhookWithRetry(url string, body []byte, maxRetries int, retryInterval time.Duration, userID string) {

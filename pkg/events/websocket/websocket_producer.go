@@ -1,9 +1,12 @@
 package websocket_producer
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/gomessguii/logger"
@@ -20,16 +23,39 @@ var upgrader = websocket.Upgrader{
 }
 
 type websocketProducer struct {
-	clients       map[string]*websocket.Conn // conexões específicas por instância
-	broadcast     []*websocket.Conn          // conexões que recebem todos os eventos
+	clients       map[string]*websocketWriter
+	broadcast     []*websocketWriter
 	clientsMux    sync.RWMutex
 	loggerWrapper *logger_wrapper.LoggerManager
 }
 
+type websocketWriter struct {
+	conn    *websocket.Conn
+	writing chan struct{}
+}
+
+func (w *websocketWriter) write(ctx context.Context, message map[string]string) error {
+	select {
+	case w.writing <- struct{}{}:
+		defer func() { <-w.writing }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	if err := w.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = w.conn.Close() })
+	defer stop()
+	return w.conn.WriteJSON(message)
+}
+
 func NewWebsocketProducer(loggerWrapper *logger_wrapper.LoggerManager) *websocketProducer {
 	return &websocketProducer{
-		clients:       make(map[string]*websocket.Conn),
-		broadcast:     make([]*websocket.Conn, 0),
+		clients:       make(map[string]*websocketWriter),
 		clientsMux:    sync.RWMutex{},
 		loggerWrapper: loggerWrapper,
 	}
@@ -60,7 +86,7 @@ func ServeWs(w http.ResponseWriter, r *http.Request, instanceId string, producer
 				if instanceId == "" {
 					producer.RemoveBroadcastClient(conn)
 				} else {
-					producer.RemoveClient(instanceId)
+					producer.removeClient(instanceId, conn)
 				}
 				conn.Close()
 				break
@@ -72,7 +98,7 @@ func ServeWs(w http.ResponseWriter, r *http.Request, instanceId string, producer
 func (p *websocketProducer) AddBroadcastClient(conn *websocket.Conn) {
 	p.clientsMux.Lock()
 	defer p.clientsMux.Unlock()
-	p.broadcast = append(p.broadcast, conn)
+	p.broadcast = append(p.broadcast, &websocketWriter{conn: conn, writing: make(chan struct{}, 1)})
 	logger.LogInfo("Cliente broadcast websocket adicionado")
 }
 
@@ -80,7 +106,7 @@ func (p *websocketProducer) RemoveBroadcastClient(conn *websocket.Conn) {
 	p.clientsMux.Lock()
 	defer p.clientsMux.Unlock()
 	for i, c := range p.broadcast {
-		if c == conn {
+		if c.conn == conn {
 			p.broadcast = append(p.broadcast[:i], p.broadcast[i+1:]...)
 			break
 		}
@@ -91,47 +117,62 @@ func (p *websocketProducer) RemoveBroadcastClient(conn *websocket.Conn) {
 func (p *websocketProducer) AddClient(instanceID string, conn *websocket.Conn) {
 	p.clientsMux.Lock()
 	defer p.clientsMux.Unlock()
-	p.clients[instanceID] = conn
+	p.clients[instanceID] = &websocketWriter{conn: conn, writing: make(chan struct{}, 1)}
 	p.loggerWrapper.GetLogger(instanceID).LogInfo("Cliente websocket adicionado para instância: %s", instanceID)
 }
 
-func (p *websocketProducer) RemoveClient(instanceID string) {
+func (p *websocketProducer) removeClient(instanceID string, conn *websocket.Conn) {
 	p.clientsMux.Lock()
 	defer p.clientsMux.Unlock()
-	delete(p.clients, instanceID)
+	if current := p.clients[instanceID]; current != nil && current.conn == conn {
+		delete(p.clients, instanceID)
+	}
 	p.loggerWrapper.GetLogger(instanceID).LogInfo("Cliente websocket removido para instância: %s", instanceID)
 }
 
 func (p *websocketProducer) Produce(queueName string, payload []byte, instanceID string, _ string) error {
-	message := map[string]interface{}{
+	return p.send(context.Background(), queueName, payload, instanceID, false)
+}
+
+func (p *websocketProducer) PublishHistory(ctx context.Context, instanceID string, payload []byte, _ string) error {
+	return p.send(ctx, instanceID+".historysync", payload, instanceID, true)
+}
+
+func (p *websocketProducer) send(ctx context.Context, queueName string, payload []byte, instanceID string, history bool) error {
+	message := map[string]string{
 		"queue":   strings.ToLower(queueName),
 		"payload": string(payload),
 	}
 
 	p.clientsMux.RLock()
-	defer p.clientsMux.RUnlock()
-
-	// Envia para cliente específico da instância
-	if client, exists := p.clients[instanceID]; exists {
-		err := client.WriteJSON(message)
-		if err != nil {
-			p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar mensagem websocket para %s: %v", instanceID, err)
-			// Não remove o cliente aqui pois estamos com o RLock
-			return err
-		}
-		p.loggerWrapper.GetLogger(instanceID).LogInfo("Mensagem websocket enviada com sucesso para instância %s na fila %s", instanceID, queueName)
+	client := p.clients[instanceID]
+	broadcast := append([]*websocketWriter(nil), p.broadcast...)
+	p.clientsMux.RUnlock()
+	write := func(writer *websocketWriter) error {
+		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return writer.write(attempt, message)
 	}
-
-	// Envia para todos os clientes broadcast
-	for _, conn := range p.broadcast {
-		err := conn.WriteJSON(message)
+	var sendErr error
+	if client != nil {
+		sendErr = write(client)
+		if sendErr != nil && !history {
+			return sendErr
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(sendErr, err)
+	}
+	for _, conn := range broadcast {
+		err := write(conn)
 		if err != nil {
 			p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar mensagem broadcast websocket: %v", err)
-			continue
+			if history {
+				sendErr = errors.Join(sendErr, err)
+			}
 		}
 	}
-
-	return nil
+	return sendErr
 }
 
 // CreateGlobalQueues não faz nada para websocket producer

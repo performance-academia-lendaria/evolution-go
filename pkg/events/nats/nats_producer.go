@@ -1,11 +1,26 @@
 package nats_producer
 
 import (
+	"context"
+	"errors"
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/gomessguii/logger"
 	"github.com/nats-io/nats.go"
 )
+
+func (p *natsProducer) PublishHistory(ctx context.Context, subject string, payload []byte, eventID string) error {
+	if p.conn == nil || !p.conn.IsConnected() {
+		return errors.New("NATS history publisher is disconnected")
+	}
+	message := nats.NewMsg(subject)
+	message.Data = payload
+	message.Header.Set("Nats-Msg-Id", eventID)
+	if err := p.conn.PublishMsg(message); err != nil {
+		return err
+	}
+	return p.conn.FlushWithContext(ctx)
+}
 
 type natsProducer struct {
 	conn              *nats.Conn
