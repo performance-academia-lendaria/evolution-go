@@ -106,6 +106,19 @@ func connectedNATSPeer(conn *nats.Conn) natsPeer {
 	if conn == nil {
 		return natsPeer{}
 	}
+	if conn.IsClosed() {
+		// The SDK records negotiated TLS in its options before the connection
+		// reaches the terminal closed state. Preserve it for a configured
+		// replacement even when that broker now offers optional TLS.
+		if conn.Opts.Secure {
+			config := conn.Opts.TLSConfig.Clone()
+			if config == nil {
+				config = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+			return natsPeer{tls: config}
+		}
+		return natsPeer{}
+	}
 	// The URL includes the credentials inherited from the configured
 	// connection, including when the client discovered this peer.
 	peer := natsPeer{
@@ -137,11 +150,12 @@ func (peer natsPeer) sameRoute(conn *nats.Conn) bool {
 	if !sameNATSCredentials(peer.endpoint, endpoint) {
 		return false
 	}
-	if peer.tls == nil {
-		return true
-	}
+	return peer.tls == nil || natsConnectionUsesTLS(conn)
+}
+
+func natsConnectionUsesTLS(conn *nats.Conn) bool {
 	_, err := conn.TLSConnectionState()
-	return err == nil || strings.HasPrefix(endpoint, "wss://")
+	return err == nil || strings.HasPrefix(conn.ConnectedUrl(), "wss://")
 }
 
 type natsEndpoint struct {
@@ -165,6 +179,9 @@ func (p *natsProducer) verifiedLogoutRoute(conn *nats.Conn) bool {
 	}
 	if !p.conn.IsClosed() {
 		// The ordinary producer can still reconnect or switch routes.
+		return false
+	}
+	if p.conn.Opts.Secure && !natsConnectionUsesTLS(conn) {
 		return false
 	}
 	// Once the ordinary connection closed permanently, a single configured
@@ -384,8 +401,10 @@ func natsFallback(configured string, peer natsPeer, allowPlain <-chan struct{}) 
 			target.tls = &tls.Config{MinVersion: tls.VersionTLS12}
 		} else if peer.tls != nil {
 			target.tls = peer.tls.Clone()
-			target.tls.ServerName = ""
-			target.tryPlainAfter = allowPlain
+			if peer.endpoint != "" {
+				target.tls.ServerName = ""
+				target.tryPlainAfter = allowPlain
+			}
 		}
 		targets = append(targets, target)
 	}

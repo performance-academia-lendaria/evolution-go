@@ -363,6 +363,62 @@ func checkLogoutRetainsTLS(t *testing.T, distinct bool) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	encrypted := serveOptionalTLSFixture(listener, certificate.TLS)
+	endpoint := "nats://" + listener.Addr().String()
+	producer := &natsProducer{url: endpoint}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	peer := natsPeer{endpoint: endpoint, tls: &tls.Config{RootCAs: trust}}
+	if distinct {
+		peer.endpoint = "nats://127.0.0.1:0"
+	}
+	err = producer.withBoundedConnection(ctx, peer, func(*nats.Conn) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !<-encrypted {
+		t.Fatal("the replacement connection sent the NATS handshake in plaintext")
+	}
+}
+
+func TestLogoutKeepsTLSAfterOrdinaryConnectionCloses(t *testing.T) {
+	certificate := httptest.NewTLSServer(http.NotFoundHandler())
+	defer certificate.Close()
+	trust := x509.NewCertPool()
+	trust.AddCert(certificate.Certificate())
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	endpoint := "nats://" + listener.Addr().String()
+	oldEncrypted := serveOptionalTLSFixture(listener, certificate.TLS)
+	ordinary, err := nats.Connect(endpoint, nats.Secure(&tls.Config{RootCAs: trust}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinary.Close()
+	if !<-oldEncrypted {
+		t.Fatal("the ordinary connection did not negotiate TLS")
+	}
+
+	encrypted := serveOptionalTLSFixture(listener, certificate.TLS)
+	producer := &natsProducer{url: endpoint, conn: ordinary}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = producer.withBoundedConnection(ctx, connectedNATSPeer(ordinary), func(conn *nats.Conn) error {
+		return conn.FlushWithContext(ctx)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !<-encrypted {
+		t.Fatal("closing the ordinary connection downgraded the replacement to plaintext")
+	}
+}
+
+func serveOptionalTLSFixture(listener net.Listener, certificate *tls.Config) <-chan bool {
 	encrypted := make(chan bool, 1)
 	go func() {
 		socket, err := listener.Accept()
@@ -380,7 +436,7 @@ func checkLogoutRetainsTLS(t *testing.T, distinct bool) {
 		encrypted <- firstByte[0] == 0x16 // TLS handshake record.
 		stream := net.Conn(&pendingNATSInput{Conn: socket, reader: input})
 		if firstByte[0] == 0x16 {
-			stream = tls.Server(stream, certificate.TLS)
+			stream = tls.Server(stream, certificate)
 		}
 		lines := bufio.NewScanner(stream)
 		for lines.Scan() {
@@ -389,21 +445,7 @@ func checkLogoutRetainsTLS(t *testing.T, distinct bool) {
 			}
 		}
 	}()
-	endpoint := "nats://" + listener.Addr().String()
-	producer := &natsProducer{url: endpoint}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	peer := natsPeer{endpoint: endpoint, tls: &tls.Config{RootCAs: trust}}
-	if distinct {
-		peer.endpoint = "nats://127.0.0.1:0"
-	}
-	err = producer.withBoundedConnection(ctx, peer, func(*nats.Conn) error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !<-encrypted {
-		t.Fatal("the replacement connection sent the NATS handshake in plaintext")
-	}
+	return encrypted
 }
 
 type pendingNATSInput struct {
