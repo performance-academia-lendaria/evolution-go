@@ -67,7 +67,8 @@ func (mycli *MyClient) queueReceiptHistory(messageID types.MessageID, notificati
 func (mycli *MyClient) withHistoryInstance(ctx context.Context, check func() error) (*instance_model.Instance, error) {
 	proof := &mycli.run.receiptSession.historyProof
 	jid := proof.JID.String()
-	if !mycli.hasConfirmedPairing(jid) || !mycli.waitForQRRemoval() {
+	run := mycli.run
+	if !mycli.hasConfirmedPairing(jid) || (run.writes != nil && run.writes.fence.Load() != nil) {
 		return nil, ErrQRPairingPending
 	}
 	instance, err := mycli.instanceRepository.GetInstanceByIDContext(ctx, mycli.userID)
@@ -170,7 +171,16 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 			return session.history.SaveDeliveryProgress(ctx, job, string(confirmations))
 		}
 		w := mycli.service.(*whatsmeowService)
-		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, save); err != nil {
+		check := func(ctx context.Context) error {
+			current, err := mycli.withHistoryInstance(ctx, func() error { return session.history.CheckClaim(ctx, job) })
+			if err == nil && (current.Webhook != instance.Webhook || current.Events != instance.Events ||
+				current.RabbitmqEnable != instance.RabbitmqEnable || current.NatsEnable != instance.NatsEnable ||
+				current.WebSocketEnable != instance.WebSocketEnable || current.Token != instance.Token) {
+				return ErrQRPairingPending
+			}
+			return err
+		}
+		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, check, save); err != nil {
 			return err
 		}
 		return session.history.Accepted(ctx, job)
@@ -198,7 +208,7 @@ type historyDelivery struct {
 	Confirmed map[string]struct{} `json:"confirmed,omitempty"`
 }
 
-func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *instance_model.Instance, messageID string, delivery *historyDelivery, save func() error) error {
+func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *instance_model.Instance, messageID string, delivery *historyDelivery, check func(context.Context) error, save func() error) error {
 	const eventType = "HistorySync"
 	payload, err := json.Marshal(map[string]any{
 		"event": eventType, "data": delivery.Data, "historyNotificationId": messageID,
@@ -220,7 +230,10 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 			return
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := publish(attemptCtx)
+		err := check(attemptCtx)
+		if err == nil {
+			err = publish(attemptCtx)
+		}
 		cancel()
 		if err != nil {
 			deliveryErr = errors.Join(deliveryErr, err)

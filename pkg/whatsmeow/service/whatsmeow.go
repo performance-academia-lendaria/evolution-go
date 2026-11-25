@@ -648,16 +648,6 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 		receiptIdentity = &identity
 	}
-	if receiptIdentity != nil || recoveredProof != nil {
-		checkCtx, cancelCheck := context.WithTimeout(clientCtx, 2*time.Second)
-		err := container.HistoryQueueReady(checkCtx)
-		cancelCheck()
-		if err != nil {
-			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] QR history queue schema unavailable", cd.Instance.Id)
-			return
-		}
-	}
-
 	var client *whatsmeow.Client
 	var mycli *MyClient
 	var killChan chan bool

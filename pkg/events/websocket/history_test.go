@@ -1,0 +1,58 @@
+package websocket_producer
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/evolution-foundation/evolution-go/pkg/config"
+	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/gorilla/websocket"
+)
+
+func TestHistoryWebSocketAcceptsOneSuccessfulReceiver(t *testing.T) {
+	connect := func() (*websocket.Conn, *websocket.Conn) {
+		t.Helper()
+		serverConn := make(chan *websocket.Conn, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				t.Error(err)
+			}
+			serverConn <- conn
+		}))
+		t.Cleanup(server.Close)
+		client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		peer := <-serverConn
+		if peer == nil {
+			t.Fatal("no server WebSocket")
+		}
+		t.Cleanup(func() { _ = peer.Close() })
+		return peer, client
+	}
+	out, receiver := connect()
+	broken, _ := connect()
+	_ = broken.Close()
+	p := NewWebsocketProducer(logger_wrapper.NewLoggerManager(&config.Config{LogDirectory: t.TempDir()}))
+	p.AddClient("instance", out)
+	p.AddBroadcastClient(broken)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := p.PublishHistory(ctx, "instance", []byte("retained"), "message"); err != nil {
+		t.Fatalf("failed broadcast invalidated a successful live delivery: %v", err)
+	}
+	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := receiver.ReadJSON(&got); err != nil || got["payload"] != "retained" || got["queue"] != "instance.historysync" {
+		t.Fatalf("instance receiver did not get history: %v", err)
+	}
+}

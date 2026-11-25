@@ -25,7 +25,9 @@ func (p *natsProducer) PublishHistory(ctx context.Context, subject string, paylo
 			return errors.New("NATS history publication requires a deadline")
 		}
 		var err error
-		conn, err = nats.Connect(p.url, nats.NoReconnect(), nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(historyNATSDialer{ctx}))
+		dialer := &historyNATSDialer{ctx: ctx}
+		defer dialer.close()
+		conn, err = nats.Connect(p.url, nats.NoReconnect(), nats.SkipHostLookup(), nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(dialer))
 		if err != nil {
 			return errors.New("NATS history connection failed")
 		}
@@ -35,24 +37,46 @@ func (p *natsProducer) PublishHistory(ctx context.Context, subject string, paylo
 	if err != nil {
 		return err
 	}
+	stream, err := js.StreamNameBySubject(subject, nats.Context(ctx))
+	if err != nil {
+		return fmt.Errorf("NATS history subject has no verified stream: %w", err)
+	}
 	message := nats.NewMsg(subject)
 	message.Data = payload
 	key := sha256.Sum256([]byte(subject + "\x00" + eventID))
-	ack, err := js.PublishMsg(message, nats.MsgId(fmt.Sprintf("%x", key)), nats.Context(ctx))
+	ack, err := js.PublishMsg(message, nats.ExpectStream(stream), nats.MsgId(fmt.Sprintf("%x", key)), nats.Context(ctx))
 	if err != nil {
 		return err
 	}
-	if ack == nil || ack.Stream == "" || ack.Sequence == 0 {
+	if ack == nil || ack.Stream != stream || ack.Sequence == 0 {
 		return errors.New("NATS did not confirm history publication")
 	}
 	return nil
 }
 
-type historyNATSDialer struct{ context.Context }
+type historyNATSDialer struct {
+	ctx     context.Context
+	cleanup []func()
+}
 
-func (d historyNATSDialer) Dial(network, address string) (net.Conn, error) {
+func (d *historyNATSDialer) Dial(network, address string) (net.Conn, error) {
 	dialer := net.Dialer{}
-	return dialer.DialContext(d.Context, network, address)
+	conn, err := dialer.DialContext(d.ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(d.ctx, func() { _ = conn.Close() })
+	d.cleanup = append(d.cleanup, func() {
+		stop()
+		_ = conn.Close()
+	})
+	return conn, nil
+}
+
+func (d *historyNATSDialer) close() {
+	for _, closeConn := range d.cleanup {
+		closeConn()
+	}
 }
 
 type natsProducer struct {

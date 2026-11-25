@@ -385,6 +385,18 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
 		t.Fatalf("startup did not recover the exact promoted device: %v", err)
 	}
+	if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_history_notifications RENAME TO fixture_history_uninstalled"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.authorizeReceiptStore(ctx, devices); err == nil {
+		t.Fatal("new pairing accepted an auth schema without the history queue")
+	}
+	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
+		t.Fatalf("an existing credential could not restore before the new history migration: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_history_uninstalled RENAME TO qr_auth_history_notifications"); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.UpdateConnected(id, false, "fixture socket disconnected"); err != nil {
 		t.Fatal(err)
 	}

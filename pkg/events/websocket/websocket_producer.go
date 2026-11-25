@@ -50,7 +50,11 @@ func (w *websocketWriter) write(ctx context.Context, message map[string]string) 
 	}
 	stop := context.AfterFunc(ctx, func() { _ = w.conn.Close() })
 	defer stop()
-	return w.conn.WriteJSON(message)
+	err := w.conn.WriteJSON(message)
+	if err != nil {
+		_ = w.conn.Close()
+	}
+	return err
 }
 
 func NewWebsocketProducer(loggerWrapper *logger_wrapper.LoggerManager) *websocketProducer {
@@ -157,13 +161,18 @@ func (p *websocketProducer) send(ctx context.Context, queueName string, payload 
 		return writer.write(attempt, message)
 	}
 	var sendErr error
+	accepted := false
 	if client != nil {
 		sendErr = write(client)
+		accepted = sendErr == nil
 		if sendErr != nil && !history {
 			return sendErr
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		if history && accepted {
+			return nil
+		}
 		return errors.Join(sendErr, err)
 	}
 	for _, conn := range broadcast {
@@ -173,7 +182,13 @@ func (p *websocketProducer) send(ctx context.Context, queueName string, payload 
 			if history {
 				sendErr = errors.Join(sendErr, err)
 			}
+		} else {
+			accepted = true
 		}
+	}
+	// Live history delivery is accepted once a frame was written to a receiver.
+	if history && accepted {
+		return nil
 	}
 	return sendErr
 }

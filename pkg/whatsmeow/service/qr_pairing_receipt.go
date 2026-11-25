@@ -176,6 +176,11 @@ func (w *whatsmeowService) authorizeReceiptStore(ctx context.Context, devices *q
 	if err != nil {
 		return qrauth.Identity{}, err
 	}
+	// Require the inbox before a new pairing. A previously saved session
+	// still reconnects if the history migration has not run yet.
+	if err := devices.HistoryQueueReady(ctx); err != nil {
+		return qrauth.Identity{}, err
+	}
 	err = w.instanceRepository.CheckQRAuthStore(ctx, identity.StoreID, identity.Generation)
 	return identity, err
 }
