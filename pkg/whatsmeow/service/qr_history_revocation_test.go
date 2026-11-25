@@ -261,6 +261,13 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err := recovery.resumeQRHistoryRevocation(ctx, receiptTestOwner); err != nil {
 				t.Fatal(err)
 			}
+			var fallbackCompleted int64
+			if err := db.Model(&instance_model.QRHistoryRevocation{}).
+				Where("instance_id = ? AND auth_store_id = ? AND auth_generation = ? AND jid = ? AND credential_fingerprint = ? AND client_name = ? AND completed_at IS NOT NULL",
+					id, identity.StoreID, identity.Generation, jid.String(), newFingerprint, receiptTestOwner).
+				Count(&fallbackCompleted).Error; err != nil || fallbackCompleted != 1 {
+				t.Fatalf("deferred cleanup did not complete the durable entry for the replacement credential: %v", err)
+			}
 			t.Log("recovered durable cleanup after killing the socket process, covering failed attempts and replacement isolation")
 		})
 	}

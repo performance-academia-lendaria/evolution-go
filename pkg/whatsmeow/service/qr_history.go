@@ -247,6 +247,18 @@ type historyDelivery struct {
 	Confirmed map[string]struct{} `json:"confirmed,omitempty"`
 }
 
+func (w *whatsmeowService) reserveHistoryDelivery(ctx context.Context) (func(), error) {
+	w.historyDeliverySlotsOnce.Do(func() {
+		w.historyDeliverySlots = make(chan struct{}, historyDeliveryLimit)
+	})
+	select {
+	case w.historyDeliverySlots <- struct{}{}:
+		return func() { <-w.historyDeliverySlots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *instance_model.Instance, messageID string, delivery *historyDelivery, send func(context.Context, func(context.Context) error) error, save func() error) error {
 	const eventType = "HistorySync"
 	payload, err := json.Marshal(map[string]any{
@@ -268,17 +280,18 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 		if _, confirmed := delivery.Confirmed[key]; confirmed {
 			return
 		}
-		if w.historyDeliveries.Add(1) > historyDeliveryLimit {
-			w.historyDeliveries.Add(-1)
-			deliveryErr = errors.Join(deliveryErr, ErrQRPairingPending)
+		releaseSlot, err := w.reserveHistoryDelivery(ctx)
+		if err != nil {
+			deliveryErr = errors.Join(deliveryErr, err)
 			return
 		}
 		// The transaction has a separate budget, so a successful response
 		// at the publisher deadline can still release its read fence.
 		fence, release := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
-		attemptCtx, cancel := context.WithTimeout(fence, historyDeliveryTimeout)
+		fenceDeadline, _ := fence.Deadline()
+		attemptCtx, cancel := context.WithDeadline(fence, fenceDeadline.Add(-time.Second))
 		confirmed := false
-		err := send(fence, func(context.Context) error {
+		err = send(fence, func(context.Context) error {
 			if err := attemptCtx.Err(); err != nil {
 				return err
 			}
@@ -288,7 +301,7 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 		})
 		cancel()
 		release()
-		w.historyDeliveries.Add(-1)
+		releaseSlot()
 		// The fence does not write durable state. A closing error does
 		// not invalidate the acceptance already returned by a destination.
 		if !confirmed {
