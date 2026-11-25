@@ -1,0 +1,136 @@
+package main
+
+import (
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/evolution-foundation/evolution-go/pkg/config"
+	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
+
+func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
+	ctx := t.Context()
+	dsn := os.Getenv("EVOLUTION_QR_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set EVOLUTION_QR_TEST_DATABASE_URL for disposable PostgreSQL")
+	}
+	target, err := pgx.ParseConfig(dsn)
+	if err != nil || target.Host != "127.0.0.1" || target.Database != "evolution_qr_test" ||
+		target.Port == 0 || len(target.Fallbacks) != 0 || target.TLSConfig != nil {
+		t.Fatal("the fixture requires the disposable evolution_qr_test database on loopback")
+	}
+	schema := "cutover_" + uuid.NewString()[:8]
+	target.RuntimeParams["search_path"] = schema
+	connection := stdlib.OpenDB(*target)
+	defer connection.Close()
+	if _, err := connection.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Exec("DROP SCHEMA " + schema + " CASCADE")
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: connection}), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+
+	basePath := t.TempDir()
+	cfg := &config.Config{ClientName: "fixture-host"}
+	if err := configureQRHost(ctx, db, cfg, basePath); err != nil || !cfg.QRReceiptSchemasUnavailable {
+		t.Fatalf("legacy startup on an older database must keep the receipt flow disabled: %v", err)
+	}
+	pendingHost := &config.Config{ClientName: "pending-fixture-host"}
+	if err := db.Exec(`INSERT INTO instances (id, client_name, pending_pairing_jid, pending_pairing_checkpoint)
+		VALUES (?, ?, '15551234567:44@s.whatsapp.net', jsonb_build_object('auth_store_id', ?::text))`,
+		uuid.New(), pendingHost.ClientName, uuid.NewString()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := configureQRHost(ctx, db, pendingHost, basePath); !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
+		t.Fatalf("a pending receipt allowed startup before the instance migration: %v", err)
+	}
+	if err := qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema); err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.New()
+	if err := db.Exec(`INSERT INTO instances (id, jid, connected, client_name, qr_auth_store_id, qr_auth_generation, qr_credential_fingerprint)
+		VALUES (?, '15551234567:42@s.whatsapp.net', true, ?, ?, ?, ?)`,
+		id, cfg.ClientName, uuid.New(), uuid.New(), strings.Repeat("a", 64)).Error; err != nil {
+		t.Fatal(err)
+	}
+	var original string
+	if err := db.Raw("SELECT xmin::text || to_jsonb(i)::text FROM instances i WHERE id = ?", id).Scan(&original).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	other := &config.Config{ClientName: "different-fixture-host"}
+	if err := configureQRHost(ctx, db, other, basePath); err != nil || !other.QRReceiptSchemasUnavailable {
+		t.Fatalf("another host's proof made ordinary startup depend on a migration: %v", err)
+	}
+	if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !strings.Contains(err.Error(), "authentication database") ||
+		!cfg.QRReceiptSchemasUnavailable {
+		t.Fatalf("the instance database alone allowed the protected host to start: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(basePath, "dbdata")); !os.IsNotExist(err) {
+		t.Fatalf("the check created a replacement authentication store: %v", err)
+	}
+
+	if err := os.Mkdir(filepath.Join(basePath, "dbdata"), 0751); err != nil {
+		t.Fatal(err)
+	}
+	authDSN, err := qrauth.SQLiteMigrationDSN(basePath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := sql.Open("sqlite", authDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auth.Close()
+	if err := qrauth.Migrate(ctx, auth, "sqlite"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.Exec("ALTER TABLE qr_auth_history_revocation_outbox RENAME COLUMN on_connect TO fixture_on_connect"); err != nil {
+		t.Fatal(err)
+	}
+	if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !strings.Contains(err.Error(), "authentication database") ||
+		!cfg.QRReceiptSchemasUnavailable {
+		t.Fatalf("the older authentication outbox was accepted: %v", err)
+	}
+
+	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN notification_due_at TO fixture_due_at").Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range []string{"both older schemas", "only authentication ready"} {
+		if stage == "only authentication ready" {
+			if _, err := auth.Exec("ALTER TABLE qr_auth_history_revocation_outbox RENAME COLUMN fixture_on_connect TO on_connect"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := configureQRHost(ctx, db, cfg, basePath); !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) ||
+			!cfg.QRReceiptSchemasUnavailable {
+			t.Fatalf("%s allowed the protected host to start: %v", stage, err)
+		}
+	}
+
+	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := configureQRHost(ctx, db, cfg, basePath); err != nil || cfg.QRReceiptSchemasUnavailable {
+		t.Fatalf("the two migrations did not enable the receipt flow: %v", err)
+	}
+	var after string
+	if err := db.Raw("SELECT xmin::text || to_jsonb(i)::text FROM instances i WHERE id = ?", id).Scan(&after).Error; err != nil || after != original {
+		t.Fatalf("the preflight changed the existing connection: %v", err)
+	}
+}

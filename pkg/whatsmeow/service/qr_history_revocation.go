@@ -147,7 +147,7 @@ func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) 
 
 func (w *whatsmeowService) ResumeQRHistoryRevocations(ctx context.Context) {
 	owner := w.config.ClientName
-	if strings.TrimSpace(owner) == "" {
+	if strings.TrimSpace(owner) == "" || w.config.QRReceiptSchemasUnavailable {
 		return
 	}
 	go w.resumeQRLogoutNotifications(ctx, owner)

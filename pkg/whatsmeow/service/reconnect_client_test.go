@@ -753,6 +753,34 @@ func TestStartInstanceRejectsAnotherHostsRow(t *testing.T) {
 	}
 }
 
+type qrCutoverTestRepository struct {
+	reconnectTestRepository
+}
+
+func (*qrCutoverTestRepository) UpdateQrcode(string, string) error {
+	return errors.New("attempted to write the QR before rejecting the cutover")
+}
+
+func TestQRReceiptStartRejectsIncompleteCutover(t *testing.T) {
+	readyForReconnectTest(t)
+	fingerprint := "fixture"
+	instance := &instance_model.Instance{
+		Id: "protected-session", ClientName: "fixture-host", Qrcode: "saved-qr", QRCredentialFingerprint: &fingerprint,
+	}
+	w := &whatsmeowService{
+		instanceRepository: &qrCutoverTestRepository{reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+			return instance, nil
+		}}},
+		config: &config.Config{ClientName: "fixture-host", QRReceiptSchemasUnavailable: true},
+	}
+	if err := w.StartInstance(instance.Id); !errors.Is(err, ErrQRPairingPending) || instance.Qrcode != "saved-qr" {
+		t.Fatalf("start did not reject the protected session before changing its QR: %v", err)
+	}
+	if err := w.startClient(&ClientData{Instance: instance}, false); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("direct start accepted a protected session during an incomplete cutover: %v", err)
+	}
+}
+
 func TestQRWorkerStopsProtectingInstanceAfterSocketCloses(t *testing.T) {
 	w := &whatsmeowService{}
 	run := &clientRun{ctx: context.Background()}

@@ -65,6 +65,8 @@ type Config struct {
 	// QRPairingReceipts is wired into the local integration fixture. The
 	// server configuration leaves it disabled until lease and unlink are ready.
 	QRPairingReceipts bool
+	// Set before serving requests when the explicit QR schemas are incomplete.
+	QRReceiptSchemasUnavailable bool
 
 	// Logger configurations
 	LogMaxSize    int

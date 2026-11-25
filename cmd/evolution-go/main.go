@@ -70,6 +70,8 @@ import (
 	user_service "github.com/evolution-foundation/evolution-go/pkg/user/service"
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
 	amqp "github.com/rabbitmq/amqp091-go"
+	"gorm.io/driver/postgres"
+	gormLogger "gorm.io/gorm/logger"
 )
 
 var devMode = flag.Bool("dev", false, "Enable development mode")
@@ -77,6 +79,7 @@ var migrateQRAuthSchema = flag.Bool("migrate-qr-auth-schema", false, "Install th
 var migrateQRInstanceSchema = flag.Bool("migrate-qr-instance-schema", false, "Install the QR proof schema on an initialized instance database after all serving pools are drained, then exit")
 var qrStoreOffline = flag.Bool("qr-store-offline", false, "Confirm that all Evolution Go processes using the target instance database or SQLite file have stopped")
 var initializeQRAuthSQLite = flag.Bool("initialize-qr-auth-sqlite", false, "Allow the QR auth migration to create a fresh SQLite device store")
+var checkQRHost = flag.Bool("check-qr-cutover", false, "Check the configured QR instance and auth schemas without starting the server")
 
 //go:embed qr_instance.sql
 var qrInstanceSchema string
@@ -384,6 +387,77 @@ func installQRInstanceSchema(ctx context.Context, dsn string) error {
 	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema)
 }
 
+func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath string) error {
+	if err := instance_repository.NewInstanceRepository(db).CheckQRHistoryRevocations(ctx); err != nil {
+		return fmt.Errorf("QR cutover instance database check: %w", err)
+	}
+	devices, err := qrauth.OpenDeviceStoreForRevocation(postgresAuthDSN, exPath)
+	if err != nil {
+		return fmt.Errorf("QR cutover authentication database check: %w", err)
+	}
+	defer devices.Close()
+	if err := devices.HistoryQueueReady(ctx); err != nil {
+		return fmt.Errorf("QR cutover authentication database check: %w", err)
+	}
+	return nil
+}
+
+func preflightQRCutover(ctx context.Context, instanceDSN, postgresAuthDSN, clientName string) error {
+	if strings.TrimSpace(clientName) == "" {
+		return fmt.Errorf("QR cutover requires CLIENT_NAME")
+	}
+	target, err := pgx.ParseConfig(instanceDSN)
+	if err != nil {
+		return fmt.Errorf("invalid PostgreSQL instance database configuration")
+	}
+	connection := stdlib.OpenDB(*target)
+	defer connection.Close()
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: connection}), &gorm.Config{
+		DisableAutomaticPing: true, Logger: gormLogger.Discard,
+	})
+	if err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return checkQRCutover(ctx, db, postgresAuthDSN, filepath.Dir(exe))
+}
+
+func configureQRHost(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath string) error {
+	cfg.QRReceiptSchemasUnavailable = true
+	if strings.TrimSpace(cfg.ClientName) == "" {
+		if cfg.QRPairingReceipts {
+			return fmt.Errorf("QR cutover requires CLIENT_NAME")
+		}
+		return nil
+	}
+	required := cfg.QRPairingReceipts
+	if !required {
+		// The explicit QR migration adds the promoted proof columns. JSON
+		// access keeps the legacy instance layout eligible for ordinary startup.
+		if err := db.WithContext(ctx).Raw(`SELECT EXISTS (
+			SELECT 1 FROM instances i WHERE i.client_name = ? AND (
+				to_jsonb(i)->>'qr_auth_store_id' IS NOT NULL OR
+				to_jsonb(i)->>'qr_auth_generation' IS NOT NULL OR
+				to_jsonb(i)->>'qr_credential_fingerprint' IS NOT NULL OR
+				i.pending_pairing_checkpoint->>'auth_store_id' IS NOT NULL OR
+				i.pending_pairing_checkpoint->>'auth_generation' IS NOT NULL))`, cfg.ClientName).
+			Scan(&required).Error; err != nil {
+			return fmt.Errorf("check whether this host has existing QR receipt sessions: %w", err)
+		}
+	}
+	if err := checkQRCutover(ctx, db, cfg.PostgresAuthDB, exPath); err != nil {
+		if required {
+			return err
+		}
+		return nil
+	}
+	cfg.QRReceiptSchemasUnavailable = false
+	return nil
+}
+
 func initAuthDB(config *config.Config) (*sql.DB, string, error) {
 	if config.PostgresAuthDB != "" {
 		return nil, "", nil
@@ -460,6 +534,9 @@ func loadInstanceProxies(ctx context.Context, db *gorm.DB, owner string) ([]stri
 // @description Evolution GO - whatsmeow
 func main() {
 	flag.Parse()
+	if *checkQRHost && (*migrateQRAuthSchema || *migrateQRInstanceSchema) {
+		log.Fatal("-check-qr-cutover must run separately from migrations")
+	}
 	if *migrateQRAuthSchema && *migrateQRInstanceSchema {
 		log.Fatal("run the QR schema migrations separately")
 	}
@@ -480,6 +557,20 @@ func main() {
 	}
 	if *qrStoreOffline && !*migrateQRInstanceSchema && !*migrateQRAuthSchema {
 		log.Fatal("-qr-store-offline requires a QR schema migration")
+	}
+
+	if *checkQRHost {
+		dsn, err := config.UsersDBDSNFromEnv()
+		if err != nil {
+			log.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := preflightQRCutover(ctx, dsn, postgresAuthDSN, os.Getenv(config_env.CLIENT_NAME)); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("QR cutover database checks passed")
+		return
 	}
 
 	if *migrateQRAuthSchema {
@@ -536,6 +627,13 @@ func main() {
 	}
 
 	if err := migrate(db); err != nil {
+		log.Fatal(err)
+	}
+
+	qrCtx, cancelQRCheck := context.WithTimeout(context.Background(), 5*time.Second)
+	err = configureQRHost(qrCtx, db, cfg, exPath)
+	cancelQRCheck()
+	if err != nil {
 		log.Fatal(err)
 	}
 

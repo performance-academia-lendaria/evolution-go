@@ -504,6 +504,9 @@ func (run *clientRun) live() bool {
 }
 
 func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) error {
+	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(cd.Instance) {
+		return ErrQRPairingPending
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	value, _ := w.instanceWrites.LoadOrStore(cd.Instance.Id, &instanceWrites{})
 	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: cd, writes: value.(*instanceWrites)}
@@ -550,6 +553,10 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 			cd.Instance.QRAuthStoreID = latest.QRAuthStoreID
 			cd.Instance.QRAuthGeneration = latest.QRAuthGeneration
 			cd.Instance.QRCredentialFingerprint = latest.QRCredentialFingerprint
+			if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(cd.Instance) {
+				cancel()
+				return ErrQRPairingPending
+			}
 		}
 	}
 	go w.runClient(cd, run)
@@ -581,7 +588,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		return
 	}
 
-	useReceipts := cd.Instance.HasQRAuthProof() || (w.config.QRPairingReceipts && cd.Instance.Jid == "")
+	useReceipts := w.usesReceiptStore(cd.Instance)
 	container, err := w.openCredentialStore(clientCtx, useReceipts)
 
 	if err != nil {
@@ -2768,6 +2775,10 @@ func (w *whatsmeowService) StartQrInstance(instanceId, webhook string) error {
 	return w.startInstance(instanceId, webhook, true)
 }
 
+func (w *whatsmeowService) usesReceiptStore(instance *instance_model.Instance) bool {
+	return instance.HasQRAuthProof() || (w.config.QRPairingReceipts && instance.Jid == "")
+}
+
 func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, refreshPublished bool) error {
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
@@ -2790,6 +2801,9 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		if instance.Webhook != expectedWebhook {
 			return instance_repository.ErrInstanceWebhookConflict
 		}
+	}
+	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(instance) {
+		return ErrQRPairingPending
 	}
 
 	if instance.Qrcode != "" && !w.HasQRWorker(instanceId) {
