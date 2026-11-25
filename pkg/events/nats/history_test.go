@@ -113,6 +113,50 @@ func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer peer.Close()
+	legacy := connectLegacyPeerFixture(t, peer)
+	defer legacy.Close()
+	go func() {
+		stalled, err := peer.Accept()
+		if err != nil {
+			return
+		}
+		defer stalled.Close()
+		// This new socket stalls before the INFO handshake.
+		_ = stalled.SetDeadline(time.Now().Add(4 * time.Second))
+		_, _ = io.Copy(io.Discard, stalled)
+	}()
+	configured, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLogoutCorePublish(t, configured, &natsProducer{url: "nats://" + configured.Addr().String(), conn: legacy})
+}
+
+func TestLogoutKeepsTheFullDeadlineForOneServer(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	legacy := connectLegacyPeerFixture(t, listener)
+	defer legacy.Close()
+	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: listener}, &natsProducer{
+		url: listener.Addr().String(), conn: legacy,
+	})
+}
+
+type slowNATSHandshakeListener struct{ net.Listener }
+
+func (listener slowNATSHandshakeListener) Accept() (net.Conn, error) {
+	conn, err := listener.Listener.Accept()
+	if err == nil {
+		time.Sleep(1200 * time.Millisecond)
+	}
+	return conn, err
+}
+
+func connectLegacyPeerFixture(t *testing.T, peer net.Listener) *nats.Conn {
+	t.Helper()
 	go func() {
 		legacy, err := peer.Accept()
 		if err != nil {
@@ -125,28 +169,14 @@ func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
 		for lines.Scan() {
 			if lines.Text() == "PING" {
 				_, _ = io.WriteString(legacy, "PONG\r\n")
-				break
 			}
 		}
-		stalled, err := peer.Accept()
-		if err != nil {
-			return
-		}
-		defer stalled.Close()
-		// This new socket stalls before the INFO handshake.
-		_ = stalled.SetDeadline(time.Now().Add(4 * time.Second))
-		_, _ = io.Copy(io.Discard, stalled)
 	}()
 	legacy, err := nats.Connect("nats://" + peer.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer legacy.Close()
-	configured, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkLogoutCorePublish(t, configured, &natsProducer{url: "nats://" + configured.Addr().String(), conn: legacy})
+	return legacy
 }
 
 func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsProducer) {

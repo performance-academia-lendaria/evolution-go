@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
+	"strings"
 	"time"
 
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
@@ -120,7 +122,7 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, p
 	options := []nats.Option{nats.NoReconnect(), nats.ReconnectBufSize(0), nats.SkipHostLookup()}
 	var conn *nats.Conn
 	var err error
-	if peerBudget := time.Until(deadline) / 2; peer != "" && peerBudget > 0 {
+	if peerBudget := time.Until(deadline) / 2; peer != "" && peerBudget > 0 && !sameNATSDialTarget(p.url, peer) {
 		connectCtx, cancelConnect := context.WithTimeout(ctx, peerBudget)
 		peerDialer := &historyNATSDialer{ctx: ctx, connectCtx: connectCtx}
 		defer peerDialer.close()
@@ -150,6 +152,38 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, p
 		return err
 	}
 	return use(conn)
+}
+
+func sameNATSDialTarget(configured, peer string) bool {
+	configured = strings.TrimSpace(configured)
+	if strings.Contains(configured, ",") {
+		return false
+	}
+	if configured == "" {
+		configured = nats.DefaultURL
+	}
+	if !strings.Contains(configured, "://") {
+		configured = "nats://" + configured
+	}
+	first, firstErr := url.Parse(configured)
+	second, secondErr := url.Parse(peer)
+	return firstErr == nil && secondErr == nil && first.Scheme == second.Scheme &&
+		strings.EqualFold(first.Hostname(), second.Hostname()) && natsPort(first) == natsPort(second) &&
+		first.EscapedPath() == second.EscapedPath() && first.RawQuery == second.RawQuery
+}
+
+func natsPort(target *url.URL) string {
+	if port := target.Port(); port != "" {
+		return port
+	}
+	switch target.Scheme {
+	case "ws":
+		return "80"
+	case "wss":
+		return "443"
+	default:
+		return "4222"
+	}
 }
 
 type historyNATSDialer struct {
