@@ -23,6 +23,8 @@ import (
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -146,6 +148,41 @@ func retryWithSQLiteWriter(t *testing.T, ctx context.Context, raw *sql.DB, opera
 	}
 }
 
+func testHistoryReadOnlyRole(t *testing.T, raw *sql.DB, devices *qrauth.DeviceStore, schema string) {
+	t.Helper()
+	ctx := t.Context()
+	raw.SetMaxOpenConns(1)
+	defer raw.SetMaxOpenConns(0)
+	role := pgx.Identifier{"qr_history_reader_" + uuid.NewString()[:8]}.Sanitize()
+	exec := func(statement string) {
+		t.Helper()
+		if _, err := raw.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE ROLE " + role + " NOLOGIN")
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		for _, statement := range []string{"RESET ROLE", "DROP OWNED BY " + role, "DROP ROLE " + role} {
+			if _, err := raw.ExecContext(cleanup, statement); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	exec("GRANT USAGE ON SCHEMA " + pgx.Identifier{schema}.Sanitize() + " TO " + role)
+	exec("GRANT SELECT ON qr_auth_history_notifications TO " + role)
+	exec("SET ROLE " + role)
+	var count int
+	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications").Scan(&count); err != nil {
+		t.Fatalf("the test role must be able to read the history queue: %v", err)
+	}
+	var permission *pgconn.PgError
+	if err := devices.HistoryQueueReady(ctx); !errors.As(err, &permission) || permission.Code != "42501" {
+		t.Fatalf("history preflight allowed a role without insert permission: %v", err)
+	}
+}
+
 func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 	if dialect := os.Getenv("EVOLUTION_QR_HISTORY_CHILD"); dialect != "" {
 		_, devices, _ := openReceiptFixtureStore(t, dialect, os.Getenv("EVOLUTION_QR_HISTORY_DIR"), os.Getenv("EVOLUTION_QR_HISTORY_SCHEMA"), false)
@@ -170,6 +207,25 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			}
 			if err := devices.HistoryQueueReady(ctx); err != nil {
 				t.Fatal(err)
+			}
+			if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_history_notifications RENAME TO fixture_history_with_key"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.ExecContext(ctx, "CREATE TABLE qr_auth_history_notifications AS SELECT * FROM fixture_history_with_key WHERE 1 = 0"); err != nil {
+				t.Fatal(err)
+			}
+			if err := devices.HistoryQueueReady(ctx); err == nil {
+				t.Fatal("history preflight accepted a table with no conflict key")
+			}
+			if _, err := raw.ExecContext(ctx, "DROP TABLE qr_auth_history_notifications"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_history_with_key RENAME TO qr_auth_history_notifications"); err != nil {
+				t.Fatal(err)
+			}
+
+			if dialect == "postgres" {
+				testHistoryReadOnlyRole(t, raw, devices, schema)
 			}
 			if _, err := raw.ExecContext(ctx, "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", uuid.New(), uuid.New()); err != nil {
 				t.Fatal(err)

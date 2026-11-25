@@ -19,6 +19,7 @@ import (
 	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	websocket_producer "github.com/evolution-foundation/evolution-go/pkg/events/websocket"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
@@ -153,6 +154,40 @@ func TestQRHistorySendAndRemovalUseTheSameGate(t *testing.T) {
 	}
 }
 
+type historySettingsFixture struct {
+	instance_repository.InstanceRepository
+	current *instance_model.Instance
+}
+
+func (f *historySettingsFixture) GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error) {
+	return f.current, nil
+}
+
+func (f *historySettingsFixture) UpdateConnectionSettings(_ context.Context, desired *instance_model.Instance, _ bool) error {
+	f.current = desired
+	return nil
+}
+
+func TestQRHistorySettingsSerializeWithAnAuthorizedSend(t *testing.T) {
+	const id = "configured-history"
+	writes := &instanceWrites{}
+	repo := &historySettingsFixture{current: &instance_model.Instance{Id: id, Webhook: "https://old.example.test"}}
+	w := &whatsmeowService{config: &config.Config{}, instanceRepository: repo}
+	w.instanceWrites.Store(id, writes)
+	desired := &instance_model.Instance{Id: id, Webhook: "https://new.example.test"}
+	writes.mu.RLock() // An authorized send owns this gate until it finishes.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	err := w.ConfigureReceiptHistory(ctx, desired, false)
+	writes.mu.RUnlock()
+	if !errors.Is(err, context.DeadlineExceeded) || repo.current == desired {
+		t.Fatalf("settings cut across an already authorized send: %v", err)
+	}
+	if err := w.ConfigureReceiptHistory(t.Context(), desired, false); err != nil || repo.current != desired {
+		t.Fatalf("settings did not update after the history send ended: %v", err)
+	}
+}
+
 type historyNATSValidatorFixture struct {
 	producer_interfaces.Producer
 	validate func(string) error
@@ -177,14 +212,27 @@ func TestQRHistoryValidatesConfiguredNATSSubjects(t *testing.T) {
 		}},
 	}
 	instance := &instance_model.Instance{Id: "fixture", Events: "HISTORY_SYNC", NatsEnable: "enabled"}
-	if err := w.ValidateReceiptHistoryRoutes(instance); !errors.Is(err, missing) ||
+	if err := w.validateReceiptHistoryRoutes(t.Context(), instance, nil); !errors.Is(err, missing) ||
 		len(subjects) != 2 || subjects[0] != "fixture.historysync" || subjects[1] != "historysync" {
 		t.Fatalf("preflight did not reject the uncovered route: subjects=%v err=%v", subjects, err)
 	}
+	onlyWebhook := *instance
+	onlyWebhook.Webhook = "https://new.example.test"
+	subjects = nil
+	if err := w.validateReceiptHistoryRoutes(t.Context(), &onlyWebhook, instance); err != nil || len(subjects) != 0 {
+		t.Fatalf("a global outage blocked unrelated settings of an existing connection: %v", err)
+	}
+	unsubscribed := *instance
+	unsubscribed.Events = "MESSAGE"
+	if err := w.validateReceiptHistoryRoutes(t.Context(), instance, &unsubscribed); err != nil ||
+		len(subjects) != 1 || subjects[0] != "fixture.historysync" {
+		t.Fatalf("a new instance history subscription did not preflight its own route: subjects=%v err=%v", subjects, err)
+	}
+
 	cfg.NatsGlobalEnabled = false
 	instance.Events = "MESSAGE"
 	subjects = nil
-	if err := w.ValidateReceiptHistoryRoutes(instance); err != nil || len(subjects) != 0 {
+	if err := w.validateReceiptHistoryRoutes(t.Context(), instance, nil); err != nil || len(subjects) != 0 {
 		t.Fatalf("unrelated NATS subscriptions required JetStream: %v", err)
 	}
 }
@@ -234,12 +282,17 @@ func TestQRHistoryBrokerConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer receiver.Close()
+	t.Cleanup(receiver.Close)
 	js, err := receiver.JetStream()
 	if err != nil {
 		t.Fatal(err)
 	}
-	const stream = "QR_HISTORY_FIXTURE"
+	stream := "QR_HISTORY_" + uuid.NewString()
+	t.Cleanup(func() {
+		_ = js.DeleteStream(stream)
+		_ = js.DeleteStream(stream + "_NO_ACK")
+		_ = js.DeleteStream(stream + "_SEALED")
+	})
 	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{queue, queue + ".global"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -260,6 +313,18 @@ func TestQRHistoryBrokerConfirmation(t *testing.T) {
 	if err := validator.ValidateHistory(ctx, queue+".noack"); err == nil {
 		t.Fatal("preflight allowed a stream with acknowledgements disabled")
 	}
+	sealedConfig := nats.StreamConfig{Name: stream + "_SEALED", Subjects: []string{queue + ".sealed"}}
+	if _, err := js.AddStream(&sealedConfig); err != nil {
+		t.Fatal(err)
+	}
+	sealedConfig.Sealed = true
+	if _, err := js.UpdateStream(&sealedConfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.ValidateHistory(ctx, queue+".sealed"); err == nil {
+		t.Fatal("preflight allowed a sealed stream")
+	}
+
 	if err := publisher.PublishHistory(ctx, queue, payload, eventID); err != nil {
 		t.Fatalf("NATS did not confirm the publication: %v", err)
 	}

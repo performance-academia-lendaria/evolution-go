@@ -26,7 +26,7 @@ func TestUpdateOfDeletedInstanceCannotInsertItAgain(t *testing.T) {
 			return repository.UpdateDisconnected(instance.Id, true)
 		},
 		func(instance *instance_model.Instance) error {
-			return repository.UpdateConnectionSettings(instance, true)
+			return repository.UpdateConnectionSettings(t.Context(), instance, true)
 		},
 	} {
 		mock.ExpectBegin()

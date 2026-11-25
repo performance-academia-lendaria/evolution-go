@@ -63,7 +63,7 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 		go func() {
 			request := stale
 			request.Webhook = webhook
-			replies <- result{webhook: webhook, err: repository.UpdateConnectionSettings(&request, true)}
+			replies <- result{webhook: webhook, err: repository.UpdateConnectionSettings(t.Context(), &request, true)}
 		}()
 	}
 	var winner string
@@ -85,7 +85,7 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	wrongOwner.ClientName = "another-host"
 	wrongOwner.Webhook = winner
 	for _, exact := range []bool{true, false} {
-		if err := repository.UpdateConnectionSettings(&wrongOwner, exact); !errors.Is(err, gorm.ErrRecordNotFound) {
+		if err := repository.UpdateConnectionSettings(t.Context(), &wrongOwner, exact); !errors.Is(err, gorm.ErrRecordNotFound) {
 			t.Fatalf("foreign owner touched the existing row (exact=%t): %v", exact, err)
 		}
 	}

@@ -36,6 +36,9 @@ func (p *natsProducer) ValidateHistory(ctx context.Context, subject string) erro
 		if err != nil {
 			return err
 		}
+		if info.Config.Sealed {
+			return errors.New("NATS history stream is sealed")
+		}
 		if info.Config.NoAck {
 			return errors.New("NATS history stream has publication acknowledgements disabled")
 		}

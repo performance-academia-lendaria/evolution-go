@@ -397,6 +397,38 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_history_uninstalled RENAME TO qr_auth_history_notifications"); err != nil {
 		t.Fatal(err)
 	}
+	if driver == "postgres" {
+		raw.SetMaxOpenConns(1)
+		fallback := pgx.Identifier{"fallback_" + uuid.NewString()[:8]}.Sanitize()
+		for _, statement := range []string{
+			"CREATE SCHEMA " + fallback,
+			"ALTER TABLE qr_auth_history_notifications SET SCHEMA " + fallback,
+			"SET search_path TO " + pgx.Identifier{schema}.Sanitize() + ", " + fallback,
+		} {
+			if _, err := raw.ExecContext(ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+		proof := qrauth.PairingAttempt{Identity: identity, JID: recovered.GetJID(), Fingerprint: cp.CredentialFingerprint}
+		queue := devices.HistoryQueue(uuid.MustParse(id), proof)
+		if err := queue.Enqueue(ctx, "fixture-history", []byte("synthetic")); !errors.Is(err, qrauth.ErrPairingProof) {
+			t.Fatalf("a restored queue wrote to a different credential schema: %v", err)
+		}
+		var fallbackRows int
+		if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM "+fallback+".qr_auth_history_notifications").Scan(&fallbackRows); err != nil || fallbackRows != 0 {
+			t.Fatalf("fallback schema acquired history: %d, error=%v", fallbackRows, err)
+		}
+		if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
+			t.Fatalf("fallback history schema prevented a saved session from restoring: %v", err)
+		}
+		if _, err := raw.ExecContext(ctx, "ALTER TABLE "+fallback+".qr_auth_history_notifications SET SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.ExecContext(ctx, "DROP SCHEMA "+fallback); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	if err := repo.UpdateConnected(id, false, "fixture socket disconnected"); err != nil {
 		t.Fatal(err)
 	}

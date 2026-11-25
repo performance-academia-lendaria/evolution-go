@@ -63,7 +63,7 @@ type WhatsmeowService interface {
 	StartInstance(instanceId string) error
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
-	ValidateReceiptHistoryRoutes(*instance_model.Instance) error
+	ConfigureReceiptHistory(context.Context, *instance_model.Instance, bool) error
 	PairingClient(instanceID string) *whatsmeow.Client
 	CancelProvisionalQR(instanceID string, client *whatsmeow.Client) error
 	ReconnectClient(instanceId string) error
@@ -642,7 +642,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 	var receiptIdentity *qrauth.Identity
 	if w.config.QRPairingReceipts && deviceStore.GetJID().IsEmpty() {
-		if err := w.ValidateReceiptHistoryRoutes(cd.Instance); err != nil {
+		if err := w.validateReceiptHistoryRoutes(clientCtx, cd.Instance, nil); err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] QR history destination unavailable: %v", cd.Instance.Id, err)
 			return
 		}

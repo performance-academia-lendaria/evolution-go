@@ -281,18 +281,19 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	requested.NatsEnable = data.NatsEnable
 	requested.WebSocketEnable = data.WebSocketEnable
 
+	var err error
 	if instance.HasQRAuthProof() || (i.config.QRPairingReceipts && instance.Jid == "") {
-		if err := i.whatsmeowService.ValidateReceiptHistoryRoutes(&requested); err != nil {
-			return nil, "", "", err
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		err = i.whatsmeowService.ConfigureReceiptHistory(ctx, &requested, preserveWebhook)
+		cancel()
+	} else {
+		err = i.instanceRepository.UpdateConnectionSettings(context.Background(), &requested, preserveWebhook)
 	}
-	*instance = requested
-
-	err := i.instanceRepository.UpdateConnectionSettings(instance, preserveWebhook)
 	if err != nil {
 		i.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error updating instance: %s", instance.Id, err)
 		return nil, "", "", err
 	}
+	*instance = requested
 
 	if preserveWebhook {
 		if err := i.whatsmeowService.StartQrInstance(instance.Id, instance.Webhook); err != nil {

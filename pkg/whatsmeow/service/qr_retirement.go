@@ -202,6 +202,21 @@ func (w *whatsmeowService) qrRemovalWorker(ctx context.Context, id string) (bool
 	}
 }
 
+func (writes *instanceWrites) lock(ctx context.Context) error {
+	for !writes.mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		writes.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
 func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, force bool, commit func(func() bool) (string, *instance_model.Instance, error)) error {
 	if err := w.lockQRInstance(ctx, id); err != nil {
 		return err
@@ -226,12 +241,8 @@ func (w *whatsmeowService) RemoveQRInstance(ctx context.Context, id string, forc
 	var fence *qrRemovalFence
 	if value, found := w.instanceWrites.Load(id); found {
 		writes = value.(*instanceWrites)
-		for !writes.mu.TryLock() {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(10 * time.Millisecond):
-			}
+		if err := writes.lock(ctx); err != nil {
+			return err
 		}
 		fence = &qrRemovalFence{done: make(chan struct{})}
 		if value, running := w.starts.Load(id); running {

@@ -321,12 +321,41 @@ func instanceHistorySubject(instance *instance_model.Instance) string {
 	return instance.Id + ".historysync"
 }
 
-func (w *whatsmeowService) ValidateReceiptHistoryRoutes(instance *instance_model.Instance) error {
+func (w *whatsmeowService) ConfigureReceiptHistory(ctx context.Context, desired *instance_model.Instance, preserveWebhook bool) error {
+	return w.WithQRInstanceLifecycle(ctx, desired.Id, func() error {
+		if value, active := w.instanceWrites.Load(desired.Id); active {
+			writes := value.(*instanceWrites)
+			if err := writes.lock(ctx); err != nil {
+				return err
+			}
+			defer writes.mu.Unlock()
+			if writes.retired {
+				return ErrQRPairingPending
+			}
+		}
+		current, err := w.instanceRepository.GetInstanceByIDContext(ctx, desired.Id)
+		if err != nil {
+			return err
+		}
+		if current.Jid == "" && current.PendingPairingJID == nil && w.config.QRPairingReceipts {
+			current = nil // Global coverage is required before a new pairing.
+		}
+		if err := w.validateReceiptHistoryRoutes(ctx, desired, current); err != nil {
+			return err
+		}
+		return w.instanceRepository.UpdateConnectionSettings(ctx, desired, preserveWebhook)
+	})
+}
+
+func (w *whatsmeowService) validateReceiptHistoryRoutes(ctx context.Context, instance, current *instance_model.Instance) error {
 	var subjects []string
-	if historyDestinationEnabled(instance.NatsEnable) && w.receiptHistorySubscribed(instance) {
+	instanceHistoryEnabled := func(inst *instance_model.Instance) bool {
+		return inst != nil && historyDestinationEnabled(inst.NatsEnable) && w.receiptHistorySubscribed(inst)
+	}
+	if instanceHistoryEnabled(instance) && !instanceHistoryEnabled(current) {
 		subjects = append(subjects, instanceHistorySubject(instance))
 	}
-	if w.receiptHistoryNATSGlobal() {
+	if current == nil && w.receiptHistoryNATSGlobal() {
 		subjects = append(subjects, "historysync")
 	}
 	if len(subjects) == 0 {
@@ -338,7 +367,7 @@ func (w *whatsmeowService) ValidateReceiptHistoryRoutes(instance *instance_model
 	if !ok {
 		return errors.New("NATS history publisher is unconfigured")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), historyDatabaseTimeout)
+	ctx, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 	defer cancel()
 	for _, subject := range subjects {
 		if err := publisher.ValidateHistory(ctx, subject); err != nil {

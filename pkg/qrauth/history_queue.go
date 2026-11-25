@@ -40,26 +40,48 @@ const HistoryPending = "pending"
 const HistoryReady = "ready"
 const HistoryReceiptPending = "receipt_pending"
 
-func (s *DeviceStore) HistoryQueueReady(ctx context.Context) error {
+func (s *DeviceStore) historyTableInCredentialSchema(ctx context.Context) (bool, error) {
+	query := "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'qr_auth_history_notifications')"
 	if s.db.Dialect == dbutil.Postgres {
-		var colocated bool
-		err := s.db.QueryRow(ctx, `SELECT count(*) = 2 AND count(DISTINCT relnamespace) = 1
-			FROM pg_catalog.pg_class WHERE oid IN (
-				pg_catalog.to_regclass('whatsmeow_device'), pg_catalog.to_regclass('qr_auth_history_notifications')
-			)`).Scan(&colocated)
-		if err != nil {
+		query = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS history
+			JOIN pg_catalog.pg_class AS device ON history.relnamespace = device.relnamespace
+			WHERE history.oid = pg_catalog.to_regclass('qr_auth_history_notifications')
+			AND device.oid = pg_catalog.to_regclass('whatsmeow_device'))`
+	}
+	var exists bool
+	err := s.db.QueryRow(ctx, query).Scan(&exists)
+	return exists, err
+}
+
+const insertHistory = `INSERT INTO qr_auth_history_notifications
+	(store_id, generation, instance_id, jid, credential_fingerprint, message_id, digest, payload, retry_at)`
+const ignoreExistingHistory = ` ON CONFLICT (store_id, generation, instance_id, jid, credential_fingerprint, message_id) DO NOTHING`
+
+func (s *DeviceStore) HistoryQueueReady(ctx context.Context) error {
+	return s.retryHistoryWrite(ctx, func() error {
+		return s.doPairingTxn(ctx, func(tx context.Context) error {
+			exists, err := s.historyTableInCredentialSchema(tx)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return ErrPairingProof
+			}
+			rows, err := s.db.Query(tx, `SELECT store_id, generation, instance_id, jid, credential_fingerprint, message_id,
+				digest, payload, state, retry_at, failures, confirmed_destinations, claim_id FROM qr_auth_history_notifications LIMIT 0`)
+			if err != nil {
+				return err
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			// An insert that selects no rows checks the write permission and
+			// conflict target without retaining synthetic history.
+			_, err = s.db.Exec(tx, insertHistory+
+				" SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 1 = 0"+ignoreExistingHistory)
 			return err
-		}
-		if !colocated {
-			return ErrPairingProof
-		}
-	}
-	rows, err := s.db.Query(ctx, `SELECT store_id, generation, instance_id, jid, credential_fingerprint, message_id,
-		digest, payload, state, retry_at, failures, confirmed_destinations, claim_id FROM qr_auth_history_notifications LIMIT 0`)
-	if err != nil {
-		return err
-	}
-	return rows.Close()
+		})
+	})
 }
 
 func (s *DeviceStore) HistoryQueue(instanceID uuid.UUID, proof PairingAttempt) *HistoryQueue {
@@ -76,6 +98,13 @@ func (q *HistoryQueue) withCredential(ctx context.Context, work func(context.Con
 		if s.db.Dialect == dbutil.Postgres {
 			if err := s.lockPairingJID(tx, q.proof.JID); err != nil {
 				return err
+			}
+			exists, err := s.historyTableInCredentialSchema(tx)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return ErrPairingProof
 			}
 		}
 		if err := s.verifyIdentity(tx, q.proof.Identity); err != nil {
@@ -118,10 +147,7 @@ func (s *DeviceStore) retryHistoryWrite(ctx context.Context, write func() error)
 func (q *HistoryQueue) enqueue(ctx context.Context, messageID string, payload []byte, digest [sha256.Size]byte) error {
 	return q.withCredential(ctx, func(tx context.Context) error {
 		db := q.devices.db
-		_, err := db.Exec(tx, `INSERT INTO qr_auth_history_notifications
-			(store_id, generation, instance_id, jid, credential_fingerprint, message_id, digest, payload, retry_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-			ON CONFLICT (store_id, generation, instance_id, jid, credential_fingerprint, message_id) DO NOTHING`,
+		_, err := db.Exec(tx, insertHistory+" VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"+ignoreExistingHistory,
 			q.args(messageID, digest[:], payload, time.Now().UnixMilli())...)
 		if err != nil {
 			return err
@@ -189,15 +215,8 @@ func (q *HistoryQueue) Accepted(ctx context.Context, job *HistoryJob) error {
 // DeleteDevice erases history together with the exact saved companion. Legacy
 // stores without the additive table continue to use the SDK's deletion path.
 func (s *DeviceStore) DeleteDevice(ctx context.Context, device *store.Device) error {
-	var exists bool
-	query := "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'qr_auth_history_notifications')"
-	if s.db.Dialect == dbutil.Postgres {
-		query = `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS history
-			JOIN pg_catalog.pg_class AS device ON history.relnamespace = device.relnamespace
-			WHERE history.oid = pg_catalog.to_regclass('qr_auth_history_notifications')
-			AND device.oid = pg_catalog.to_regclass('whatsmeow_device'))`
-	}
-	if err := s.db.QueryRow(ctx, query).Scan(&exists); err != nil {
+	exists, err := s.historyTableInCredentialSchema(ctx)
+	if err != nil {
 		return err
 	}
 	if !exists {

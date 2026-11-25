@@ -39,7 +39,7 @@ type InstanceRepository interface {
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
 	UpdateLoggedOut(id, jid, reason string) error
-	UpdateConnectionSettings(*instance_model.Instance, bool) error
+	UpdateConnectionSettings(context.Context, *instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
 	BeginQRPairingReceipt(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint, reserve func(context.Context) error) error
@@ -228,8 +228,8 @@ func updateExistingInstance(result *gorm.DB) error {
 	return nil
 }
 
-func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.Instance, preserveWebhook bool) error {
-	query := i.db.Model(&instance_model.Instance{}).
+func (i *instanceRepository) UpdateConnectionSettings(ctx context.Context, instance *instance_model.Instance, preserveWebhook bool) error {
+	query := i.db.WithContext(ctx).Model(&instance_model.Instance{}).
 		Where("id = ? AND COALESCE(client_name, '') = ?", instance.Id, instance.ClientName)
 	if preserveWebhook {
 		query = query.Where("(webhook IS NULL OR webhook IN ('', 'disabled') OR webhook = ?)", instance.Webhook)
@@ -247,7 +247,7 @@ func (i *instanceRepository) UpdateConnectionSettings(instance *instance_model.I
 	if result.RowsAffected == 0 {
 		if preserveWebhook {
 			var current instance_model.Instance
-			if err := i.db.Where("id = ? AND client_name = ?", instance.Id, instance.ClientName).First(&current).Error; err != nil {
+			if err := i.db.WithContext(ctx).Where("id = ? AND client_name = ?", instance.Id, instance.ClientName).First(&current).Error; err != nil {
 				return err
 			}
 			return ErrInstanceWebhookConflict
