@@ -254,7 +254,8 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatalf("the replacement could not claim the expired lease: %v", err)
 			}
 			expireLease()
-			recovery := &whatsmeowService{config: client.config, instanceRepository: repo, deviceStore: deviceStoreInitializer{receipt: devices}}
+			recovery := client.service.(*whatsmeowService)
+			recovery.instanceRepository = repo
 			if err := recovery.resumeQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
 				t.Fatal(err)
 			}
@@ -283,6 +284,9 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME TO fixture_history_revocations").Error; err != nil {
 				t.Fatal(err)
 			}
+			if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_history_revocation_outbox RENAME TO fixture_revocation_outbox"); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 				t.Fatalf("missing migration did not defer the exact verified revocation: %v", err)
 			}
@@ -295,6 +299,10 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
 				t.Fatal(err)
 			}
+			if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_revocation_outbox RENAME TO qr_auth_history_revocation_outbox"); err != nil {
+				t.Fatal(err)
+			}
+			recovery.retryDeferredHistoryRevocations(ctx)
 			if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_history_revocation_outbox SET retry_at = 0 WHERE instance_id = $1", id); err != nil {
 				t.Fatal(err)
 			}
@@ -318,6 +326,14 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			checkRevocationWithUnavailableInstanceStore(t, db, repo, raw, devices, replacement, schema, authSchema, dir, dialect, id)
 		})
 	}
+}
+
+type revocationLookupFailure struct {
+	instance_repository.InstanceRepository
+}
+
+func (revocationLookupFailure) GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error) {
+	return nil, context.DeadlineExceeded
 }
 
 func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo instance_repository.InstanceRepository,
@@ -345,6 +361,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	if err != nil || claimed == nil {
 		t.Fatalf("claim the old item before revocation: %v", err)
 	}
+	checkAuthDeliveryFence(t, session.history, claimed, id, session.historyProof, authSchema, dir, dialect)
 	if dialect == "sqlite" {
 		if _, err := raw.ExecContext(ctx, `CREATE TRIGGER fail_qr_purge BEFORE DELETE ON qr_auth_history_notifications
 			BEGIN SELECT RAISE(ABORT, 'fixture rejects the purge'); END`); err != nil {
@@ -374,6 +391,12 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	if err := session.history.CheckClaim(ctx, claimed); !errors.Is(err, qrauth.ErrHistoryRevoked) ||
 		client.handleReceiptEvent(receiptHistoryMessage(t, "stale-replay")) {
 		t.Fatalf("a different process could continue revoked history: %v", err)
+	}
+	if err := session.history.WithPublication(ctx, claimed, func(context.Context) error {
+		t.Fatal("the publisher passed the durable auth revocation")
+		return nil
+	}); !errors.Is(err, qrauth.ErrHistoryRevoked) {
+		t.Fatalf("the publisher did not respect the auth fence: %v", err)
 	}
 	if dialect == "sqlite" {
 		if _, err := raw.ExecContext(ctx, "DROP TRIGGER fail_qr_purge"); err != nil {
@@ -412,6 +435,33 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
 		t.Fatalf("the deferred scoped fallback did not mark the revoked assignment offline: %v", err)
 	}
+	if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1 AND credential_fingerprint = $2", id, fingerprint).Scan(&retained); err != nil || retained != 0 {
+		t.Fatalf("reconciliation did not purge history with the instance ledger unavailable: %v", err)
+	}
+	makeDue()
+	if job, err := devices.ClaimHistoryRevocation(ctx, "other-host", time.Minute); err != nil || job != nil {
+		t.Fatalf("another host claimed the outbox: %v", err)
+	}
+	stale, err := devices.ClaimHistoryRevocation(ctx, receiptTestOwner, time.Minute)
+	if err != nil || stale == nil {
+		t.Fatalf("the original host could not claim the outbox: %v", err)
+	}
+	if next, err := devices.ClaimHistoryRevocation(ctx, receiptTestOwner, time.Minute); err != nil || next != nil {
+		t.Fatalf("a second worker could claim an active lease: %v", err)
+	}
+	makeDue()
+	recovery.instanceRepository = revocationLookupFailure{repo}
+	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the failed notification lookup did not leave the replay pending: %v", err)
+	}
+	recovery.instanceRepository = repo
+	makeDue()
+	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case event := <-payloads:
 		if event["event"] != "LoggedOut" || event["instanceId"] != id.String() {
@@ -419,12 +469,6 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no LoggedOut notification after the instance database recovered")
-	}
-	if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1 AND credential_fingerprint = $2", id, fingerprint).Scan(&retained); err != nil || retained != 0 {
-		t.Fatalf("reconciliation did not purge history with the instance ledger unavailable: %v", err)
 	}
 	if err := devices.DeleteDevice(ctx, device); err != nil {
 		t.Fatal(err)
@@ -439,21 +483,6 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	fresh.instanceRepository = repo
 	if !fresh.handleReceiptEvent(receiptHistoryMessage(t, "outbox-replacement")) {
 		t.Fatal("auth revocation blocked a different credential with the same JID")
-	}
-	makeDue()
-	if job, err := devices.ClaimHistoryRevocation(ctx, "other-host", time.Minute); err != nil || job != nil {
-		t.Fatalf("another host claimed the outbox: %v", err)
-	}
-	stale, err := devices.ClaimHistoryRevocation(ctx, receiptTestOwner, time.Minute)
-	if err != nil || stale == nil {
-		t.Fatalf("the original host could not claim the outbox: %v", err)
-	}
-	if next, err := devices.ClaimHistoryRevocation(ctx, receiptTestOwner, time.Minute); err != nil || next != nil {
-		t.Fatalf("a second worker could claim an active lease: %v", err)
-	}
-	makeDue()
-	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
-		t.Fatal(err)
 	}
 	if err := devices.CompleteHistoryRevocation(ctx, stale); !errors.Is(err, qrauth.ErrHistoryClaim) {
 		t.Fatalf("a stale claim could acknowledge the outbox: %v", err)
@@ -476,6 +505,45 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		t.Fatalf("the replay interfered with the replacement's queue: %v", err)
 	}
 	t.Log("revocation and purge survived process death with the instance store unavailable and reconciled without altering a replacement credential")
+}
+
+func checkAuthDeliveryFence(t *testing.T, queue *qrauth.HistoryQueue, job *qrauth.HistoryJob,
+	id uuid.UUID, proof qrauth.PairingAttempt, schema, dir, dialect string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, other, _ := openReceiptFixtureStore(t, dialect, dir, schema, false)
+	started, release := make(chan struct{}), make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- queue.WithPublication(ctx, job, func(ctx context.Context) error {
+			close(started)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-started:
+	case err := <-result:
+		t.Fatalf("could not start a fenced history delivery: %v", err)
+	}
+	probe, stop := context.WithTimeout(ctx, 120*time.Millisecond)
+	err := other.HistoryQueue(id, proof).RecordRevocation(probe, receiptTestOwner)
+	stop()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("another authentication pool committed a revocation during a delivery: %v", err)
+	}
+	if err := other.HistoryQueue(uuid.New(), proof).Enqueue(ctx, "unrelated", []byte("fixture")); err != nil {
+		t.Fatalf("an in-flight delivery blocked another SQLite/PostgreSQL history write: %v", err)
+	}
+	close(release)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func recordQRHistoryRevocationChild(t *testing.T, repo instance_repository.InstanceRepository, id string) {

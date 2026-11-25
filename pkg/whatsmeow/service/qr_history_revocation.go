@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"gorm.io/gorm"
 )
 
 type deferredHistoryRevocation struct {
@@ -69,11 +70,10 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut) (boo
 func persistHistoryRevocation(ctx context.Context, repo instance_repository.InstanceRepository, job deferredHistoryRevocation, instanceTimeout time.Duration) (current, durable bool, err error) {
 	var authErr error
 	if job.queue != nil {
-		save, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+		save, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+2*historyDatabaseTimeout)
 		// Start with the auth transaction so a stalled instance connection
-		// cannot delay recording the exact proof. The delay gives
-		// the live callback the first chance to publish the offline transition.
-		authErr = job.queue.RecordRevocation(save, job.ClientName, 15*time.Second)
+		// cannot delay recording the exact proof.
+		authErr = job.queue.RecordRevocation(save, job.ClientName)
 		cancel()
 		durable = authErr == nil
 		if durable {
@@ -89,13 +89,24 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 	current, err = repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
 	cancel()
 	if err == nil {
-		return current, true, nil
+		// The pending record owns notification when auth confirmed it.
+		return current && !durable, true, nil
 	}
-	if durable && errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
+	if job.queue != nil && errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
+		if !durable {
+			// Keep the exact legacy cleanup during a staggered migration.
+			// The durable confirmation still needs to be retried.
+			purge, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+			purgeErr := job.queue.PurgeRevoked(purge)
+			cancel()
+			if purgeErr != nil {
+				return false, false, errors.Join(err, authErr, purgeErr)
+			}
+		}
 		status, finish := context.WithTimeout(ctx, historyDatabaseTimeout)
 		defer finish()
 		current, statusErr := repo.MarkQRHistoryRevocationOffline(status, job.QRHistoryRevocation, reason)
-		return current, true, errors.Join(err, statusErr)
+		return current && !durable, durable, errors.Join(err, authErr, statusErr)
 	}
 	return false, durable, errors.Join(err, authErr)
 }
@@ -108,7 +119,7 @@ func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) 
 		pending := value.(deferredHistoryRevocation)
 		current, durable, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending, historyDatabaseTimeout)
 		if current {
-			w.notifyRecoveredHistoryLogout(ctx, pending.QRHistoryRevocation)
+			_ = w.notifyRecoveredHistoryLogout(ctx, pending.QRHistoryRevocation)
 		}
 		if durable {
 			w.deferredHistoryRevocations.Delete(key)
@@ -164,20 +175,20 @@ func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, aut
 	}
 	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
-	current, err := w.instanceRepository.RecordQRHistoryRevocation(save, revocation, reason)
+	_, err = w.instanceRepository.RecordQRHistoryRevocation(save, revocation, reason)
 	cancel()
 	if errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 		status, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 		var statusErr error
-		current, statusErr = w.instanceRepository.MarkQRHistoryRevocationOffline(status, revocation, reason)
+		_, statusErr = w.instanceRepository.MarkQRHistoryRevocationOffline(status, revocation, reason)
 		cancel()
 		err = errors.Join(err, statusErr)
 	}
-	if current {
-		w.notifyRecoveredHistoryLogout(ctx, revocation)
-	}
 	if err != nil {
 		return errors.Join(err, purgeErr)
+	}
+	if err := w.notifyRecoveredHistoryLogout(ctx, revocation); err != nil {
+		return err
 	}
 	// The instance ledger now owns any remaining cleanup.
 	ack, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
@@ -211,16 +222,22 @@ func (w *whatsmeowService) resumeQRHistoryRevocation(ctx context.Context, device
 	return w.instanceRepository.CompleteQRHistoryRevocation(save, job)
 }
 
-func (w *whatsmeowService) notifyRecoveredHistoryLogout(ctx context.Context, job instance_model.QRHistoryRevocation) {
+func (w *whatsmeowService) notifyRecoveredHistoryLogout(ctx context.Context, job instance_model.QRHistoryRevocation) error {
 	read, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
-	defer cancel()
 	instance, err := w.instanceRepository.GetInstanceByIDContext(read, job.InstanceID.String())
-	if err != nil || instance == nil || instance.Connected || instance.PendingPairingJID != nil ||
+	cancel()
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if instance == nil || instance.Connected || instance.PendingPairingJID != nil ||
 		instance.ClientName != job.ClientName || instance.Jid != job.JID || instance.DisconnectReason != historyRevocationReason.String() ||
 		instance.QRAuthStoreID == nil || *instance.QRAuthStoreID != job.AuthStoreID ||
 		instance.QRAuthGeneration == nil || *instance.QRAuthGeneration != job.AuthGeneration ||
 		instance.QRCredentialFingerprint == nil || *instance.QRCredentialFingerprint != job.CredentialFingerprint {
-		return
+		return nil
 	}
 	if w.userInfoCache != nil {
 		w.userInfoCache.Delete(instance.Token)
@@ -231,10 +248,11 @@ func (w *whatsmeowService) notifyRecoveredHistoryLogout(ctx context.Context, job
 		"data": map[string]any{"Reason": historyRevocationReason, "reason": historyRevocationReason.String()},
 	})
 	if err != nil {
-		return
+		return err
 	}
-	go w.CallWebhook(instance, instance.Id+".loggedout", payload)
+	w.CallWebhook(instance, instance.Id+".loggedout", payload)
 	if w.config.AmqpGlobalEnabled || w.config.NatsGlobalEnabled {
-		go w.SendToGlobalQueues(event, payload, instance.Id)
+		w.SendToGlobalQueues(event, payload, instance.Id)
 	}
+	return nil
 }

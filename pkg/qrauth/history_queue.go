@@ -371,14 +371,18 @@ func (q *HistoryQueue) Complete(ctx context.Context, job *HistoryJob) error {
 
 func (q *HistoryQueue) CheckClaim(ctx context.Context, job *HistoryJob) error {
 	return q.withCredential(ctx, func(tx context.Context) error {
-		var valid bool
-		err := q.devices.db.QueryRow(tx, "SELECT EXISTS (SELECT 1 FROM qr_auth_history_notifications WHERE "+
-			historyJobSQL+" AND claim_id = $7 AND retry_at > $8)", q.args(job.MessageID, job.claimID, time.Now().UnixMilli())...).Scan(&valid)
-		if err == nil && !valid {
-			return ErrHistoryClaim
-		}
-		return err
+		return q.checkClaim(tx, job)
 	})
+}
+
+func (q *HistoryQueue) checkClaim(ctx context.Context, job *HistoryJob) error {
+	var valid bool
+	err := q.devices.db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM qr_auth_history_notifications WHERE "+
+		historyJobSQL+" AND claim_id = $7 AND retry_at > $8)", q.args(job.MessageID, job.claimID, time.Now().UnixMilli())...).Scan(&valid)
+	if err == nil && !valid {
+		return ErrHistoryClaim
+	}
+	return err
 }
 
 func (q *HistoryQueue) Retry(ctx context.Context, job *HistoryJob, at time.Time) error {

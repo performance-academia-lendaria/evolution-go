@@ -266,7 +266,12 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 			if !publishAllowed {
 				return ErrQRPairingPending
 			}
-			if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, withCurrentRoute, save); err != nil {
+			send := func(ctx context.Context, use func(context.Context) error) error {
+				return withCurrentRoute(ctx, func(ctx context.Context) error {
+					return session.history.WithPublication(ctx, job, use)
+				})
+			}
+			if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, send, save); err != nil {
 				return err
 			}
 		}

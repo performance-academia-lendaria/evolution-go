@@ -104,7 +104,7 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 	if logout, ok := event.(*events.LoggedOut); ok && logout.Reason == events.ConnectFailureLoggedOut {
 		current, err := mycli.recordRevokedReceiptHistory(logout)
 		if err != nil {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not durably record the history revocation", mycli.userID)
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] QR history revocation needs reconciliation", mycli.userID)
 		}
 		if current && run.ctx.Err() == nil {
 			mycli.handleEvent(event, "")

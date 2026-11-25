@@ -98,23 +98,29 @@ func (q *HistoryQueue) checkNotRevoked(ctx context.Context, required bool) error
 
 // RecordRevocation persists the fence independently of cleanup. A failed
 // purge must not undo the proof needed to retry it after a restart.
-func (q *HistoryQueue) RecordRevocation(ctx context.Context, owner string, retryAfter time.Duration) error {
+func (q *HistoryQueue) RecordRevocation(ctx context.Context, owner string) error {
 	now := time.Now()
 	return q.devices.retryAuthWrite(ctx, func() error {
-		return q.withProofStore(ctx, func(tx context.Context) error {
-			s := q.devices
-			present, err := s.historyRevocationTablePresent(tx)
-			if err != nil {
-				return err
-			}
-			if !present {
-				return ErrPairingProof
-			}
-			_, err = s.db.Exec(tx, "INSERT INTO "+s.historyRevocationTable()+" ("+authRevocationKey+", client_name, confirmed_at, retry_at)"+
-				" VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT ("+authRevocationKey+") DO NOTHING",
-				q.args(owner, now.UnixMilli(), now.Add(retryAfter).UnixMilli())...)
-			return err
+		return q.withHistoryDeliveryLock(ctx, func(fence context.Context) error {
+			return q.recordRevocation(fence, owner, now)
 		})
+	})
+}
+
+func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, now time.Time) error {
+	return q.withProofStore(ctx, func(tx context.Context) error {
+		s := q.devices
+		present, err := s.historyRevocationTablePresent(tx)
+		if err != nil {
+			return err
+		}
+		if !present {
+			return ErrPairingProof
+		}
+		_, err = s.db.Exec(tx, "INSERT INTO "+s.historyRevocationTable()+" ("+authRevocationKey+", client_name, confirmed_at, retry_at)"+
+			" VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT ("+authRevocationKey+") DO NOTHING",
+			q.args(owner, now.UnixMilli(), now.UnixMilli())...)
+		return err
 	})
 }
 
