@@ -630,6 +630,9 @@ func TestQRHistoryTransportContinuesWhilePublicationWaits(t *testing.T) {
 	if err != nil || job == nil || release != nil || job.MessageID != transport.MessageID {
 		t.Fatalf("history without a destination waited for a publication slot: %v", err)
 	}
+	if job.Payload != nil {
+		t.Fatal("history without a destination loaded the cached payload")
+	}
 
 	repository.instance.Webhook = "http://%"
 	if err := client.processReceiptHistory(ctx, client.WAClient, job, false); !errors.Is(err, ErrQRPairingPending) {

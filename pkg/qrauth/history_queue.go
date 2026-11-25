@@ -191,15 +191,15 @@ func (q *HistoryQueue) enqueue(ctx context.Context, messageID string, payload []
 // Claim releases the database transaction before any media or publisher I/O.
 // The stored retry time also acts as the claim deadline after process death.
 func (q *HistoryQueue) Claim(ctx context.Context, now time.Time, lease time.Duration) (*HistoryJob, time.Time, error) {
-	return q.claim(ctx, now, lease, "")
+	return q.claim(ctx, now, lease, "", true)
 }
 
 func (q *HistoryQueue) ClaimTransport(ctx context.Context, now time.Time, lease time.Duration) (*HistoryJob, time.Time, error) {
-	return q.claim(ctx, now, lease, " AND state IN ('pending', 'receipt_pending')")
+	return q.claim(ctx, now, lease, " AND state IN ('pending', 'receipt_pending')", true)
 }
 
-func (q *HistoryQueue) ClaimReady(ctx context.Context, now time.Time, lease time.Duration) (*HistoryJob, time.Time, error) {
-	return q.claim(ctx, now, lease, " AND state = 'ready'")
+func (q *HistoryQueue) ClaimReady(ctx context.Context, now time.Time, lease time.Duration, loadPayload bool) (*HistoryJob, time.Time, error) {
+	return q.claim(ctx, now, lease, " AND state = 'ready'", loadPayload)
 }
 
 // ReadyAt reads metadata only. The publisher waits for capacity before it
@@ -219,7 +219,11 @@ func (q *HistoryQueue) ReadyAt(ctx context.Context) (time.Time, error) {
 	return time.UnixMilli(retryAt.Int64), nil
 }
 
-func (q *HistoryQueue) claim(ctx context.Context, now time.Time, lease time.Duration, filter string) (job *HistoryJob, due time.Time, err error) {
+func (q *HistoryQueue) claim(ctx context.Context, now time.Time, lease time.Duration, filter string, loadPayload bool) (job *HistoryJob, due time.Time, err error) {
+	payloadColumn := "payload"
+	if !loadPayload {
+		payloadColumn = "NULL"
+	}
 	err = q.devices.retryAuthWrite(ctx, func() error {
 		job, due = nil, time.Time{}
 		return q.withCredential(ctx, func(tx context.Context) error {
@@ -240,7 +244,7 @@ func (q *HistoryQueue) claim(ctx context.Context, now time.Time, lease time.Dura
 			}
 			item.claimID = uuid.New()
 			err = db.QueryRow(tx, `UPDATE qr_auth_history_notifications SET claim_id = $7, retry_at = $8 WHERE `+
-				historyJobSQL+activeHistorySQL+filter+` AND retry_at <= $9 RETURNING payload, failures, state, confirmed_destinations`,
+				historyJobSQL+activeHistorySQL+filter+` AND retry_at <= $9 RETURNING `+payloadColumn+`, failures, state, confirmed_destinations`,
 				q.args(item.MessageID, item.claimID, now.Add(lease).UnixMilli(), now.UnixMilli())...).
 				Scan(&item.Payload, &item.Failures, &item.State, &item.ConfirmedDestinations)
 			if err == nil {

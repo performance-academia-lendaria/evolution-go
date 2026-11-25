@@ -177,7 +177,7 @@ func (mycli *MyClient) claimHistoryPublication(ctx context.Context) (*qrauth.His
 		}
 	}
 	read, cancel = context.WithTimeout(ctx, historyDatabaseTimeout)
-	job, due, err := session.history.ClaimReady(read, time.Now(), historyClaimTimeout)
+	job, due, err := session.history.ClaimReady(read, time.Now(), historyClaimTimeout, release != nil)
 	cancel()
 	if job == nil || err != nil {
 		if release != nil {
