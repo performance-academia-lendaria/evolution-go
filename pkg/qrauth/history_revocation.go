@@ -138,16 +138,37 @@ func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, onCon
 	var metadataSaved bool
 	err := q.devices.retryAuthWrite(ctx, func() error {
 		return q.withHistoryDeliveryLock(ctx, func(fence context.Context) error {
-			var err error
-			metadataSaved, err = q.writeRevocation(fence, owner, onConnect, now, handled)
-			return err
+			s := q.devices
+			if s.db.Dialect == dbutil.Postgres {
+				if _, err := s.db.Exec(fence, "SAVEPOINT qr_revocation_metadata"); err != nil {
+					return err
+				}
+			}
+			withMetadata, err := q.writeRevocation(fence, owner, onConnect, now, handled, true)
+			metadataSaved = withMetadata && err == nil
+			if err == nil || !withMetadata || q.devices.isRetryableAuthWrite(err) || fence.Err() != nil {
+				return err
+			}
+			// Keep the credential fence durable even when the extra
+			// notification fields were rejected. In PostgreSQL the lock
+			// owns the transaction. SQLite keeps its file lock across writes.
+			if s.db.Dialect == dbutil.Postgres {
+				if _, undoErr := s.db.Exec(fence, "ROLLBACK TO SAVEPOINT qr_revocation_metadata"); undoErr != nil {
+					return errors.Join(err, undoErr)
+				}
+			}
+			_, proofErr := q.writeRevocation(fence, owner, onConnect, now, handled, false)
+			if proofErr != nil {
+				return errors.Join(err, proofErr)
+			}
+			return nil
 		})
 	})
 	return err == nil && metadataSaved, err
 }
 
-func (q *HistoryQueue) writeRevocation(ctx context.Context, owner string, onConnect *bool, now time.Time, handled bool) (bool, error) {
-	var metadataSaved bool
+func (q *HistoryQueue) writeRevocation(ctx context.Context, owner string, onConnect *bool, now time.Time, handled, tryMetadata bool) (bool, error) {
+	var withMetadata bool
 	err := q.withProofStore(ctx, func(tx context.Context) error {
 		s := q.devices
 		present, err := s.historyRevocationTablePresent(tx)
@@ -157,16 +178,18 @@ func (q *HistoryQueue) writeRevocation(ctx context.Context, owner string, onConn
 		if !present {
 			return ErrPairingProof
 		}
-		available, err := s.authLogoutStatePresent(tx)
-		if err != nil {
-			return err
+		if tryMetadata {
+			withMetadata, err = s.authLogoutStatePresent(tx)
+			if err != nil {
+				return err
+			}
 		}
 		table := s.historyRevocationTable()
 		columns := authRevocationKey + ", client_name, confirmed_at, retry_at"
 		values := "$1, $2, $3, $4, $5, $6, $7, $8"
 		args := q.args(owner, now.UnixMilli(), now.UnixMilli())
 		conflict := "DO NOTHING"
-		if available {
+		if withMetadata {
 			columns += ", on_connect"
 			values += ", $9"
 			args = append(args, onConnect)
@@ -178,10 +201,9 @@ func (q *HistoryQueue) writeRevocation(ctx context.Context, owner string, onConn
 			conflict = "DO NOTHING"
 		}
 		_, err = s.db.Exec(tx, "INSERT INTO "+table+" ("+columns+") VALUES ("+values+") ON CONFLICT ("+authRevocationKey+") "+conflict, args...)
-		metadataSaved = available && err == nil
 		return err
 	})
-	return err == nil && metadataSaved, err
+	return withMetadata, err
 }
 
 func (s *DeviceStore) ClaimHistoryRevocation(ctx context.Context, owner string, lease time.Duration) (job *HistoryRevocation, err error) {

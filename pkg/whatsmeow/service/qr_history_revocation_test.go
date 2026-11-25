@@ -915,3 +915,56 @@ func killAfterQRHistoryRevocation(t *testing.T, schema string, id uuid.UUID, ext
 	_ = cmd.Wait()
 	t.Fatalf("the revocation process exited before its durable write: %s", diagnostics)
 }
+
+func TestQRHistoryRevocationPersistsWithoutAuthMetadata(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			ctx := t.Context()
+			schema := "revocation_metadata_" + uuid.NewString()[:8]
+			raw, devices, _ := openReceiptFixtureStore(t, dialect, t.TempDir(), schema, true)
+			if err := qrauth.Migrate(ctx, raw, dialect); err != nil {
+				t.Fatal(err)
+			}
+			identity := qrauth.Identity{StoreID: uuid.New(), Generation: uuid.New()}
+			if _, err := raw.ExecContext(ctx, "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", identity.StoreID, identity.Generation); err != nil {
+				t.Fatal(err)
+			}
+			var fixtures []string
+			if dialect == "postgres" {
+				fixtures = []string{
+					`CREATE FUNCTION reject_auth_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+						IF NEW.on_connect IS NOT NULL THEN RAISE EXCEPTION 'fixture metadata rejected'; END IF;
+						RETURN NEW;
+					END $$`,
+					`CREATE TRIGGER reject_auth_notice BEFORE INSERT OR UPDATE ON qr_auth_history_revocation_outbox
+						FOR EACH ROW EXECUTE FUNCTION reject_auth_notice()`,
+				}
+			} else {
+				fixtures = []string{
+					`CREATE TRIGGER reject_auth_notice BEFORE INSERT ON qr_auth_history_revocation_outbox
+						WHEN NEW.on_connect IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fixture metadata rejected'); END`,
+				}
+			}
+			for _, statement := range fixtures {
+				if _, err := raw.ExecContext(ctx, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			jid, err := types.ParseJID(historyFixtureJID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := uuid.New()
+			proof := qrauth.PairingAttempt{Identity: identity, JID: jid, Fingerprint: strings.Repeat("a", 64)}
+			onConnect := true
+			saved, err := devices.HistoryQueue(id, proof).RecordRevocation(ctx, receiptTestOwner, &onConnect)
+			if err != nil || saved {
+				t.Fatalf("expected the proof to commit without its rejected metadata, saved=%t: %v", saved, err)
+			}
+			job, err := devices.ClaimHistoryRevocation(ctx, receiptTestOwner, time.Minute)
+			if err != nil || job == nil || job.InstanceID != id || job.Proof != proof || job.OnConnect != nil {
+				t.Fatalf("a new worker could not claim the exact persisted proof: %+v, %v", job, err)
+			}
+		})
+	}
+}
