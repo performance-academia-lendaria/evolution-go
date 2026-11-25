@@ -23,7 +23,7 @@ func TestLogoutPublishesToCoreServerWithoutHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkLogoutCorePublish(t, listener, "nats://"+listener.Addr().String())
+	checkLogoutCorePublish(t, listener, &natsProducer{url: "nats://" + listener.Addr().String()})
 }
 
 func TestLogoutUsesDefaultCoreServer(t *testing.T) {
@@ -35,7 +35,7 @@ func TestLogoutUsesDefaultCoreServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkLogoutCorePublish(t, listener, "")
+	checkLogoutCorePublish(t, listener, &natsProducer{})
 }
 
 func TestLogoutUsesTheConnectedPeerAfterFailover(t *testing.T) {
@@ -107,7 +107,49 @@ func TestLogoutUsesTheConnectedPeerAfterFailover(t *testing.T) {
 	}
 }
 
-func checkLogoutCorePublish(t *testing.T, listener net.Listener, producerURL string) {
+func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
+	peer, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	go func() {
+		legacy, err := peer.Accept()
+		if err != nil {
+			return
+		}
+		defer legacy.Close()
+		_ = legacy.SetDeadline(time.Now().Add(4 * time.Second))
+		_, _ = io.WriteString(legacy, "INFO {\"server_id\":\"legacy-peer\",\"version\":\"2.11.0\",\"proto\":1,\"max_payload\":1048576}\r\n")
+		lines := bufio.NewScanner(legacy)
+		for lines.Scan() {
+			if lines.Text() == "PING" {
+				_, _ = io.WriteString(legacy, "PONG\r\n")
+				break
+			}
+		}
+		stalled, err := peer.Accept()
+		if err != nil {
+			return
+		}
+		defer stalled.Close()
+		// This new socket stalls before the INFO handshake.
+		_ = stalled.SetDeadline(time.Now().Add(4 * time.Second))
+		_, _ = io.Copy(io.Discard, stalled)
+	}()
+	legacy, err := nats.Connect("nats://" + peer.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	configured, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLogoutCorePublish(t, configured, &natsProducer{url: "nats://" + configured.Addr().String(), conn: legacy})
+}
+
+func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsProducer) {
 	t.Helper()
 	defer listener.Close()
 	published := make(chan bool, 1)
@@ -134,7 +176,6 @@ func checkLogoutCorePublish(t *testing.T, listener net.Listener, producerURL str
 	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	producer := &natsProducer{url: producerURL}
 	if err := producer.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "event"); err != nil {
 		t.Fatal(err)
 	}

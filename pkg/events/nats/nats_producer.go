@@ -117,19 +117,27 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, p
 	// nats.Connect supplies the ordinary Core default for an empty URL.
 	dialer := &historyNATSDialer{ctx: ctx}
 	defer dialer.close()
-	options := []nats.Option{nats.NoReconnect(), nats.ReconnectBufSize(0), nats.SkipHostLookup(),
-		nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(dialer)}
+	options := []nats.Option{nats.NoReconnect(), nats.ReconnectBufSize(0), nats.SkipHostLookup()}
 	var conn *nats.Conn
 	var err error
-	if peer != "" {
-		peerOptions := options
+	if peerBudget := time.Until(deadline) / 2; peer != "" && peerBudget > 0 {
+		connectCtx, cancelConnect := context.WithTimeout(ctx, peerBudget)
+		peerDialer := &historyNATSDialer{ctx: ctx, connectCtx: connectCtx}
+		defer peerDialer.close()
+		peerOptions := append(options, nats.Timeout(peerBudget), nats.SetCustomDialer(peerDialer))
 		if peerTLS != nil {
 			peerOptions = append(peerOptions, nats.Secure(peerTLS))
 		}
 		conn, err = nats.Connect(peer, peerOptions...)
+		peerDialer.endConnect()
+		if conn != nil && connectCtx.Err() != nil {
+			conn.Close()
+			conn = nil
+		}
+		cancelConnect()
 	}
 	if conn == nil && ctx.Err() == nil {
-		conn, err = nats.Connect(p.url, options...)
+		conn, err = nats.Connect(p.url, append(options, nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(dialer))...)
 	}
 	if err := ctx.Err(); err != nil && conn == nil {
 		return err
@@ -145,22 +153,37 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer string, p
 }
 
 type historyNATSDialer struct {
-	ctx     context.Context
-	cleanup []func()
+	ctx         context.Context
+	connectCtx  context.Context
+	connectStop []func() bool
+	cleanup     []func()
 }
 
 func (d *historyNATSDialer) Dial(network, address string) (net.Conn, error) {
+	ctx := d.ctx
+	if d.connectCtx != nil {
+		ctx = d.connectCtx
+	}
 	dialer := net.Dialer{}
-	conn, err := dialer.DialContext(d.ctx, network, address)
+	conn, err := dialer.DialContext(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
 	stop := context.AfterFunc(d.ctx, func() { _ = conn.Close() })
+	if d.connectCtx != nil {
+		d.connectStop = append(d.connectStop, context.AfterFunc(d.connectCtx, func() { _ = conn.Close() }))
+	}
 	d.cleanup = append(d.cleanup, func() {
 		stop()
 		_ = conn.Close()
 	})
 	return conn, nil
+}
+
+func (d *historyNATSDialer) endConnect() {
+	for _, stop := range d.connectStop {
+		stop()
+	}
 }
 
 func (d *historyNATSDialer) close() {
