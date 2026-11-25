@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 
@@ -101,8 +102,7 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 		device == nil || device.GetJID() != attempt.JID || Fingerprint(device) != attempt.Fingerprint {
 		return ErrPairingProof
 	}
-	var firstWrite bool
-	err := s.writeAttempt(ctx, attempt, "reserved", func(txCtx context.Context, status string) error {
+	err := s.writeAttempt(ctx, attempt, false, func(txCtx context.Context, status string) error {
 		if status == "committed" {
 			_, err := s.matchingDevice(txCtx, attempt)
 			return err
@@ -113,7 +113,6 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 		if err := s.requireMissingDevice(txCtx, attempt.JID); err != nil {
 			return err
 		}
-		firstWrite = true
 		if err := s.Container.PutDevice(txCtx, device); err != nil {
 			return err
 		}
@@ -122,17 +121,28 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 		}
 		return s.updateReceipt(txCtx, attempt, "committed")
 	})
-	if err != nil && firstWrite && !errors.Is(err, dbutil.ErrTxnCommit) {
+	if err != nil && !errors.Is(err, ErrPairingProof) && !errors.Is(err, dbutil.ErrTxnCommit) {
 		// DoTxn only sends COMMIT when the transaction body succeeds.
 		return errors.Join(ErrPairingRolledBack, err)
 	}
 	return err
 }
 
+// ReservePairing confirms the auth-side reservation before the instance can
+// enter its writing phase. A missing receipt after that phase stays uncertain.
+func (s *DeviceStore) ReservePairing(ctx context.Context, attempt PairingAttempt) error {
+	return s.writeAttempt(ctx, attempt, true, func(txCtx context.Context, status string) error {
+		if status != "reserved" {
+			return ErrPairingProof
+		}
+		return s.requireMissingDevice(txCtx, attempt.JID)
+	})
+}
+
 // AbandonPairing records the outcome of a known rollback before the instance
 // can release its checkpoint. An old writer observes the durable tombstone.
 func (s *DeviceStore) AbandonPairing(ctx context.Context, attempt PairingAttempt) error {
-	return s.writeAttempt(ctx, attempt, "abandoned", func(txCtx context.Context, status string) error {
+	return s.writeAttempt(ctx, attempt, false, func(txCtx context.Context, status string) error {
 		if status != "reserved" && status != "abandoned" {
 			return ErrPairingProof
 		}
@@ -146,12 +156,8 @@ func (s *DeviceStore) AbandonPairing(ctx context.Context, attempt PairingAttempt
 	})
 }
 
-func (s *DeviceStore) writeAttempt(ctx context.Context, attempt PairingAttempt, initialStatus string, process func(context.Context, string) error) error {
-	var options *dbutil.TxnOptions
-	if s.db.Dialect == dbutil.Postgres {
-		options = &dbutil.TxnOptions{Isolation: sql.LevelReadCommitted}
-	}
-	return s.db.DoTxn(ctx, options, func(txCtx context.Context) error {
+func (s *DeviceStore) writeAttempt(ctx context.Context, attempt PairingAttempt, reserve bool, process func(context.Context, string) error) error {
+	return s.doPairingWriteTxn(ctx, func(txCtx context.Context) error {
 		if s.db.Dialect == dbutil.Postgres {
 			// Serialize first saves for a companion, including across processes.
 			if _, err := s.db.Exec(txCtx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 1852031))", attempt.JID.String()); err != nil {
@@ -161,14 +167,20 @@ func (s *DeviceStore) writeAttempt(ctx context.Context, attempt PairingAttempt, 
 				return err
 			}
 		}
-		// SQLite acquires its write lock before taking a read snapshot.
-		if _, err := s.db.Exec(txCtx, `INSERT INTO qr_auth_pairing_attempts
-			(attempt_id, generation, jid, credential_fingerprint, status)
-			SELECT $1, generation, $3, $4, $6 FROM qr_auth_store_identity
-			WHERE singleton = 1 AND store_id = $5 AND generation = $2
-			ON CONFLICT (attempt_id) DO NOTHING`,
-			attempt.ID, attempt.Generation, attempt.JID.String(), attempt.Fingerprint, attempt.StoreID, initialStatus); err != nil {
-			return err
+		if reserve {
+			if _, err := s.db.Exec(txCtx, `INSERT INTO qr_auth_pairing_attempts
+				(attempt_id, generation, jid, credential_fingerprint, status)
+				SELECT $1, generation, $3, $4, 'reserved' FROM qr_auth_store_identity
+				WHERE singleton = 1 AND store_id = $5 AND generation = $2
+				ON CONFLICT (attempt_id) DO NOTHING`,
+				attempt.ID, attempt.Generation, attempt.JID.String(), attempt.Fingerprint, attempt.StoreID); err != nil {
+				return err
+			}
+		} else if s.db.Dialect == dbutil.SQLite {
+			// Take the SQLite writer lock before reading the store generation.
+			if _, err := s.db.Exec(txCtx, "UPDATE qr_auth_pairing_attempts SET status = status WHERE attempt_id = $1", attempt.ID); err != nil {
+				return err
+			}
 		}
 		if s.db.Dialect == dbutil.SQLite {
 			if err := s.verifyIdentity(txCtx, attempt.Identity); err != nil {
@@ -181,6 +193,26 @@ func (s *DeviceStore) writeAttempt(ctx context.Context, attempt PairingAttempt, 
 		}
 		return process(txCtx, status)
 	})
+}
+
+func (s *DeviceStore) doPairingWriteTxn(ctx context.Context, work func(context.Context) error) error {
+	if s.db.Dialect == dbutil.Postgres {
+		return s.db.DoTxn(ctx, &dbutil.TxnOptions{Isolation: sql.LevelReadCommitted}, work)
+	}
+	conn, err := s.db.AcquireConn(ctx)
+	if err != nil {
+		return err
+	}
+	// dbutil wraps the pinned *sql.Conn in LoggingExecable.
+	rawConn := conn.(*dbutil.LoggingExecable).UnderlyingExecable.(*sql.Conn)
+	defer rawConn.Close()
+	err = s.db.DoTxn(ctx, &dbutil.TxnOptions{Conn: conn}, work)
+	if errors.Is(err, dbutil.ErrTxnCommit) {
+		// SQLite can leave the transaction open on a failed COMMIT. Discard
+		// this connection so database/sql cannot pool its uncommitted rows.
+		_ = rawConn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+	return err
 }
 
 func (s *DeviceStore) requireMissingDevice(ctx context.Context, jid types.JID) error {

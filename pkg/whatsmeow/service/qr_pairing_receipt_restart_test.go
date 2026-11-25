@@ -219,6 +219,13 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if err := repo.UpdateLoggedOut(id, jid, "fixture"); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
 		t.Fatalf("legacy logout changed the protected credential: %v", err)
 	}
+	alias := uuid.NewString()
+	if _, err := repo.Create(instance_model.Instance{Id: alias, Name: alias, Token: alias, ClientName: receiptTestOwner}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateJid(alias, jid); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
+		t.Fatalf("legacy assignment reused a JID with promoted proof: %v", err)
+	}
 	client := &whatsmeow.Client{Store: recovered}
 	service.clientPointer = runtime_registry.NewMap(map[string]*whatsmeow.Client{id: client})
 	if err := service.withLegacyQRLogout(ctx, id, client, func(context.Context) error {
@@ -229,20 +236,27 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	}
 	t.Log("interrupted after the SDK commit, verified generation, reopened the same device, and preserved the promoted proof")
 	if driver == "sqlite" {
-		checkReceiptRollbackReleasesPairing(t, ctx, raw, devices, repo, identity, dir)
+		t.Run("reservation failed before SDK write", func(t *testing.T) {
+			checkReceiptFailureReleasesPairing(t, ctx, raw, devices, repo, identity, dir, `BEFORE INSERT ON qr_auth_pairing_attempts
+				BEGIN SELECT RAISE(FAIL, 'fixture prohibits the reservation'); END`, false)
+		})
+		t.Run("credential rollback", func(t *testing.T) {
+			checkReceiptFailureReleasesPairing(t, ctx, raw, devices, repo, identity, dir, `BEFORE UPDATE ON qr_auth_pairing_attempts
+				WHEN NEW.status = 'committed' BEGIN SELECT RAISE(FAIL, 'fixture prohibits the receipt commit'); END`, true)
+		})
 	}
 }
 
-func checkReceiptRollbackReleasesPairing(t *testing.T, ctx context.Context, raw *sql.DB, devices *qrauth.DeviceStore, repo instance_repository.InstanceRepository, identity qrauth.Identity, dir string) {
+func checkReceiptFailureReleasesPairing(t *testing.T, ctx context.Context, raw *sql.DB, devices *qrauth.DeviceStore, repo instance_repository.InstanceRepository, identity qrauth.Identity, dir, trigger string, expectAbandoned bool) {
 	t.Helper()
 	id := uuid.NewString()
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: receiptTestOwner}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.ExecContext(ctx, `CREATE TRIGGER reject_receipt_commit BEFORE UPDATE ON qr_auth_pairing_attempts
-		WHEN NEW.status = 'committed' BEGIN SELECT RAISE(FAIL, 'fixture prohibits the receipt commit'); END`); err != nil {
+	if _, err := raw.ExecContext(ctx, "CREATE TRIGGER reject_receipt_operation "+trigger); err != nil {
 		t.Fatal(err)
 	}
+	defer raw.ExecContext(ctx, "DROP TRIGGER reject_receipt_operation")
 	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: dir, QRPairingReceipts: true}
 	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
 	jid := types.JID{User: strings.ReplaceAll(id, "-", ""), Device: 44, Server: types.DefaultUserServer}
@@ -257,10 +271,23 @@ func checkReceiptRollbackReleasesPairing(t *testing.T, ctx context.Context, raw 
 		Details: []byte{1}, AccountSignature: make([]byte, 64),
 		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
 	}
-	if err := service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(ctx, device); !errors.Is(err, qrauth.ErrPairingRolledBack) {
-		t.Fatalf("expected the original rollback to be reported to the SDK: %v", err)
+	err := service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(ctx, device)
+	if err == nil || errors.Is(err, qrauth.ErrPairingRolledBack) != expectAbandoned {
+		t.Fatalf("incorrect failure reported to the SDK: %v", err)
 	}
 	instance, err := repo.GetInstanceByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !expectAbandoned {
+		if instance.PendingPairingCheckpoint == nil || instance.PendingPairingCheckpoint.Phase != instance_model.QRPairingReserved {
+			t.Fatal("failed auth reservation published a writing phase")
+		}
+		if recovered, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); recovered != nil || err != nil {
+			t.Fatalf("pre-write reservation was not safely released on restart: %v", err)
+		}
+		instance, err = repo.GetInstanceByID(id)
+	}
 	if err != nil || instance.PendingPairingCheckpoint != nil || instance.PendingPairingJID != nil {
 		t.Fatalf("confirmed rollback left the instance pending: %v", err)
 	}
@@ -268,7 +295,42 @@ func checkReceiptRollbackReleasesPairing(t *testing.T, ctx context.Context, raw 
 	if err := devices.SavePairing(ctx, attempt, device); !errors.Is(err, qrauth.ErrPairingProof) {
 		t.Fatalf("an obsolete writer was not fenced by the abandoned receipt: %v", err)
 	}
-	t.Log("a confirmed rollback released the exact checkpoint and fenced a late writer")
+	if expectAbandoned {
+		t.Log("a confirmed rollback released the exact checkpoint and fenced a late writer")
+	} else {
+		t.Log("a failed auth reservation left no write to reconcile and a late save was refused")
+	}
+}
+
+type stalledLogoutRepository struct {
+	instance_repository.InstanceRepository
+}
+
+func (stalledLogoutRepository) GetInstanceByIDContext(ctx context.Context, _ string) (*instance_model.Instance, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestLegacyQRLogoutReleasesLifecycleAfterReadDeadline(t *testing.T) {
+	id := uuid.NewString()
+	client := &whatsmeow.Client{}
+	service := whatsmeowService{
+		instanceRepository: stalledLogoutRepository{},
+		clientPointer:      runtime_registry.NewMap(map[string]*whatsmeow.Client{id: client}),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := service.withLegacyQRLogout(ctx, id, client, func(context.Context) error {
+		t.Fatal("remote logout ran after the guarded read expired")
+		return nil
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected the repository deadline: %v", err)
+	}
+	nextCtx, nextCancel := context.WithTimeout(t.Context(), time.Second)
+	defer nextCancel()
+	if err := service.WithQRInstanceLifecycle(nextCtx, id, func() error { return nil }); err != nil {
+		t.Fatalf("the next lifecycle operation could not proceed: %v", err)
+	}
 }
 
 func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id string) {

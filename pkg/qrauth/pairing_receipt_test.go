@@ -1,13 +1,77 @@
 package qrauth
 
 import (
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/google/uuid"
+	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/types"
 )
+
+func TestPairingCommitFailureDiscardsSQLiteConnection(t *testing.T) {
+	ctx := t.Context()
+	dsn := "file:" + filepath.Join(t.TempDir(), "rollback-journal.db") + "?_pragma=foreign_keys(1)"
+	raw, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	devices, err := NewDeviceStore(ctx, raw, "sqlite", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, raw, "sqlite"); err != nil {
+		t.Fatal(err)
+	}
+	identity := Identity{StoreID: uuid.New(), Generation: uuid.New()}
+	if _, err := raw.ExecContext(ctx, "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", identity.StoreID, identity.Generation); err != nil {
+		t.Fatal(err)
+	}
+	device := devices.NewDevice()
+	jid := types.JID{User: "15551239999", Device: 47, Server: types.DefaultUserServer}
+	device.ID = &jid
+	device.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details: []byte{1}, AccountSignature: make([]byte, 64),
+		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
+	}
+	attempt := PairingAttempt{ID: uuid.New(), Identity: identity, JID: jid, Fingerprint: Fingerprint(device)}
+	if _, err := raw.ExecContext(ctx, "INSERT INTO qr_auth_pairing_attempts VALUES ($1, $2, $3, $4, 'reserved')",
+		attempt.ID, identity.Generation, jid.String(), attempt.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	read, err := reader.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Rollback()
+	var count int
+	if err := read.QueryRowContext(ctx, "SELECT count(*) FROM whatsmeow_device").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if err := devices.SavePairing(ctx, attempt, device); !errors.Is(err, dbutil.ErrTxnCommit) {
+		t.Fatalf("expected a blocked SQLite COMMIT: %v", err)
+	}
+	if err := read.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := devices.GetDevice(ctx, jid); found != nil || err != nil {
+		t.Fatalf("the pool returned an uncommitted SDK credential: %v", err)
+	}
+	var status string
+	if err := raw.QueryRowContext(ctx, "SELECT status FROM qr_auth_pairing_attempts WHERE attempt_id = $1", attempt.ID).Scan(&status); err != nil || status != "reserved" {
+		t.Fatalf("the pool returned an uncommitted receipt: status=%q, err=%v", status, err)
+	}
+}
 
 func TestPairingReceiptFailureRollsBackSDKCredential(t *testing.T) {
 	ctx := t.Context()
@@ -31,8 +95,11 @@ func TestPairingReceiptFailureRollsBackSDKCredential(t *testing.T) {
 		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
 	}
 	attempt := PairingAttempt{ID: uuid.New(), Identity: identity, JID: jid, Fingerprint: Fingerprint(newDevice)}
+	if err := devices.ReservePairing(ctx, attempt); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := raw.ExecContext(ctx, `CREATE TRIGGER reject_pairing_receipt BEFORE UPDATE ON qr_auth_pairing_attempts
-		BEGIN SELECT RAISE(FAIL, 'fixture prohibits the receipt update'); END`); err != nil {
+		WHEN NEW.status = 'committed' BEGIN SELECT RAISE(FAIL, 'fixture prohibits the receipt update'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if err := devices.SavePairing(ctx, attempt, newDevice); err == nil {
@@ -41,9 +108,9 @@ func TestPairingReceiptFailureRollsBackSDKCredential(t *testing.T) {
 	if device, err := devices.GetDevice(ctx, jid); device != nil || err != nil {
 		t.Fatalf("SDK credential survived rollback: %v", err)
 	}
-	var count int
-	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_pairing_attempts").Scan(&count); err != nil || count != 0 {
-		t.Fatalf("receipt survived rollback: count=%d, err=%v", count, err)
+	var status string
+	if err := raw.QueryRowContext(ctx, "SELECT status FROM qr_auth_pairing_attempts WHERE attempt_id = $1", attempt.ID).Scan(&status); err != nil || status != "reserved" {
+		t.Fatalf("committed receipt survived rollback: status=%q, err=%v", status, err)
 	}
 	if _, err := raw.ExecContext(ctx, "DROP TRIGGER reject_pairing_receipt"); err != nil {
 		t.Fatal(err)

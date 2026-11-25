@@ -58,7 +58,8 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 		defer cancel()
 		stop := context.AfterFunc(run.ctx, cancel)
 		defer stop()
-		if err := w.instanceRepository.BeginQRPairingReceipt(saveCtx, id, owner, pending.jid, checkpoint); err != nil {
+		if err := w.instanceRepository.BeginQRPairingReceipt(saveCtx, id, owner, pending.jid, checkpoint,
+			func(reserveCtx context.Context) error { return devices.ReservePairing(reserveCtx, attempt) }); err != nil {
 			return err
 		}
 		var rejected error

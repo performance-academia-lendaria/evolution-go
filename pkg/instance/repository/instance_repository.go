@@ -33,6 +33,7 @@ type InstanceRepository interface {
 	ReadQRCreate(context.Context, string, string) (*instance_model.Instance, error)
 	Create(instance instance_model.Instance) (*instance_model.Instance, error)
 	GetInstanceByID(instanceId string) (*instance_model.Instance, error)
+	GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error)
 	GetConnectedInstanceByID(instanceId string) (*instance_model.Instance, error)
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
@@ -41,7 +42,7 @@ type InstanceRepository interface {
 	UpdateConnectionSettings(*instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
-	BeginQRPairingReceipt(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint) error
+	BeginQRPairingReceipt(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint, reserve func(context.Context) error) error
 	CheckQRAuthStore(ctx context.Context, storeID, generation uuid.UUID) error
 	WithQRAuthStore(ctx context.Context, storeID, generation uuid.UUID, read func() error) error
 	ReleaseUnwrittenQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
@@ -128,13 +129,17 @@ func (i *instanceRepository) GetInstanceByName(name string) (*instance_model.Ins
 }
 
 func (i *instanceRepository) GetInstanceByID(instanceId string) (*instance_model.Instance, error) {
+	return i.GetInstanceByIDContext(context.Background(), instanceId)
+}
+
+func (i *instanceRepository) GetInstanceByIDContext(ctx context.Context, instanceId string) (*instance_model.Instance, error) {
 	// Valida o formato do UUID
 	if _, err := uuid.Parse(instanceId); err != nil {
 		return nil, fmt.Errorf("invalid UUID format: %v", err)
 	}
 
 	var instance instance_model.Instance
-	err := i.db.Where("id = ?", instanceId).First(&instance).Error
+	err := i.db.WithContext(ctx).Where("id = ?", instanceId).First(&instance).Error
 	if err != nil {
 		return nil, err
 	}

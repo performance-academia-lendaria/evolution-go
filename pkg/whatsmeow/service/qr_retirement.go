@@ -66,16 +66,27 @@ func (w *whatsmeowService) LogoutClient(ctx context.Context, id string, client *
 }
 
 func (w *whatsmeowService) withLegacyQRLogout(ctx context.Context, id string, client *whatsmeow.Client, logout func(context.Context) error) error {
+	// Match the SDK's normal IQ request limit, including the runtime guard.
+	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
 	return w.WithQRInstanceLifecycle(ctx, id, func() error {
 		if client == nil || w.clientPointer.Get(id) != client {
 			return ErrQRPairingPending
 		}
 		if value, found := w.starts.Load(id); found {
 			run := value.(*clientRun)
-			run.pairingGate.Lock()
+			for !run.pairingGate.TryLock() {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
 			defer run.pairingGate.Unlock()
 		}
-		instance, err := w.instanceRepository.GetInstanceByID(id)
+		readCtx, cancelRead := context.WithTimeout(ctx, 2*time.Second)
+		defer cancelRead()
+		instance, err := w.instanceRepository.GetInstanceByIDContext(readCtx, id)
 		if err != nil {
 			return err
 		}

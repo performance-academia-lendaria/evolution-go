@@ -98,7 +98,8 @@ func (i *instanceRepository) withQRDeviceAssignment(ctx context.Context, id, jid
 			if pending {
 				return ErrQRDeviceUnlinkPending
 			}
-			if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE pending_pairing_jid = ? AND id <> ?)", jid, id).
+			if err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM instances WHERE id <> ?
+				AND (pending_pairing_jid = ? OR (jid = ? AND NOT (`+qrInstanceWithoutPromotedProof+`))))`, id, jid, jid).
 				Scan(&pending).Error; err != nil {
 				return err
 			}

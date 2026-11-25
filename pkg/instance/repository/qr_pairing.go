@@ -74,7 +74,7 @@ func checkQRAuthStore(db *gorm.DB, storeID, generation *uuid.UUID) error {
 	return err
 }
 
-func (i *instanceRepository) BeginQRPairingReceipt(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint) error {
+func (i *instanceRepository) BeginQRPairingReceipt(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint, reserve func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	checkpoint.Phase = instance_model.QRPairingWriting
@@ -86,10 +86,15 @@ func (i *instanceRepository) BeginQRPairingReceipt(ctx context.Context, id, owne
 		if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
 			return err
 		}
-		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
+		if err := updateExistingInstance(tx.Model(&instance_model.Instance{}).
 			Where("id = ? AND COALESCE(client_name, '') = ? AND pending_pairing_jid = ?", id, owner, jid).
 			Where("pending_pairing_checkpoint = ?", pairingCheckpoint(checkpoint.AttemptID, instance_model.QRPairingReserved)).
-			Update("pending_pairing_checkpoint", gorm.Expr("?::jsonb", string(value))))
+			Update("pending_pairing_checkpoint", gorm.Expr("?::jsonb", string(value)))); err != nil {
+			return err
+		}
+		// Keep the writing checkpoint invisible until the auth store has
+		// acknowledged the reservation. Before this step there is no SDK write.
+		return reserve(ctx)
 	})
 }
 
