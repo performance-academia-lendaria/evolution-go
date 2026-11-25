@@ -155,6 +155,13 @@ type natsDialResult struct {
 	index int
 }
 
+func (p *natsProducer) useLogoutRoute(ctx context.Context, conn *nats.Conn, use func(*nats.Conn) error) error {
+	if p.conn != nil && !connectedNATSPeer(p.conn).sameRoute(conn) {
+		return errors.New("NATS logout route is not verified by the active connection")
+	}
+	return useNATSConnection(ctx, conn, use)
+}
+
 func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer, use func(*nats.Conn) error) error {
 	deadline, bounded := ctx.Deadline()
 	if !bounded {
@@ -166,10 +173,14 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 	allowConfiguredPlain := make(chan struct{})
 	seeds := natsFallback(p.url, peer, allowConfiguredPlain)
 	if peer.endpoint == "" && len(seeds) == 1 {
-		return withNATSConnection(ctx, seeds[0].url, seeds[0].tls, use)
+		return withNATSConnection(ctx, seeds[0].url, seeds[0].tls, func(conn *nats.Conn) error {
+			return p.useLogoutRoute(ctx, conn, use)
+		})
 	}
 	if len(seeds) == 0 {
-		return withNATSConnection(ctx, peer.endpoint, peer.tls, use)
+		return withNATSConnection(ctx, peer.endpoint, peer.tls, func(conn *nats.Conn) error {
+			return p.useLogoutRoute(ctx, conn, use)
+		})
 	}
 
 	// The active peer has the full deadline. Give the configured endpoints
@@ -189,7 +200,7 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 				stop()
 			}
 		}
-		return useNATSConnection(ctx, winner.conn, use)
+		return p.useLogoutRoute(ctx, winner.conn, use)
 	}
 
 	pending := 0
@@ -200,8 +211,7 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 		}
 	}
 	var launchAt <-chan time.Time
-	peerPending := peer.endpoint != ""
-	if peerPending {
+	if peer.endpoint != "" {
 		cancels[0] = startNATSConnection(ctx, natsEndpoint{url: peer.endpoint, tls: peer.tls}, results, 0)
 		pending++
 		timer := time.NewTimer(min(250*time.Millisecond, time.Until(deadline)/4))
@@ -211,7 +221,6 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 		close(allowConfiguredPlain)
 		launchSeeds()
 	}
-	var readyFallback natsDialResult
 	for pending > 0 {
 		select {
 		case <-launchAt:
@@ -220,25 +229,21 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 		case result := <-results:
 			pending--
 			if result.index == 0 {
-				peerPending = false
 				if result.conn != nil {
 					return publish(result)
 				}
 				close(allowConfiguredPlain)
-				if readyFallback.conn != nil {
-					return publish(readyFallback)
-				}
 				if launchAt != nil {
 					launchAt = nil
 					launchSeeds()
 				}
 			} else if result.conn != nil {
-				if !peerPending || peer.sameRoute(result.conn) {
+				if p.conn == nil || connectedNATSPeer(p.conn).sameRoute(result.conn) {
 					return publish(result)
 				}
-				if readyFallback.conn == nil {
-					readyFallback = result
-				}
+				// A successful connection to another account cannot claim
+				// delivery while the ordinary producer uses a different route.
+				cancels[result.index]()
 			}
 		case <-ctx.Done():
 			return ctx.Err()
@@ -429,6 +434,12 @@ type natsProducer struct {
 	natsGlobalEnabled bool
 	natsGlobalEvents  []string
 	loggerWrapper     *logger_wrapper.LoggerManager
+}
+
+// NewNatsLogoutPublisher uses a bounded connection per publish and does
+// not wait for an ordinary broker connection during recovery startup.
+func NewNatsLogoutPublisher(endpoint string) producer_interfaces.Producer {
+	return &natsProducer{url: endpoint}
 }
 
 func NewNatsProducer(

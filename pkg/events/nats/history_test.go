@@ -260,6 +260,43 @@ func TestLogoutPrefersHealthyPeerAcrossNATSAccounts(t *testing.T) {
 	}
 }
 
+func TestLogoutRejectsAnotherAccountWhenActiveDialFails(t *testing.T) {
+	peer, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	legacy := connectLegacyPeerFixture(t, peer)
+	defer legacy.Close()
+	go func() {
+		replacement, err := peer.Accept()
+		if err == nil {
+			_ = replacement.Close()
+		}
+	}()
+
+	other, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	published := serveLogoutCoreFixture(other)
+	producer := &natsProducer{url: "nats://other-account:fixture@" + other.Addr().String(), conn: legacy}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := producer.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "event"); err == nil {
+		t.Fatal("logout was confirmed through a different account")
+	}
+	if !legacy.IsConnected() {
+		t.Fatal("the fixture did not keep the active account connected")
+	}
+	select {
+	case <-published:
+		t.Fatal("the different account received the logout")
+	default:
+	}
+}
+
 func TestLogoutFallbackFollowsConfiguredTransport(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
