@@ -181,6 +181,9 @@ func (w *whatsmeowService) authorizeReceiptStore(ctx context.Context, devices *q
 	if err := devices.HistoryQueueReady(ctx); err != nil {
 		return qrauth.Identity{}, err
 	}
+	if err := w.instanceRepository.CheckQRHistoryRevocations(ctx); err != nil {
+		return qrauth.Identity{}, err
+	}
 	err = w.instanceRepository.CheckQRAuthStore(ctx, identity.StoreID, identity.Generation)
 	return identity, err
 }

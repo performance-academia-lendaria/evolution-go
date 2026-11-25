@@ -22,6 +22,11 @@ import (
 )
 
 type InstanceRepository interface {
+	CheckQRHistoryRevocations(context.Context) error
+	WithQRActiveHistory(context.Context, *instance_model.Instance, func() error) error
+	RecordQRHistoryRevocation(context.Context, *instance_model.QRHistoryRevocation, string) error
+	ClaimQRHistoryRevocation(context.Context, string) (*instance_model.QRHistoryRevocation, error)
+	CompleteQRHistoryRevocation(context.Context, *instance_model.QRHistoryRevocation) error
 	ClaimQRUnlink(context.Context, string, time.Time) (*instance_model.QRCommand, error)
 	AcknowledgeQRUnlink(context.Context, *instance_model.QRCommand) error
 	CompleteQRUnlink(context.Context, *instance_model.QRCommand) error

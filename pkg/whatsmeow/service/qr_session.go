@@ -100,7 +100,16 @@ func (s *receiptSession) release(ctx context.Context, dispatch func(any)) {
 
 func (mycli *MyClient) handleReceiptEvent(event any) bool {
 	run := mycli.run
-	if run.ctx.Err() != nil {
+	if logout, ok := event.(*events.LoggedOut); ok && logout.Reason == events.ConnectFailureLoggedOut {
+		if err := mycli.recordRevokedReceiptHistory(logout); err != nil {
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not durably record the history revocation", mycli.userID)
+		}
+		if run.ctx.Err() == nil {
+			mycli.handleEvent(event, "")
+		}
+		return true
+	}
+	if run.ctx.Err() != nil || run.receiptSession.historyRevoked.Load() {
 		return false
 	}
 	switch evt := event.(type) {
@@ -115,14 +124,8 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 			}
 		}
 		return true
-	case *events.LoggedOut:
-		if err := mycli.purgeRevokedReceiptHistory(evt); err != nil {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] History cleanup after verified revocation did not finish", mycli.userID)
-		}
-		mycli.handleEvent(event, "")
-		return true
 	case *events.QR, *events.PairError, *events.PairPasskeyRequest, *events.PairPasskeyConfirmation,
-		*events.PairPasskeyError, *events.Disconnected, *events.ConnectFailure,
+		*events.PairPasskeyError, *events.Disconnected, *events.ConnectFailure, *events.LoggedOut,
 		*events.TemporaryBan, *events.StreamReplaced:
 		mycli.handleEvent(event, "")
 		return true

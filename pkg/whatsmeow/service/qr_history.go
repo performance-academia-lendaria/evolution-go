@@ -12,7 +12,6 @@ import (
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
-	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
@@ -85,7 +84,7 @@ func (mycli *MyClient) withHistoryInstance(ctx context.Context, check func() err
 		instance.QRCredentialFingerprint == nil || *instance.QRCredentialFingerprint != proof.Fingerprint {
 		return nil, qrauth.ErrPairingProof
 	}
-	return instance, mycli.instanceRepository.WithQRPromotedDevice(ctx, instance, check)
+	return instance, mycli.instanceRepository.WithQRActiveHistory(ctx, instance, check)
 }
 
 func (mycli *MyClient) runReceiptHistory() {
@@ -225,38 +224,6 @@ func (mycli *MyClient) withReceiptHistoryGate(ctx context.Context, use func(cont
 		return err
 	}
 	return use(ctx)
-}
-
-func (mycli *MyClient) purgeRevokedReceiptHistory(event *events.LoggedOut) error {
-	if event.Reason != events.ConnectFailureLoggedOut {
-		return nil
-	}
-
-	run := mycli.run
-	session := run.receiptSession
-	session.historyRevoked.Store(true)
-	session.mu.Lock()
-	history := session.history
-	session.mu.Unlock()
-	if history == nil {
-		if session.restored == nil {
-			return nil
-		}
-		id, err := uuid.Parse(mycli.userID)
-		if err != nil {
-			return err
-		}
-		history = run.pairingDevices.HistoryQueue(id, *session.restored)
-	}
-	// The SDK has verified revocation, but its guarded deletion intentionally
-	// preserves the credential. Stop using its history and erase only its queue.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), 7*time.Second)
-	defer cancel()
-	if err := lockQRWrite(ctx, &run.writes.mu); err != nil {
-		return err
-	}
-	defer run.writes.mu.Unlock()
-	return history.PurgeRevoked(ctx)
 }
 
 type confirmedWebhook interface {

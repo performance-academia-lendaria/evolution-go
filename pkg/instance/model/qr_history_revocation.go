@@ -1,0 +1,22 @@
+package instance_model
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type QRHistoryRevocation struct {
+	InstanceID            uuid.UUID
+	AuthStoreID           uuid.UUID
+	AuthGeneration        uuid.UUID
+	JID                   string `gorm:"column:jid"`
+	CredentialFingerprint string
+	ClientName            string
+	ConfirmedAt           time.Time `gorm:"default:statement_timestamp()"`
+	RetryAt               time.Time `gorm:"default:statement_timestamp()"`
+	ClaimID               *uuid.UUID
+	CompletedAt           *time.Time
+}
+
+func (QRHistoryRevocation) TableName() string { return "qr_history_revocations" }

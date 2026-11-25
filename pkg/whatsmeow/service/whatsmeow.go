@@ -60,6 +60,7 @@ type WhatsmeowService interface {
 	ConnectOnStartup(clientName string)
 	ResumeQRUnlinks(context.Context, string)
 	ResumeQRPairingRollbacks(context.Context)
+	ResumeQRHistoryRevocations(context.Context)
 	StartInstance(instanceId string) error
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
@@ -2223,9 +2224,12 @@ func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 
 		mycli.Instance.DisconnectReason = evt.Reason.String()
 		mycli.Instance.Connected = false
-		err := mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, false, mycli.Instance.DisconnectReason)
-		if err != nil {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+		// A confirmed receipt revocation saves its cleanup and offline
+		// status together, only for the matching credential.
+		if mycli.run == nil || mycli.run.receiptSession == nil || !mycli.run.receiptSession.historyRevoked.Load() {
+			if err := mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, false, mycli.Instance.DisconnectReason); err != nil {
+				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+			}
 		}
 
 		if postMap["data"] != nil {

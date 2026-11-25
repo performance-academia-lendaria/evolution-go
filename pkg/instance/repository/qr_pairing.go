@@ -68,11 +68,15 @@ func (i *instanceRepository) WithQRAuthStore(ctx context.Context, storeID, gener
 }
 
 func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func() error) error {
-	return i.withQRPromotedDevice(ctx, expected, func(*gorm.DB) error { return read() })
+	return i.withQRPromotedDevice(ctx, expected, false, func(*gorm.DB) error { return read() })
+}
+
+func (i *instanceRepository) WithQRActiveHistory(ctx context.Context, expected *instance_model.Instance, use func() error) error {
+	return i.withQRPromotedDevice(ctx, expected, true, func(*gorm.DB) error { return use() })
 }
 
 func (i *instanceRepository) ConfirmQRRestoredSession(ctx context.Context, expected *instance_model.Instance, verify func() error) error {
-	return i.withQRPromotedDevice(ctx, expected, func(tx *gorm.DB) error {
+	return i.withQRPromotedDevice(ctx, expected, false, func(tx *gorm.DB) error {
 		if err := verify(); err != nil {
 			return err
 		}
@@ -81,7 +85,7 @@ func (i *instanceRepository) ConfirmQRRestoredSession(ctx context.Context, expec
 	})
 }
 
-func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, use func(*gorm.DB) error) error {
+func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, requireHistorySchema bool, use func(*gorm.DB) error) error {
 	return i.withQRDeviceAssignment(ctx, expected.Id, expected.Jid, func(tx *gorm.DB) error {
 		if err := checkQRCompanionUnassigned(tx, expected.Id, expected.Jid); err != nil {
 			return err
@@ -96,6 +100,9 @@ func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected 
 			return err
 		}
 		if err := checkQRAuthStore(tx, current.QRAuthStoreID, current.QRAuthGeneration); err != nil {
+			return err
+		}
+		if err := checkQRHistoryNotRevoked(tx, expected, requireHistorySchema); err != nil {
 			return err
 		}
 		return use(tx)

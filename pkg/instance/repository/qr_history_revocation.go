@@ -1,0 +1,132 @@
+package instance_repository
+
+import (
+	"context"
+	"errors"
+
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+var ErrQRHistoryRevocationSchema = errors.New("QR history revocation store is unavailable")
+var ErrQRHistoryRevoked = errors.New("QR history credential was revoked")
+
+func qrHistoryRevocationTable(db *gorm.DB) (bool, error) {
+	var colocated bool
+	err := db.Raw(`SELECT EXISTS (
+		SELECT 1 FROM pg_catalog.pg_class AS revocation
+		JOIN pg_catalog.pg_class AS instance ON instance.relnamespace = revocation.relnamespace
+		WHERE revocation.oid = pg_catalog.to_regclass('qr_history_revocations')
+		AND instance.oid = pg_catalog.to_regclass('instances'))`).Scan(&colocated).Error
+	return colocated, err
+}
+
+func (i *instanceRepository) CheckQRHistoryRevocations(ctx context.Context) error {
+	db := i.db.WithContext(ctx)
+	available, err := qrHistoryRevocationTable(db)
+	if err != nil {
+		return err
+	}
+	if !available {
+		return ErrQRHistoryRevocationSchema
+	}
+	var allowed bool
+	err = db.Raw(`SELECT pg_catalog.has_table_privilege('qr_history_revocations', 'SELECT')
+		AND pg_catalog.has_table_privilege('qr_history_revocations', 'INSERT')
+		AND pg_catalog.has_table_privilege('qr_history_revocations', 'UPDATE')`).Scan(&allowed).Error
+	if err == nil && !allowed {
+		return ErrQRHistoryRevocationSchema
+	}
+	return err
+}
+
+func qrHistoryScope(db *gorm.DB, job *instance_model.QRHistoryRevocation) *gorm.DB {
+	return db.Where("instance_id = ? AND auth_store_id = ? AND auth_generation = ? AND jid = ? AND credential_fingerprint = ?",
+		job.InstanceID, job.AuthStoreID, job.AuthGeneration, job.JID, job.CredentialFingerprint)
+}
+
+func checkQRHistoryNotRevoked(tx *gorm.DB, instance *instance_model.Instance, required bool) error {
+	available, err := qrHistoryRevocationTable(tx)
+	if err != nil {
+		return err
+	}
+	if !available {
+		if required {
+			return ErrQRHistoryRevocationSchema
+		}
+		return nil
+	}
+	var revoked int64
+	err = tx.Model(&instance_model.QRHistoryRevocation{}).
+		Where("instance_id = ? AND auth_store_id = ? AND auth_generation = ? AND jid = ? AND credential_fingerprint = ?",
+			instance.Id, instance.QRAuthStoreID, instance.QRAuthGeneration, instance.Jid, instance.QRCredentialFingerprint).
+		Count(&revoked).Error
+	if err == nil && revoked != 0 {
+		return ErrQRHistoryRevoked
+	}
+	return err
+}
+
+func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job *instance_model.QRHistoryRevocation, reason string) error {
+	// The socket can report the old credential after the instance's
+	// assignment changed. Retain its exact cleanup without updating the
+	// status of a replacement connection.
+	return i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
+		available, err := qrHistoryRevocationTable(tx)
+		if err != nil {
+			return err
+		}
+		if !available {
+			return ErrQRHistoryRevocationSchema
+		}
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(job).Error; err != nil {
+			return err
+		}
+		return tx.Model(&instance_model.Instance{}).
+			Where("id = ? AND client_name = ? AND jid = ? AND pending_pairing_jid IS NULL", job.InstanceID, job.ClientName, job.JID).
+			Where("qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?",
+				job.AuthStoreID, job.AuthGeneration, job.CredentialFingerprint).
+			Updates(map[string]any{"connected": false, "disconnect_reason": reason}).Error
+	})
+}
+
+func (i *instanceRepository) ClaimQRHistoryRevocation(ctx context.Context, owner string) (*instance_model.QRHistoryRevocation, error) {
+	var job instance_model.QRHistoryRevocation
+	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
+	err := db.Transaction(func(tx *gorm.DB) error {
+		available, err := qrHistoryRevocationTable(tx)
+		if err != nil || !available {
+			return err
+		}
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("client_name = ? AND completed_at IS NULL AND retry_at <= statement_timestamp()", owner).
+			Order("retry_at, instance_id").Take(&job).Error; err != nil {
+			return err
+		}
+		token := uuid.New()
+		job.ClaimID = &token
+		// This also schedules the retry if the worker dies or the auth
+		// store is unavailable. It exceeds the worker's I/O deadline.
+		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job).Updates(map[string]any{
+			"claim_id": token,
+			"retry_at": gorm.Expr("statement_timestamp() + interval '30 seconds'"),
+		}).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && job.ClaimID == nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
+func (i *instanceRepository) CompleteQRHistoryRevocation(ctx context.Context, job *instance_model.QRHistoryRevocation) error {
+	query := qrHistoryScope(i.db.WithContext(ctx).Model(&instance_model.QRHistoryRevocation{}), job).
+		Where("client_name = ? AND claim_id = ? AND completed_at IS NULL", job.ClientName, job.ClaimID)
+	return updateExistingInstance(query.Updates(map[string]any{
+		"completed_at": gorm.Expr("statement_timestamp()"), "claim_id": nil,
+	}))
+}

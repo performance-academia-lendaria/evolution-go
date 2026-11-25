@@ -50,7 +50,7 @@ func (r historyFixtureRepository) GetInstanceByIDContext(context.Context, string
 	return r.instance, nil
 }
 
-func (r historyFixtureRepository) WithQRPromotedDevice(_ context.Context, _ *instance_model.Instance, read func() error) error {
+func (r historyFixtureRepository) WithQRActiveHistory(_ context.Context, _ *instance_model.Instance, read func() error) error {
 	return read()
 }
 
@@ -243,6 +243,17 @@ func testLegacyUnlinkUsesCallerDeadline(t *testing.T, raw *sql.DB, devices *qrau
 	}
 }
 
+func saveHistoryTestDevice(t *testing.T, device *store.Device) {
+	t.Helper()
+	device.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details: []byte{1}, AccountSignature: make([]byte, 64),
+		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
+	}
+	if err := device.Save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 	if dialect := os.Getenv("EVOLUTION_QR_HISTORY_CHILD"); dialect != "" {
 		_, devices, _ := openReceiptFixtureStore(t, dialect, os.Getenv("EVOLUTION_QR_HISTORY_DIR"), os.Getenv("EVOLUTION_QR_HISTORY_SCHEMA"), false)
@@ -290,11 +301,7 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			jid, _ := types.ParseJID(historyFixtureJID)
 			device := devices.NewDevice()
 			device.ID = &jid
-			device.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{1}, AccountSignature: make([]byte, 64),
-				AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
-			if err := device.Save(ctx); err != nil {
-				t.Fatal(err)
-			}
+			saveHistoryTestDevice(t, device)
 			obsolete := devices.NewDevice()
 			obsolete.ID = &jid
 			if err := devices.DeleteDevice(ctx, obsolete); !errors.Is(err, qrauth.ErrPairingProof) {
@@ -482,29 +489,19 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			if !otherInstance.handleReceiptEvent(receiptHistoryMessage(t, "separate-scope")) {
 				t.Fatal("could not stage a separate queue to verify scoped revocation")
 			}
-			if err := client.purgeRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureMainDeviceGone}); err != nil {
+			if err := queue.PurgeRevoked(ctx); err != nil {
 				t.Fatal(err)
 			}
-			var pending int
-			if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1 AND state <> 'complete'", id).Scan(&pending); err != nil || pending != 2 {
-				t.Fatalf("ambiguous logout erased history: pending=%d, err=%v", pending, err)
-			}
-			if err := client.purgeRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); err != nil {
-				t.Fatal(err)
-			}
-			if err := client.purgeRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); err != nil {
+			if err := queue.PurgeRevoked(ctx); err != nil {
 				t.Fatalf("repeated confirmed revocation did not remain idempotent: %v", err)
 			}
+			var pending int
 			if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications").Scan(&pending); err != nil || pending != 1 {
 				t.Fatalf("confirmed revocation did not purge just its queue: retained=%d, err=%v", pending, err)
-			}
-			if client.handleReceiptEvent(receiptHistoryMessage(t, "after-revocation")) {
-				t.Fatal("the revoked session acknowledged another history notification")
 			}
 			if saved, err := devices.GetDevice(ctx, device.GetJID()); err != nil || qrauth.Fingerprint(saved) != qrauth.Fingerprint(device) {
 				t.Fatalf("history cleanup changed the guarded credential: %v", err)
 			}
-
 			remove := func() error { return devices.DeleteDeviceWithHistory(ctx, device) }
 			if dialect == "sqlite" {
 				retryWithSQLiteWriter(t, ctx, raw, remove)

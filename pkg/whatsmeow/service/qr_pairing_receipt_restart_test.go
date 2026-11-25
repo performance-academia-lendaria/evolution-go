@@ -71,6 +71,9 @@ func TestQRReceiptRecoversAcrossProcessDeath(t *testing.T) {
 	if err := db.AutoMigrate(&instance_model.QRInstanceState{}, &instance_model.QRAuthStoreBinding{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Exec(instance_repository.QRHistoryRevocationSchema).Error; err != nil {
+		t.Fatal(err)
+	}
 	for _, driver := range []string{"sqlite", "postgres"} {
 		t.Run(driver, func(t *testing.T) {
 			checkReceiptAfterRestart(t, db, repo, schema, driver)
