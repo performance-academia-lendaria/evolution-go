@@ -136,6 +136,75 @@ func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
 	checkLogoutCorePublish(t, configured, &natsProducer{url: "nats://" + configured.Addr().String(), conn: legacy})
 }
 
+func TestLogoutContinuesCheckingConfiguredBrokers(t *testing.T) {
+	active, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	legacy := connectLegacyPeerFixture(t, active)
+	defer legacy.Close()
+	go func() {
+		conn, err := active.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	stalled, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close()
+	go func() {
+		conn, err := stalled.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	otherAccount, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherAccount.Close()
+	unwanted := serveLogoutCoreFixture(otherAccount)
+	sameCluster, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	producer := &natsProducer{
+		url: strings.Join([]string{
+			"nats://" + active.Addr().String(),
+			"nats://" + stalled.Addr().String(),
+			"nats://other-account:fixture@" + otherAccount.Addr().String(),
+			"nats://" + sameCluster.Addr().String(),
+		}, ","),
+		conn: legacy,
+	}
+	// Simulate an explicitly configured peer in the same cluster. It is
+	// absent from the initial connection's DiscoveredServers list.
+	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: sameCluster}, producer)
+	select {
+	case <-unwanted:
+		t.Fatal("the unrelated account received the logout")
+	default:
+	}
+}
+
+func TestLogoutKeepsDistinctCredentialsOnTheSameEndpoint(t *testing.T) {
+	active := natsPeer{endpoint: "nats://old:fixture@127.0.0.1:4222"}
+	configured := "old:fixture@127.0.0.1:4222/,nats://new:fixture@127.0.0.1:4222"
+	targets := natsFallback(configured, active, nil)
+	if len(targets) != 1 || targets[0].url != "nats://new:fixture@127.0.0.1:4222" {
+		t.Fatal("the previously configured alternate login was discarded")
+	}
+}
+
 func TestLogoutKeepsTheFullDeadlineForOneServer(t *testing.T) {
 	for _, suffix := range []string{"", "/", ","} {
 		t.Run("endpoint"+suffix, func(t *testing.T) {
@@ -197,7 +266,19 @@ func TestLogoutFallbackFollowsConfiguredTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	serveLogoutCoreFixture(listener)
+	go func() {
+		// The first connection probes whether this nats:// listener
+		// supports TLS. It must close without a plaintext CONNECT.
+		socket, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = io.WriteString(socket, "INFO {\"server_id\":\"fixture\",\"max_payload\":1048576}\r\n")
+		_ = socket.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.Copy(io.Discard, socket)
+		_ = socket.Close()
+		serveLogoutCoreFixture(listener)
+	}()
 	producer := &natsProducer{url: "nats://" + listener.Addr().String()}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -213,6 +294,15 @@ func TestLogoutFallbackFollowsConfiguredTransport(t *testing.T) {
 }
 
 func TestLogoutKeepsTLSForTheSameEndpoint(t *testing.T) {
+	checkLogoutRetainsTLS(t, false)
+}
+
+func TestLogoutKeepsTLSForOptionalEncryptedFallback(t *testing.T) {
+	checkLogoutRetainsTLS(t, true)
+}
+
+func checkLogoutRetainsTLS(t *testing.T, distinct bool) {
+	t.Helper()
 	certificate := httptest.NewTLSServer(http.NotFoundHandler())
 	defer certificate.Close()
 	trust := x509.NewCertPool()
@@ -253,7 +343,11 @@ func TestLogoutKeepsTLSForTheSameEndpoint(t *testing.T) {
 	producer := &natsProducer{url: endpoint}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	err = producer.withBoundedConnection(ctx, natsPeer{endpoint: endpoint, tls: &tls.Config{RootCAs: trust}}, func(*nats.Conn) error { return nil })
+	peer := natsPeer{endpoint: endpoint, tls: &tls.Config{RootCAs: trust}}
+	if distinct {
+		peer.endpoint = "nats://127.0.0.1:0"
+	}
+	err = producer.withBoundedConnection(ctx, peer, func(*nats.Conn) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
