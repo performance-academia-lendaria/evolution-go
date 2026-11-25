@@ -3,6 +3,7 @@ package instance_repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
@@ -40,7 +41,7 @@ func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRev
 	return query.Updates(updates).Error
 }
 
-func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owner string) (*instance_model.QRLogoutNotification, error) {
+func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owner string, lease time.Duration) (*instance_model.QRLogoutNotification, error) {
 	var job instance_model.QRLogoutNotification
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -64,7 +65,7 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job.QRHistoryRevocation).
 			Updates(map[string]any{
 				"notification_claim_id": job.NotificationClaimID,
-				"notification_due_at":   gorm.Expr("statement_timestamp() + interval '45 seconds'"),
+				"notification_due_at":   gorm.Expr("statement_timestamp() + ? * interval '1 millisecond'", lease.Milliseconds()),
 			}).Error
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && job.NotificationClaimID == uuid.Nil) {

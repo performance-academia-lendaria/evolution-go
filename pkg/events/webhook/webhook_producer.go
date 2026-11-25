@@ -65,13 +65,9 @@ func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, en
 }
 
 func (p *webhookProducer) DeliverLogout(ctx context.Context, payload []byte, endpoint, key string, authorize func(func() error) error) error {
-	// A fresh connection prevents transport retries after the fence has
-	// released a request which may have reached the recipient.
-	transport := logoutHTTPTransport(http.DefaultTransport.(*http.Transport))
+	transport := logoutHTTPTransport(ctx, http.DefaultTransport.(*http.Transport), authorize)
 	defer transport.CloseIdleConnections()
-	return deliverConfirmedWebhook(ctx, payload, endpoint, key, fencedWebhookTransport{
-		RoundTripper: transport, authorize: authorize,
-	})
+	return deliverConfirmedWebhook(ctx, payload, endpoint, key, transport)
 }
 
 func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper) error {

@@ -8,6 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -16,22 +19,23 @@ type blockedWebhookWrite struct {
 	net.Conn
 	started chan struct{}
 	proceed <-chan struct{}
+	writes  atomic.Int32
 }
 
-func (c blockedWebhookWrite) Write(data []byte) (int, error) {
-	select {
-	case c.started <- struct{}{}:
-	default:
+func (c *blockedWebhookWrite) Write(data []byte) (int, error) {
+	if c.writes.Add(1) == 2 {
+		c.started <- struct{}{}
+		<-c.proceed
 	}
-	<-c.proceed
 	return c.Conn.Write(data)
 }
 
-func TestLogoutFenceWaitsForSocketWrite(t *testing.T) {
+func TestLogoutFenceCoversEverySocketWrite(t *testing.T) {
 	client, server := net.Pipe()
 	defer server.Close()
 	defer client.Close()
-	started, proceed, authorized := make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
+	started, proceed := make(chan struct{}, 1), make(chan struct{})
+	var fence sync.Mutex
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	go func() {
@@ -41,34 +45,33 @@ func TestLogoutFenceWaitsForSocketWrite(t *testing.T) {
 		}
 		_, _ = io.Copy(io.Discard, request.Body)
 		_ = request.Body.Close()
-		select {
-		case <-authorized:
-			_, _ = io.WriteString(server, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-		case <-ctx.Done():
-		}
+		fence.Lock()
+		fence.Unlock()
+		_, _ = io.WriteString(server, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
 	}()
-	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) {
-		return &webhookDispatchConn{Conn: blockedWebhookWrite{Conn: client, started: started, proceed: proceed}}, nil
+	base := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return &blockedWebhookWrite{Conn: client, started: started, proceed: proceed}, nil
 	}}
-	fenced := fencedWebhookTransport{RoundTripper: transport, authorize: func(send func() error) error {
-		defer close(authorized)
+	transport := logoutHTTPTransport(ctx, base, func(send func() error) error {
+		fence.Lock()
+		defer fence.Unlock()
 		return send()
-	}}
+	})
 	result := make(chan error, 1)
 	go func() {
-		result <- deliverConfirmedWebhook(ctx, []byte("fixture"), "http://fixture.test", "event-id", fenced)
+		endpoint := "http://fixture.test/" + strings.Repeat("p", 4500)
+		result <- deliverConfirmedWebhook(ctx, []byte("fixture"), endpoint, "event-id", transport)
 	}()
 	select {
 	case <-started:
 	case <-ctx.Done():
 		close(proceed)
-		t.Fatal("the fixture did not start a socket write")
+		t.Fatal("the fixture did not start a second socket write")
 	}
-	select {
-	case <-authorized:
+	if fence.TryLock() {
+		fence.Unlock()
 		close(proceed)
-		t.Fatal("fence released while the socket write was blocked")
-	case <-time.After(30 * time.Millisecond):
+		t.Fatal("fence released while the second socket write was blocked")
 	}
 	close(proceed)
 	if err := <-result; err != nil {
@@ -77,32 +80,28 @@ func TestLogoutFenceWaitsForSocketWrite(t *testing.T) {
 }
 
 func TestLogoutFenceReleasesBeforeHTTP2Response(t *testing.T) {
-	dispatched := make(chan struct{})
+	var fence sync.Mutex
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 {
 			t.Error("expected the HTTP/2 dispatch path")
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
-		select {
-		case <-dispatched:
-			w.WriteHeader(http.StatusNoContent)
-		case <-r.Context().Done():
-		}
+		fence.Lock()
+		fence.Unlock()
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	server.EnableHTTP2 = true
 	server.StartTLS()
 	defer server.Close()
-	transport := logoutHTTPTransport(server.Client().Transport.(*http.Transport))
-	defer transport.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := deliverConfirmedWebhook(ctx, []byte("fixture"), server.URL, "event-id", fencedWebhookTransport{
-		RoundTripper: transport,
-		authorize: func(send func() error) error {
-			defer close(dispatched)
-			return send()
-		},
-	}); err != nil {
+	transport := logoutHTTPTransport(ctx, server.Client().Transport.(*http.Transport), func(send func() error) error {
+		fence.Lock()
+		defer fence.Unlock()
+		return send()
+	})
+	defer transport.CloseIdleConnections()
+	if err := deliverConfirmedWebhook(ctx, []byte("fixture"), server.URL, "event-id", transport); err != nil {
 		t.Fatal(err)
 	}
 }

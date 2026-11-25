@@ -57,7 +57,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 	repo := instance_repository.NewInstanceRepository(db)
 	if childID != "" {
 		if os.Getenv("EVOLUTION_QR_LOGOUT_CLAIM") == "1" {
-			job, err := repo.ClaimQRLogoutNotification(t.Context(), receiptTestOwner)
+			job, err := repo.ClaimQRLogoutNotification(t.Context(), receiptTestOwner, logoutClaimLease)
 			if err != nil || job == nil || job.InstanceID.String() != childID {
 				t.Fatalf("the child did not reserve the durable logout: %v", err)
 			}
@@ -137,6 +137,9 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
+				if err := db.Exec("DELETE FROM qr_history_revocations WHERE instance_id = ?", id).Error; err != nil {
+					t.Error(err)
+				}
 				if err := db.Exec("DELETE FROM instances WHERE id = ?", id).Error; err != nil {
 					t.Error(err)
 				}
@@ -543,7 +546,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		}
 	}
 	killAfterQRHistoryRevocation(t, schema, id, "EVOLUTION_QR_LOGOUT_CLAIM=1")
-	if job, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner); err != nil || job != nil {
+	if job, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner, logoutClaimLease); err != nil || job != nil {
 		t.Fatalf("a second worker raced the terminated notifier's active lease: %v", err)
 	}
 	expireNotificationLease()
@@ -673,6 +676,16 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	}
 	if job, _, err := fresh.run.receiptSession.history.Claim(ctx, time.Now(), 30*time.Second); err != nil || job == nil || job.MessageID != "outbox-replacement" {
 		t.Fatalf("the replay interfered with the replacement's queue: %v", err)
+	}
+	if _, err := fresh.run.receiptSession.history.RecordRevocation(ctx, receiptTestOwner, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner, logoutClaimLease)
+	if err != nil || legacy == nil || legacy.CredentialFingerprint != qrauth.Fingerprint(replacement) || legacy.OnConnect != nil {
+		t.Fatalf("a pending pre-upgrade logout was lost or given an invented OnConnect flag: %v", err)
 	}
 	t.Log("revocation and purge survived process death with the instance store unavailable and reconciled without altering a replacement credential")
 }

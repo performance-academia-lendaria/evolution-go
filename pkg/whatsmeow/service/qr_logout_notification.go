@@ -28,6 +28,12 @@ type logoutDestination struct {
 	send func(context.Context, []byte, string, func(func() error) error) error
 }
 
+// There are three instance transports, two webhook endpoints and two
+// global broker routes. Every route gets its own send and commit budget.
+const maxLogoutDestinations = 7
+const logoutWorkTimeout = maxLogoutDestinations*(historyDeliveryTimeout+time.Second+historyDatabaseTimeout) + 2*historyDatabaseTimeout
+const logoutClaimLease = logoutWorkTimeout + 15*time.Second
+
 func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owner string) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -45,13 +51,13 @@ func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owne
 
 func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string) error {
 	claim, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
-	job, err := w.instanceRepository.ClaimQRLogoutNotification(claim, owner)
+	job, err := w.instanceRepository.ClaimQRLogoutNotification(claim, owner, logoutClaimLease)
 	stop()
 	if err != nil || job == nil {
 		return err
 	}
 
-	work, cancel := context.WithTimeout(ctx, 30*time.Second)
+	work, cancel := context.WithTimeout(ctx, logoutWorkTimeout)
 	defer cancel()
 	err = w.deliverQRLogout(work, job)
 	if !errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {

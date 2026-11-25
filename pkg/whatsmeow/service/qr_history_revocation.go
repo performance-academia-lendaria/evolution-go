@@ -10,6 +10,7 @@ import (
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/google/uuid"
+	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
@@ -96,7 +97,9 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 	if errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
 		// The instance proof is already committed. If neither store can
 		// persist the notice, the matching live socket can still notify.
-		return metadataSaved, current && !metadataSaved, err
+		// A prior auth layout can queue a notice with unknown OnConnect.
+		authMayReconcile := proofSaved || (errors.Is(authErr, dbutil.ErrTxnCommit) && !errors.Is(authErr, qrauth.ErrPairingRolledBack))
+		return metadataSaved, current && !authMayReconcile, err
 	}
 	if job.queue != nil && errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 		if !proofSaved {
@@ -176,7 +179,7 @@ func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, aut
 	revocation := instance_model.QRHistoryRevocation{
 		InstanceID: job.InstanceID, AuthStoreID: job.Proof.StoreID, AuthGeneration: job.Proof.Generation,
 		JID: job.Proof.JID.String(), CredentialFingerprint: job.Proof.Fingerprint, ClientName: owner,
-		OnConnect: job.OnConnect, NotifyLogout: job.OnConnect != nil,
+		OnConnect: job.OnConnect, NotifyLogout: true,
 	}
 	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
