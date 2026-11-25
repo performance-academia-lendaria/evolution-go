@@ -363,7 +363,7 @@ func checkLogoutRetainsTLS(t *testing.T, distinct bool) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	encrypted := serveOptionalTLSFixture(listener, certificate.TLS)
+	encrypted := serveTLSFixture(listener, certificate.TLS, false)
 	endpoint := "nats://" + listener.Addr().String()
 	producer := &natsProducer{url: endpoint}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -393,21 +393,28 @@ func TestLogoutKeepsTLSAfterOrdinaryConnectionCloses(t *testing.T) {
 	}
 	defer listener.Close()
 	endpoint := "nats://" + listener.Addr().String()
-	oldEncrypted := serveOptionalTLSFixture(listener, certificate.TLS)
-	ordinary, err := nats.Connect(endpoint, nats.Secure(&tls.Config{RootCAs: trust}))
+	oldEncrypted := serveTLSFixture(listener, certificate.TLS, true)
+	ordinary, err := nats.Connect(endpoint, func(options *nats.Options) error {
+		options.TLSConfig = &tls.Config{RootCAs: trust}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	producer := &natsProducer{url: endpoint, conn: ordinary}
+	producer.rememberTLS(ordinary)
 	ordinary.Close()
+	if ordinary.Opts.Secure {
+		t.Fatal("the fixture configured TLS on the client instead of negotiating it")
+	}
 	if !<-oldEncrypted {
 		t.Fatal("the ordinary connection did not negotiate TLS")
 	}
 
-	encrypted := serveOptionalTLSFixture(listener, certificate.TLS)
-	producer := &natsProducer{url: endpoint, conn: ordinary}
+	encrypted := serveTLSFixture(listener, certificate.TLS, false)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	err = producer.withBoundedConnection(ctx, connectedNATSPeer(ordinary), func(conn *nats.Conn) error {
+	err = producer.withBoundedConnection(ctx, producer.logoutPeer(), func(conn *nats.Conn) error {
 		return conn.FlushWithContext(ctx)
 	})
 	if err != nil {
@@ -418,7 +425,7 @@ func TestLogoutKeepsTLSAfterOrdinaryConnectionCloses(t *testing.T) {
 	}
 }
 
-func serveOptionalTLSFixture(listener net.Listener, certificate *tls.Config) <-chan bool {
+func serveTLSFixture(listener net.Listener, certificate *tls.Config, required bool) <-chan bool {
 	encrypted := make(chan bool, 1)
 	go func() {
 		socket, err := listener.Accept()
@@ -427,7 +434,9 @@ func serveOptionalTLSFixture(listener net.Listener, certificate *tls.Config) <-c
 		}
 		defer socket.Close()
 		_ = socket.SetDeadline(time.Now().Add(2 * time.Second))
-		_, _ = io.WriteString(socket, "INFO {\"server_id\":\"fixture\",\"proto\":1,\"tls_available\":true}\r\n")
+		info := map[string]any{"server_id": "fixture", "proto": 1, "tls_available": true, "tls_required": required}
+		encoded, _ := json.Marshal(info)
+		_, _ = io.WriteString(socket, "INFO "+string(encoded)+"\r\n")
 		input := bufio.NewReader(socket)
 		firstByte, err := input.Peek(1)
 		if err != nil {

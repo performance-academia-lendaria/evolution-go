@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
@@ -72,7 +73,7 @@ func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, us
 // PublishLogout preserves Core NATS routing. Flush confirms that the server
 // processed the publish, with no reconnect buffer or subscriber ack.
 func (p *natsProducer) PublishLogout(ctx context.Context, subject string, payload []byte, eventID string) error {
-	return p.withBoundedConnection(ctx, connectedNATSPeer(p.conn), func(conn *nats.Conn) error {
+	return p.withBoundedConnection(ctx, p.logoutPeer(), func(conn *nats.Conn) error {
 		message := nats.NewMsg(subject)
 		message.Data = payload
 		message.Header.Set("Nats-Msg-Id", eventIDForSubject(subject, eventID))
@@ -106,19 +107,6 @@ func connectedNATSPeer(conn *nats.Conn) natsPeer {
 	if conn == nil {
 		return natsPeer{}
 	}
-	if conn.IsClosed() {
-		// The SDK records negotiated TLS in its options before the connection
-		// reaches the terminal closed state. Preserve it for a configured
-		// replacement even when that broker now offers optional TLS.
-		if conn.Opts.Secure {
-			config := conn.Opts.TLSConfig.Clone()
-			if config == nil {
-				config = &tls.Config{MinVersion: tls.VersionTLS12}
-			}
-			return natsPeer{tls: config}
-		}
-		return natsPeer{}
-	}
 	// The URL includes the credentials inherited from the configured
 	// connection, including when the client discovered this peer.
 	peer := natsPeer{
@@ -127,13 +115,54 @@ func connectedNATSPeer(conn *nats.Conn) natsPeer {
 		cluster:    conn.ConnectedClusterName(),
 		discovered: conn.DiscoveredServers(),
 	}
-	if state, err := conn.TLSConnectionState(); err == nil {
-		peer.tls = &tls.Config{ServerName: state.ServerName}
-	}
+	peer.tls = negotiatedNATSTLS(conn)
 	if peer.endpoint != conn.ConnectedUrl() || peer.serverID != conn.ConnectedServerId() {
 		return natsPeer{}
 	}
 	return peer
+}
+
+func negotiatedNATSTLS(conn *nats.Conn) *tls.Config {
+	state, err := conn.TLSConnectionState()
+	if err != nil {
+		return nil
+	}
+	config := conn.Opts.TLSConfig.Clone()
+	if config == nil {
+		config = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	config.ServerName = state.ServerName
+	return config
+}
+
+func (p *natsProducer) rememberTLS(conn *nats.Conn) {
+	if config := negotiatedNATSTLS(conn); config != nil {
+		p.negotiatedTLS.Store(config)
+	}
+}
+
+func (p *natsProducer) logoutPeer() natsPeer {
+	if p.conn == nil {
+		return natsPeer{}
+	}
+	peer := connectedNATSPeer(p.conn)
+	if peer.tls != nil {
+		p.negotiatedTLS.Store(peer.tls)
+	}
+	if p.conn.IsClosed() {
+		peer.tls = p.closedTLS()
+	}
+	return peer
+}
+
+func (p *natsProducer) closedTLS() *tls.Config {
+	if config := p.negotiatedTLS.Load(); config != nil {
+		return config
+	}
+	if p.conn.Opts.Secure || p.conn.TLSRequired() {
+		return &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return nil
 }
 
 func (peer natsPeer) sameRoute(conn *nats.Conn) bool {
@@ -181,7 +210,7 @@ func (p *natsProducer) verifiedLogoutRoute(conn *nats.Conn) bool {
 		// The ordinary producer can still reconnect or switch routes.
 		return false
 	}
-	if p.conn.Opts.Secure && !natsConnectionUsesTLS(conn) {
+	if p.closedTLS() != nil && !natsConnectionUsesTLS(conn) {
 		return false
 	}
 	// Once the ordinary connection closed permanently, a single configured
@@ -474,6 +503,7 @@ func (d *historyNATSDialer) close() {
 
 type natsProducer struct {
 	conn              *nats.Conn
+	negotiatedTLS     atomic.Pointer[tls.Config]
 	url               string
 	natsGlobalEnabled bool
 	natsGlobalEvents  []string
@@ -492,25 +522,20 @@ func NewNatsProducer(
 	natsGlobalEvents []string,
 	loggerWrapper *logger_wrapper.LoggerManager,
 ) producer_interfaces.Producer {
-	conn, err := nats.Connect(url)
+	producer := &natsProducer{
+		url: url, natsGlobalEnabled: natsGlobalEnabled, natsGlobalEvents: natsGlobalEvents, loggerWrapper: loggerWrapper,
+	}
+	conn, err := nats.Connect(url, nats.ReconnectHandler(producer.rememberTLS))
 	if err != nil {
 		logger.LogError("Failed to connect to NATS: %v", err)
-		return &natsProducer{
-			conn:              nil,
-			url:               url,
-			natsGlobalEnabled: false,
-			natsGlobalEvents:  nil,
-			loggerWrapper:     loggerWrapper,
-		}
+		producer.natsGlobalEnabled = false
+		producer.natsGlobalEvents = nil
+		return producer
 	}
 
-	return &natsProducer{
-		conn:              conn,
-		url:               url,
-		natsGlobalEnabled: natsGlobalEnabled,
-		natsGlobalEvents:  natsGlobalEvents,
-		loggerWrapper:     loggerWrapper,
-	}
+	producer.conn = conn
+	producer.rememberTLS(conn)
+	return producer
 }
 
 func (p *natsProducer) Produce(
