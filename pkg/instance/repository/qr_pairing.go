@@ -40,6 +40,7 @@ func pairingCheckpoint(attemptID string, phase instance_model.QRPairingPhase) cl
 }
 
 var ErrQRPairingCredentialUncertain = errors.New("companion credential write has no verified outcome")
+var ErrQRPairingAbandoned = errors.New("companion pairing attempt was durably abandoned")
 
 // Read the optional columns through the row to support databases where the
 // additive QR schema has not been installed yet.
@@ -48,6 +49,15 @@ const qrInstanceWithoutPromotedProof = `to_jsonb(instances)->>'qr_auth_store_id'
 
 func (i *instanceRepository) CheckQRAuthStore(ctx context.Context, storeID, generation uuid.UUID) error {
 	return checkQRAuthStore(i.db.WithContext(ctx), &storeID, &generation)
+}
+
+func (i *instanceRepository) WithQRAuthStore(ctx context.Context, storeID, generation uuid.UUID, read func() error) error {
+	return i.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := checkQRAuthStore(tx, &storeID, &generation); err != nil {
+			return err
+		}
+		return read()
+	})
 }
 
 func checkQRAuthStore(db *gorm.DB, storeID, generation *uuid.UUID) error {
@@ -140,6 +150,10 @@ func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id
 			}
 		}
 		saved, err := checkCredential(ctx, checkpoint)
+		if errors.Is(err, ErrQRPairingAbandoned) && checkpoint.HasQRAuthProof() && checkpoint.Phase == instance_model.QRPairingWriting {
+			return updateExistingInstance(tx.Model(&instance).
+				Updates(map[string]any{"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}))
+		}
 		if err != nil {
 			return err
 		}

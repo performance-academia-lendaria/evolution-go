@@ -13,7 +13,11 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
-var ErrPairingProof = errors.New("QR pairing credential proof unavailable")
+var (
+	ErrPairingProof      = errors.New("QR pairing credential proof unavailable")
+	ErrPairingRolledBack = errors.New("QR pairing write ended before commit")
+	ErrPairingAbandoned  = errors.New("QR pairing attempt was abandoned")
+)
 
 type Identity struct {
 	StoreID    uuid.UUID
@@ -41,8 +45,14 @@ func (s *DeviceStore) Identity(ctx context.Context) (Identity, error) {
 
 func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error) {
 	query := "SELECT store_id, generation FROM qr_auth_store_identity WHERE singleton = 1"
-	if lock && s.db.Dialect == dbutil.Postgres {
-		query += " FOR SHARE"
+	if s.db.Dialect == dbutil.Postgres {
+		query += ` AND (SELECT count(*) = 3 AND count(DISTINCT relnamespace) = 1
+			FROM pg_catalog.pg_class WHERE oid IN (
+				to_regclass('whatsmeow_device'), to_regclass('qr_auth_store_identity'), to_regclass('qr_auth_pairing_attempts')
+			))`
+		if lock {
+			query += " FOR SHARE"
+		}
 	}
 	var identity Identity
 	err := s.db.QueryRow(ctx, query).Scan(&identity.StoreID, &identity.Generation)
@@ -91,6 +101,52 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 		device == nil || device.GetJID() != attempt.JID || Fingerprint(device) != attempt.Fingerprint {
 		return ErrPairingProof
 	}
+	var firstWrite bool
+	err := s.writeAttempt(ctx, attempt, "reserved", func(txCtx context.Context, status string) error {
+		if status == "committed" {
+			_, err := s.matchingDevice(txCtx, attempt)
+			return err
+		}
+		if status != "reserved" {
+			return ErrPairingProof
+		}
+		if err := s.requireMissingDevice(txCtx, attempt.JID); err != nil {
+			return err
+		}
+		firstWrite = true
+		if err := s.Container.PutDevice(txCtx, device); err != nil {
+			return err
+		}
+		if _, err := s.matchingDevice(txCtx, attempt); err != nil {
+			return err
+		}
+		return s.updateReceipt(txCtx, attempt, "committed")
+	})
+	if err != nil && firstWrite && !errors.Is(err, dbutil.ErrTxnCommit) {
+		// DoTxn only sends COMMIT when the transaction body succeeds.
+		return errors.Join(ErrPairingRolledBack, err)
+	}
+	return err
+}
+
+// AbandonPairing records the outcome of a known rollback before the instance
+// can release its checkpoint. An old writer observes the durable tombstone.
+func (s *DeviceStore) AbandonPairing(ctx context.Context, attempt PairingAttempt) error {
+	return s.writeAttempt(ctx, attempt, "abandoned", func(txCtx context.Context, status string) error {
+		if status != "reserved" && status != "abandoned" {
+			return ErrPairingProof
+		}
+		if err := s.requireMissingDevice(txCtx, attempt.JID); err != nil {
+			return err
+		}
+		if status == "abandoned" {
+			return nil
+		}
+		return s.updateReceipt(txCtx, attempt, "abandoned")
+	})
+}
+
+func (s *DeviceStore) writeAttempt(ctx context.Context, attempt PairingAttempt, initialStatus string, process func(context.Context, string) error) error {
 	var options *dbutil.TxnOptions
 	if s.db.Dialect == dbutil.Postgres {
 		options = &dbutil.TxnOptions{Isolation: sql.LevelReadCommitted}
@@ -108,10 +164,10 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 		// SQLite acquires its write lock before taking a read snapshot.
 		if _, err := s.db.Exec(txCtx, `INSERT INTO qr_auth_pairing_attempts
 			(attempt_id, generation, jid, credential_fingerprint, status)
-			SELECT $1, generation, $3, $4, 'reserved' FROM qr_auth_store_identity
+			SELECT $1, generation, $3, $4, $6 FROM qr_auth_store_identity
 			WHERE singleton = 1 AND store_id = $5 AND generation = $2
 			ON CONFLICT (attempt_id) DO NOTHING`,
-			attempt.ID, attempt.Generation, attempt.JID.String(), attempt.Fingerprint, attempt.StoreID); err != nil {
+			attempt.ID, attempt.Generation, attempt.JID.String(), attempt.Fingerprint, attempt.StoreID, initialStatus); err != nil {
 			return err
 		}
 		if s.db.Dialect == dbutil.SQLite {
@@ -123,38 +179,30 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 		if err != nil {
 			return err
 		}
-		if status == "committed" {
-			_, err := s.matchingDevice(txCtx, attempt)
-			return err
-		}
-		if status != "reserved" {
-			return ErrPairingProof
-		}
-		existing, err := s.GetDevice(txCtx, attempt.JID)
-		if err != nil {
-			return err
-		}
-		if existing != nil {
-			return ErrPairingProof
-		}
-		if err := s.Container.PutDevice(txCtx, device); err != nil {
-			return err
-		}
-		if _, err := s.matchingDevice(txCtx, attempt); err != nil {
-			return err
-		}
-		updated, err := s.db.Exec(txCtx, `UPDATE qr_auth_pairing_attempts SET status = 'committed'
-			WHERE attempt_id = $1 AND generation = $2 AND jid = $3 AND credential_fingerprint = $4 AND status = 'reserved'`,
-			attempt.ID, attempt.Generation, attempt.JID.String(), attempt.Fingerprint)
-		if err != nil {
-			return err
-		}
-		rows, err := updated.RowsAffected()
-		if err == nil && rows != 1 {
-			return ErrPairingProof
-		}
-		return err
+		return process(txCtx, status)
 	})
+}
+
+func (s *DeviceStore) requireMissingDevice(ctx context.Context, jid types.JID) error {
+	device, err := s.GetDevice(ctx, jid)
+	if err == nil && device != nil {
+		return ErrPairingProof
+	}
+	return err
+}
+
+func (s *DeviceStore) updateReceipt(ctx context.Context, attempt PairingAttempt, status string) error {
+	updated, err := s.db.Exec(ctx, `UPDATE qr_auth_pairing_attempts SET status = $5
+		WHERE attempt_id = $1 AND generation = $2 AND jid = $3 AND credential_fingerprint = $4 AND status = 'reserved'`,
+		attempt.ID, attempt.Generation, attempt.JID.String(), attempt.Fingerprint, status)
+	if err != nil {
+		return err
+	}
+	rows, err := updated.RowsAffected()
+	if err == nil && rows != 1 {
+		return ErrPairingProof
+	}
+	return err
 }
 
 func (s *DeviceStore) RecoverPairing(ctx context.Context, attempt PairingAttempt) (*store.Device, error) {
@@ -175,6 +223,12 @@ func (s *DeviceStore) recoverCredential(ctx context.Context, attempt PairingAtte
 			status, err := s.receiptStatus(txCtx, attempt)
 			if err != nil {
 				return err
+			}
+			if status == "abandoned" {
+				if err := s.requireMissingDevice(txCtx, attempt.JID); err != nil {
+					return err
+				}
+				return ErrPairingAbandoned
 			}
 			if status != "committed" {
 				return ErrPairingProof

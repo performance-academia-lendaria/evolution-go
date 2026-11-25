@@ -51,6 +51,9 @@ func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceR
 						return false, err
 					}
 					device, err = reader.RecoverPairing(checkCtx, attempt)
+					if errors.Is(err, qrauth.ErrPairingAbandoned) {
+						return false, instance_repository.ErrQRPairingAbandoned
+					}
 					return device != nil, err
 				}
 				var err error

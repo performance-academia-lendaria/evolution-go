@@ -2,6 +2,7 @@ package whatsmeow_service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -60,6 +61,7 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 		if err := w.instanceRepository.BeginQRPairingReceipt(saveCtx, id, owner, pending.jid, checkpoint); err != nil {
 			return err
 		}
+		var rejected error
 		err = w.instanceRepository.ResolveQRPairingReservation(saveCtx, id, owner, pending.jid, pending.attemptID,
 			func(writeCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
 				expected, err := pairingAttempt(device.GetJID(), current)
@@ -67,8 +69,18 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 					return false, instance_repository.ErrQRPairingCredentialUncertain
 				}
 				err = devices.SavePairing(writeCtx, attempt, device)
+				if errors.Is(err, qrauth.ErrPairingRolledBack) {
+					if abandonErr := devices.AbandonPairing(writeCtx, attempt); abandonErr != nil {
+						return false, errors.Join(err, abandonErr)
+					}
+					rejected = err
+					return false, instance_repository.ErrQRPairingAbandoned
+				}
 				return err == nil, err
 			})
+		if rejected != nil {
+			return errors.Join(rejected, err)
+		}
 		saved = err == nil
 		return err
 	}
@@ -96,8 +108,14 @@ func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qr
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	identity := qrauth.Identity{StoreID: *instance.QRAuthStoreID, Generation: *instance.QRAuthGeneration}
-	if err := w.instanceRepository.CheckQRAuthStore(ctx, identity.StoreID, identity.Generation); err != nil {
+	var device *store.Device
+	err = w.instanceRepository.WithQRAuthStore(ctx, identity.StoreID, identity.Generation, func() error {
+		var err error
+		device, err = devices.RecoverPromotedDevice(ctx, identity, jid, *instance.QRCredentialFingerprint)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
-	return devices.RecoverPromotedDevice(ctx, identity, jid, *instance.QRCredentialFingerprint)
+	return device, nil
 }

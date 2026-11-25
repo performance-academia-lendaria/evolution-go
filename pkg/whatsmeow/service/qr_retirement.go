@@ -7,6 +7,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"go.mau.fi/whatsmeow"
 	"gorm.io/gorm"
 )
 
@@ -58,6 +59,32 @@ func (w *whatsmeowService) WithQRInstanceLifecycle(ctx context.Context, id strin
 	}
 	defer w.lifecycles.Unlock(id)
 	return run()
+}
+
+func (w *whatsmeowService) LogoutClient(ctx context.Context, id string, client *whatsmeow.Client) error {
+	return w.withLegacyQRLogout(ctx, id, client, client.Logout)
+}
+
+func (w *whatsmeowService) withLegacyQRLogout(ctx context.Context, id string, client *whatsmeow.Client, logout func(context.Context) error) error {
+	return w.WithQRInstanceLifecycle(ctx, id, func() error {
+		if client == nil || w.clientPointer.Get(id) != client {
+			return ErrQRPairingPending
+		}
+		if value, found := w.starts.Load(id); found {
+			run := value.(*clientRun)
+			run.pairingGate.Lock()
+			defer run.pairingGate.Unlock()
+		}
+		instance, err := w.instanceRepository.GetInstanceByID(id)
+		if err != nil {
+			return err
+		}
+		if instance.HasQRAuthProof() || instance.PendingPairingJID != nil ||
+			instance.Jid == "" || client.Store.GetJID().String() != instance.Jid {
+			return ErrQRPairingPending
+		}
+		return logout(ctx)
+	})
 }
 
 func (w *whatsmeowService) QRPairingPending(id string) bool {

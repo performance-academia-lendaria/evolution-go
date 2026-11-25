@@ -62,6 +62,7 @@ type WhatsmeowService interface {
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
 	ReconnectClient(instanceId string) error
+	LogoutClient(context.Context, string, *whatsmeow.Client) error
 	ClearInstanceCache(instanceId string, token string) error
 	RemoveQRInstance(context.Context, string, bool, func(func() bool) (string, *instance_model.Instance, error)) error
 	CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte)
@@ -510,6 +511,9 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 			cd.Instance.Jid = latest.Jid
 			cd.Instance.PendingPairingJID = latest.PendingPairingJID
 			cd.Instance.PendingPairingCheckpoint = latest.PendingPairingCheckpoint
+			cd.Instance.QRAuthStoreID = latest.QRAuthStoreID
+			cd.Instance.QRAuthGeneration = latest.QRAuthGeneration
+			cd.Instance.QRCredentialFingerprint = latest.QRCredentialFingerprint
 		}
 	}
 	go w.runClient(cd, run)

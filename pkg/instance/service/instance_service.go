@@ -362,7 +362,7 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 
 	stop := i.killChannel.Get(instance.Id)
 	if client.IsLoggedIn() && client.IsConnected() {
-		err := client.Logout(context.Background())
+		err := i.whatsmeowService.LogoutClient(context.Background(), instance.Id, client)
 		if err != nil {
 			return instance, err
 		}

@@ -19,9 +19,12 @@ import (
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/types"
 	"gorm.io/driver/postgres"
@@ -51,7 +54,7 @@ func TestQRReceiptRecoversAcrossProcessDeath(t *testing.T) {
 	}
 	repo := instance_repository.NewInstanceRepository(db)
 	if child != "" {
-		stopAfterReceiptCommit(t, repo, child)
+		stopAfterReceiptCommit(t, repo, schema, child)
 		return
 	}
 	if err := db.Exec("CREATE SCHEMA " + target.RuntimeParams["search_path"]).Error; err != nil {
@@ -79,7 +82,7 @@ func checkReceiptTestTarget(t *testing.T, target *pgx.ConnConfig, err error, dat
 	}
 }
 
-func openReceiptFixtureStore(t *testing.T, driver, dir string) (*sql.DB, *qrauth.DeviceStore) {
+func openReceiptFixtureStore(t *testing.T, driver, dir, schema string, initialize bool) (*sql.DB, *qrauth.DeviceStore) {
 	t.Helper()
 	dsn := pairingRestartStore(dir, "receipt-auth.db")
 	if driver == "postgres" {
@@ -89,8 +92,9 @@ func openReceiptFixtureStore(t *testing.T, driver, dir string) (*sql.DB, *qrauth
 		}
 		target, err := pgx.ParseConfig(source)
 		checkReceiptTestTarget(t, target, err, "evolution_qr_auth_test")
+		values := url.Values{"sslmode": {"disable"}, "search_path": {pgx.Identifier{schema}.Sanitize()}}
 		address := url.URL{Scheme: "postgresql", Host: fmt.Sprintf("127.0.0.1:%d", target.Port),
-			User: url.UserPassword(target.User, target.Password), Path: "/evolution_qr_auth_test", RawQuery: "sslmode=disable"}
+			User: url.UserPassword(target.User, target.Password), Path: "/evolution_qr_auth_test", RawQuery: values.Encode()}
 		dsn = address.String()
 	}
 	raw, err := sql.Open(driver, dsn)
@@ -98,6 +102,25 @@ func openReceiptFixtureStore(t *testing.T, driver, dir string) (*sql.DB, *qrauth
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = raw.Close() })
+	if driver == "postgres" && initialize {
+		var database string
+		if err := raw.QueryRowContext(t.Context(), "SELECT current_database()").Scan(&database); err != nil || database != "evolution_qr_auth_test" {
+			t.Fatalf("authentication fixture is outside its disposable database: %v", err)
+		}
+		identifier := pgx.Identifier{schema}.Sanitize()
+		if _, err := raw.ExecContext(t.Context(), "CREATE SCHEMA "+identifier); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := raw.Exec("DROP SCHEMA " + identifier + " CASCADE"); err != nil {
+				t.Error(err)
+			}
+		})
+		// The SDK's catalog query is schema-unfiltered.
+		if _, err := raw.ExecContext(t.Context(), "CREATE TABLE whatsmeow_version (version integer, compat integer)"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	devices, err := qrauth.NewDeviceStore(t.Context(), raw, driver, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -110,13 +133,12 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	ctx, cancel := context.WithTimeout(t.Context(), 18*time.Second)
 	defer cancel()
 	dir, id := t.TempDir(), uuid.NewString()
-	raw, devices := openReceiptFixtureStore(t, driver, dir)
+	raw, devices := openReceiptFixtureStore(t, driver, dir, schema, true)
 	if err := qrauth.Migrate(ctx, raw, driver); err != nil {
 		t.Fatal(err)
 	}
 	identity := qrauth.Identity{StoreID: uuid.New(), Generation: uuid.New()}
-	if _, err := raw.ExecContext(ctx, `INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)
-		ON CONFLICT (singleton) DO UPDATE SET store_id = excluded.store_id, generation = excluded.generation`,
+	if _, err := raw.ExecContext(ctx, `INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)`,
 		identity.StoreID, identity.Generation); err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +196,20 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 		t.Fatalf("instance promotion lost the credential identity: %v", err)
 	}
 	service := whatsmeowService{instanceRepository: repo}
+	if driver == "postgres" {
+		if err := repo.WithQRAuthStore(ctx, identity.StoreID, identity.Generation, func() error {
+			var id uuid.UUID
+			err := db.WithContext(ctx).Raw("SELECT store_id FROM qr_auth_store_bindings WHERE store_id = ? FOR UPDATE NOWAIT", identity.StoreID).
+				Scan(&id).Error
+			var pgError *pgconn.PgError
+			if !errors.As(err, &pgError) || pgError.Code != "55P03" {
+				return fmt.Errorf("store authorization was not held while reading: %v", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
 		t.Fatalf("startup did not recover the exact promoted device: %v", err)
 	}
@@ -183,7 +219,56 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if err := repo.UpdateLoggedOut(id, jid, "fixture"); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
 		t.Fatalf("legacy logout changed the protected credential: %v", err)
 	}
+	client := &whatsmeow.Client{Store: recovered}
+	service.clientPointer = runtime_registry.NewMap(map[string]*whatsmeow.Client{id: client})
+	if err := service.withLegacyQRLogout(ctx, id, client, func(context.Context) error {
+		t.Fatal("stale request reached remote logout for a protected credential")
+		return nil
+	}); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("stale logout did not observe the latest protected instance: %v", err)
+	}
 	t.Log("interrupted after the SDK commit, verified generation, reopened the same device, and preserved the promoted proof")
+	if driver == "sqlite" {
+		checkReceiptRollbackReleasesPairing(t, ctx, raw, devices, repo, identity, dir)
+	}
+}
+
+func checkReceiptRollbackReleasesPairing(t *testing.T, ctx context.Context, raw *sql.DB, devices *qrauth.DeviceStore, repo instance_repository.InstanceRepository, identity qrauth.Identity, dir string) {
+	t.Helper()
+	id := uuid.NewString()
+	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: receiptTestOwner}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `CREATE TRIGGER reject_receipt_commit BEFORE UPDATE ON qr_auth_pairing_attempts
+		WHEN NEW.status = 'committed' BEGIN SELECT RAISE(FAIL, 'fixture prohibits the receipt commit'); END`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: dir, QRPairingReceipts: true}
+	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
+	jid := types.JID{User: strings.ReplaceAll(id, "-", ""), Device: 44, Server: types.DefaultUserServer}
+	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
+	if !service.reserveQRPairing(run, id, receiptTestOwner, "", jid) {
+		t.Fatal("could not reserve the synthetic pairing")
+	}
+	attemptID := uuid.MustParse(run.pendingPairing.Load().attemptID)
+	device := devices.NewDevice()
+	device.ID = &jid
+	device.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details: []byte{1}, AccountSignature: make([]byte, 64),
+		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
+	}
+	if err := service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(ctx, device); !errors.Is(err, qrauth.ErrPairingRolledBack) {
+		t.Fatalf("expected the original rollback to be reported to the SDK: %v", err)
+	}
+	instance, err := repo.GetInstanceByID(id)
+	if err != nil || instance.PendingPairingCheckpoint != nil || instance.PendingPairingJID != nil {
+		t.Fatalf("confirmed rollback left the instance pending: %v", err)
+	}
+	attempt := qrauth.PairingAttempt{ID: attemptID, Identity: identity, JID: jid, Fingerprint: qrauth.Fingerprint(device)}
+	if err := devices.SavePairing(ctx, attempt, device); !errors.Is(err, qrauth.ErrPairingProof) {
+		t.Fatalf("an obsolete writer was not fenced by the abandoned receipt: %v", err)
+	}
+	t.Log("a confirmed rollback released the exact checkpoint and fenced a late writer")
 }
 
 func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id string) {
@@ -239,10 +324,10 @@ func (r receiptCrashRepository) ResolveQRPairingReservation(ctx context.Context,
 		})
 }
 
-func stopAfterReceiptCommit(t *testing.T, repo instance_repository.InstanceRepository, driver string) {
+func stopAfterReceiptCommit(t *testing.T, repo instance_repository.InstanceRepository, schema, driver string) {
 	ctx := t.Context()
 	id, dir := os.Getenv("EVOLUTION_QR_RECEIPT_ID"), os.Getenv("EVOLUTION_QR_RECEIPT_DIR")
-	_, devices := openReceiptFixtureStore(t, driver, dir)
+	_, devices := openReceiptFixtureStore(t, driver, dir, schema, false)
 	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: dir, QRPairingReceipts: true}
 	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: receiptCrashRepository{repo}}
 	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
