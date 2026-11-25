@@ -88,7 +88,7 @@ func (w *whatsmeowService) reserveQRPairing(run *clientRun, id, owner, staleJID 
 	run.pairingGate.Lock()
 	defer run.pairingGate.Unlock()
 	if run.writes.fence.Load() != nil || run.ctx.Err() != nil || run.pendingPairing.Load() != nil ||
-		owner != w.config.ClientName || jid.User == "" || jid.Device == 0 {
+		run.qrEnding.Load() || owner != w.config.ClientName || jid.User == "" || jid.Device == 0 {
 		return false
 	}
 	pending := &pendingQRPairing{jid: jid.String(), attemptID: uuid.NewString()}

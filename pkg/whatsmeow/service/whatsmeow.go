@@ -1030,13 +1030,6 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 					mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] QR max-count reached but passkey ceremony active — not tearing down", instanceID)
 					return
 				}
-				mycli.loggerWrapper.GetLogger(instanceID).LogWarn("[%s] Maximum QR code count reached (%d), forcing logout and QRTimeout", instanceID, mycli.config.QrcodeMaxCount)
-
-				if mycli.WAClient.IsConnected() {
-					if err := mycli.WAClient.Logout(context.Background()); err != nil {
-						mycli.loggerWrapper.GetLogger(instanceID).LogWarn("[%s] Error during forced logout: %v", instanceID, err)
-					}
-				}
 				mycli.teardownQR(fmt.Sprintf("Maximum QR code count (%d) reached", mycli.config.QrcodeMaxCount), true)
 				return
 			}
@@ -1110,10 +1103,15 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	if mycli.ctx != nil && mycli.ctx.Err() != nil {
 		return
 	}
-	if mycli.run != nil && !mycli.run.qrEnding.CompareAndSwap(false, true) {
+	if !mycli.claimQRExpiry() {
 		return
 	}
 	instanceID := mycli.userID
+	if forceLogout && mycli.WAClient != nil && mycli.WAClient.IsConnected() {
+		if err := mycli.WAClient.Logout(context.Background()); err != nil && !errors.Is(err, whatsmeow.ErrNotLoggedIn) {
+			mycli.loggerWrapper.GetLogger(instanceID).LogWarn("[%s] Error during forced logout: %v", instanceID, err)
+		}
+	}
 
 	if err := mycli.instanceRepository.UpdateQrcode(instanceID, ""); err != nil {
 		mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Error updating instance: %s", instanceID, err)

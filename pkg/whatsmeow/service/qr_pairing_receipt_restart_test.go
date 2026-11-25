@@ -213,6 +213,32 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 		promoted.QRCredentialFingerprint == nil || *promoted.QRCredentialFingerprint != cp.CredentialFingerprint {
 		t.Fatalf("instance promotion lost the credential identity: %v", err)
 	}
+	// A lost response leaves the caller's run waiting on the original attempt.
+	retryRun := &clientRun{ctx: ctx, pairingDevices: devices}
+	retryRun.pendingPairing.Store(&pendingQRPairing{jid: jid, attemptID: cp.AttemptID})
+	retry := MyClient{userID: id, WAClient: client, instanceRepository: repo, run: retryRun}
+	binding := db.WithContext(ctx).Model(&instance_model.QRAuthStoreBinding{}).Where("store_id = ?", identity.StoreID)
+	if err := binding.Update("status", "blocked").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := retry.persistQRPairing(jid); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
+		t.Fatalf("a pairing retry accepted a revoked authorization: %v", err)
+	}
+	if err := binding.Update("status", "active").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = $1", uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	if err := retry.persistQRPairing(jid); !errors.Is(err, qrauth.ErrPairingProof) {
+		t.Fatalf("a pairing retry accepted another auth generation: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = $1", identity.Generation); err != nil {
+		t.Fatal(err)
+	}
+	if err := retry.persistQRPairing(jid); err != nil {
+		t.Fatalf("a pairing retry rejected the original authorized credential: %v", err)
+	}
 	service := whatsmeowService{instanceRepository: repo}
 	if driver == "postgres" {
 		if err := repo.WithQRAuthStore(ctx, identity.StoreID, identity.Generation, func() error {

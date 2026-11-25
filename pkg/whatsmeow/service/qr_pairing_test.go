@@ -97,6 +97,33 @@ func (r *pairingTestRepository) UpdatePairing(_ context.Context, _, jid, attempt
 	return nil
 }
 
+func TestQRExpiryAndPairingReserveAWorkerExclusively(t *testing.T) {
+	cfg := &config.Config{ClientName: "host", LogDirectory: t.TempDir()}
+	repo := &pairingTestRepository{}
+	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
+	jid := types.JID{User: "15551234567", Device: 42, Server: types.DefaultUserServer}
+	run := &clientRun{ctx: t.Context(), writes: &instanceWrites{}}
+	session := MyClient{run: run}
+	if !service.reserveQRPairing(run, "fixture", cfg.ClientName, "", jid) {
+		t.Fatal("could not reserve a new pairing")
+	}
+	// An expiry callback may arrive after its rotation loop already checked
+	// that no pairing was running. It must not reach the repo or the socket.
+	session.teardownQR("QR count reached", true)
+	if run.qrEnding.Load() || session.pendingQRPairing() == nil {
+		t.Fatal("QR expiry terminated the reserved pairing")
+	}
+
+	run = &clientRun{ctx: t.Context(), writes: &instanceWrites{}}
+	session.run = run
+	if !session.claimQRExpiry() || session.claimQRExpiry() {
+		t.Fatal("the expiry should claim the worker once")
+	}
+	if service.reserveQRPairing(run, "fixture", cfg.ClientName, "", jid) {
+		t.Fatal("a late pairing reserved an expiring worker")
+	}
+}
+
 func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	ctx := context.Background()
 	jid := types.JID{User: "15551234567", Device: 42, Server: types.DefaultUserServer}

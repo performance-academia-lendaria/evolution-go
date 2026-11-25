@@ -38,6 +38,24 @@ func (mycli *MyClient) callQRGuardedWebhook(queue string, data []byte) {
 	}
 }
 
+func (mycli *MyClient) claimQRExpiry() bool {
+	run := mycli.run
+	if run != nil {
+		run.pairingGate.Lock()
+		defer run.pairingGate.Unlock()
+		if run.ctx.Err() != nil || run.pendingPairing.Load() != nil || run.pairingCommit.Load() || run.pairedJID.Load() != nil {
+			return false
+		}
+	}
+	if mycli.WAClient != nil && mycli.WAClient.Store != nil && !mycli.WAClient.Store.GetJID().IsEmpty() {
+		return false
+	}
+	if mycli.passkeyCeremony != nil && mycli.passkeyCeremony.HasActiveByInstance(mycli.userID) {
+		return false
+	}
+	return run == nil || run.qrEnding.CompareAndSwap(false, true)
+}
+
 func (w *whatsmeowService) lockQRInstance(ctx context.Context, id string) error {
 	for !w.lifecycles.TryLock(id) {
 		select {
