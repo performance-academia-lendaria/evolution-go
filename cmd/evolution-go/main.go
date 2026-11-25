@@ -391,11 +391,17 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 	if err := instance_repository.NewInstanceRepository(db).CheckQRHistoryRevocations(ctx); err != nil {
 		return fmt.Errorf("QR cutover instance database check: %w", err)
 	}
+	if err := instance_repository.CheckQRPairingReceiptSchema(ctx, db); err != nil {
+		return fmt.Errorf("QR cutover instance database check: %w", err)
+	}
 	devices, err := qrauth.OpenDeviceStoreForRevocation(postgresAuthDSN, exPath)
 	if err != nil {
 		return fmt.Errorf("QR cutover authentication database check: %w", err)
 	}
 	defer devices.Close()
+	if err := devices.CheckPairingReceiptSchema(ctx); err != nil {
+		return fmt.Errorf("QR cutover authentication database check: %w", err)
+	}
 	if err := devices.HistoryQueueReady(ctx); err != nil {
 		return fmt.Errorf("QR cutover authentication database check: %w", err)
 	}

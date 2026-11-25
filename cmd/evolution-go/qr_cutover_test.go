@@ -129,6 +129,34 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 	if err := configureQRHost(ctx, db, cfg, basePath); err != nil || cfg.QRReceiptSchemasUnavailable {
 		t.Fatalf("the two migrations did not enable the receipt flow: %v", err)
 	}
+	for _, layout := range []struct {
+		name, hide, restore string
+	}{
+		{
+			name:    "binding table",
+			hide:    "ALTER TABLE qr_auth_store_bindings RENAME TO fixture_auth_store_bindings",
+			restore: "ALTER TABLE fixture_auth_store_bindings RENAME TO qr_auth_store_bindings",
+		},
+		{
+			name:    "instance proof column",
+			hide:    "ALTER TABLE instances RENAME COLUMN qr_credential_fingerprint TO fixture_fingerprint",
+			restore: "ALTER TABLE instances RENAME COLUMN fixture_fingerprint TO qr_credential_fingerprint",
+		},
+	} {
+		t.Run(layout.name, func(t *testing.T) {
+			if err := db.Exec(layout.hide).Error; err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := db.Exec(layout.restore).Error; err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !cfg.QRReceiptSchemasUnavailable {
+				t.Fatalf("cutover approved an incomplete receipt schema: %v", err)
+			}
+		})
+	}
 	var after string
 	if err := db.Raw("SELECT xmin::text || to_jsonb(i)::text FROM instances i WHERE id = ?", id).Scan(&after).Error; err != nil || after != original {
 		t.Fatalf("the preflight changed the existing connection: %v", err)

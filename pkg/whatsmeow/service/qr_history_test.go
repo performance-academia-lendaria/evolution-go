@@ -242,7 +242,15 @@ func testHistoryRuntimePermissions(t *testing.T, raw *sql.DB, devices *qrauth.De
 		t.Fatal("history preflight allowed a role without access to the auth revocation outbox")
 	}
 	exec("RESET ROLE")
-	exec("GRANT SELECT, INSERT, UPDATE ON qr_auth_history_revocation_outbox TO " + role)
+	exec("GRANT SELECT, INSERT ON qr_auth_history_revocation_outbox TO " + role)
+	exec("GRANT UPDATE (reconciled_at, retry_at, claim_id) ON qr_auth_history_revocation_outbox TO " + role)
+	exec("SET ROLE " + role)
+	var permission *pgconn.PgError
+	if err := devices.HistoryQueueReady(ctx); !errors.As(err, &permission) || permission.Code != "42501" {
+		t.Fatalf("history preflight allowed an outbox writer without OnConnect update permission: %v", err)
+	}
+	exec("RESET ROLE")
+	exec("GRANT UPDATE (on_connect) ON qr_auth_history_revocation_outbox TO " + role)
 	exec("SET ROLE " + role)
 	if err := devices.HistoryQueueReady(ctx); err != nil {
 		t.Fatalf("history preflight rejected the runtime grants: %v", err)

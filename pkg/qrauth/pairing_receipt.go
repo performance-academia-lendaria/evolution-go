@@ -64,6 +64,22 @@ func (s *DeviceStore) Identity(ctx context.Context) (Identity, error) {
 	return identity, err
 }
 
+func (s *DeviceStore) CheckPairingReceiptSchema(ctx context.Context) error {
+	for _, query := range []string{
+		"SELECT singleton, store_id, generation FROM qr_auth_store_identity LIMIT 0",
+		"SELECT attempt_id, generation, jid, credential_fingerprint, status FROM qr_auth_pairing_attempts LIMIT 0",
+	} {
+		rows, err := s.db.Query(ctx, query)
+		if err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error) {
 	query := "SELECT store_id, generation FROM qr_auth_store_identity WHERE singleton = 1"
 	if s.db.Dialect == dbutil.Postgres {

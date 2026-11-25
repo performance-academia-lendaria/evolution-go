@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -61,26 +62,29 @@ func (p *webhookProducer) HistoryDestinations(instanceURL string) []string {
 // DeliverHistory reports the HTTP result so the history queue can retain a
 // failed destination and record confirmed ones independently.
 func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, endpoint string, key string) error {
-	return deliverConfirmedWebhook(ctx, payload, endpoint, key, nil)
+	return deliverConfirmedWebhook(ctx, payload, endpoint, key, nil, false)
 }
 
 func (p *webhookProducer) DeliverLogout(ctx context.Context, payload []byte, endpoint, key string, authorize func(func() error) error) error {
 	transport := logoutHTTPTransport(ctx, http.DefaultTransport.(*http.Transport), authorize)
 	defer transport.CloseIdleConnections()
-	return deliverConfirmedWebhook(ctx, payload, endpoint, key, transport)
+	return deliverConfirmedWebhook(ctx, payload, endpoint, key, transport, true)
 }
 
-func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper) error {
+func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper, allowHTTPSUpgrade bool) error {
 	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || req.Method != http.MethodPost || req.Response == nil ||
 			(req.Response.StatusCode != http.StatusTemporaryRedirect && req.Response.StatusCode != http.StatusPermanentRedirect) {
 			return http.ErrUseLastResponse
 		}
-		origin := via[0].URL
-		if req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) {
-			return http.ErrUseLastResponse
+		previous := via[len(via)-1].URL
+		if req.URL.Scheme == previous.Scheme && strings.EqualFold(req.URL.Host, previous.Host) {
+			return nil
 		}
-		return nil
+		if allowHTTPSUpgrade && sameHostHTTPSUpgrade(previous, req.URL) {
+			return nil
+		}
+		return http.ErrUseLastResponse
 	}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -101,6 +105,12 @@ func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key 
 		return fmt.Errorf("history webhook returned HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func sameHostHTTPSUpgrade(from, to *url.URL) bool {
+	return from.Scheme == "http" && to.Scheme == "https" && to.User == nil &&
+		strings.EqualFold(from.Hostname(), to.Hostname()) &&
+		(from.Port() == "" || from.Port() == "80") && (to.Port() == "" || to.Port() == "443")
 }
 
 func (p *webhookProducer) sendWebhookWithRetry(url string, body []byte, maxRetries int, retryInterval time.Duration, userID string) {

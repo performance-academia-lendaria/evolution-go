@@ -24,6 +24,8 @@ type HistoryRevocation struct {
 
 const authRevocationTable = "qr_auth_history_revocation_outbox"
 const authRevocationKey = "store_id, generation, instance_id, jid, credential_fingerprint"
+const authRevocationOnConnectConflict = "DO UPDATE SET on_connect = excluded.on_connect WHERE " +
+	authRevocationTable + ".on_connect IS NULL AND excluded.on_connect IS NOT NULL"
 
 func (s *DeviceStore) historyRevocationTable() string {
 	if s.db.Dialect == dbutil.SQLite {
@@ -81,7 +83,7 @@ func (s *DeviceStore) checkHistoryRevocationOutbox(ctx context.Context) error {
 	}
 	for _, query := range []string{
 		"INSERT INTO " + table + " (" + authRevocationKey + ", client_name, confirmed_at, retry_at, on_connect)" +
-			" SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 1 = 0 ON CONFLICT (" + authRevocationKey + ") DO NOTHING",
+			" SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 1 = 0 ON CONFLICT (" + authRevocationKey + ") " + authRevocationOnConnectConflict,
 		"UPDATE " + table + " SET reconciled_at = NULL, retry_at = 0, claim_id = NULL WHERE 1 = 0",
 	} {
 		if _, err := s.db.Exec(ctx, query); err != nil {
@@ -149,8 +151,7 @@ func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, onCon
 			columns += ", on_connect"
 			values += ", $9"
 			args = append(args, onConnect)
-			conflict = "DO UPDATE SET on_connect = excluded.on_connect WHERE " + authRevocationTable +
-				".on_connect IS NULL AND excluded.on_connect IS NOT NULL"
+			conflict = authRevocationOnConnectConflict
 		}
 		_, err = s.db.Exec(tx, "INSERT INTO "+table+" ("+columns+") VALUES ("+values+") ON CONFLICT ("+authRevocationKey+") "+conflict, args...)
 		metadataSaved = available && err == nil

@@ -54,6 +54,39 @@ var ErrQRPairingAbandoned = errors.New("companion pairing attempt was durably ab
 const qrInstanceWithoutPromotedProof = `to_jsonb(instances)->>'qr_auth_store_id' IS NULL
 	AND to_jsonb(instances)->>'qr_auth_generation' IS NULL AND to_jsonb(instances)->>'qr_credential_fingerprint' IS NULL`
 
+const qrAuthStoreSchemaPresent = `EXISTS (
+	SELECT 1 FROM pg_catalog.pg_class AS instance_table
+	JOIN pg_catalog.pg_class AS binding_table ON binding_table.relnamespace = instance_table.relnamespace
+	WHERE instance_table.oid = pg_catalog.to_regclass('instances')
+	AND binding_table.oid = pg_catalog.to_regclass('qr_auth_store_bindings')
+	AND (SELECT count(*) FROM pg_catalog.pg_attribute
+		WHERE attrelid = instance_table.oid AND attnum > 0 AND NOT attisdropped AND NOT attnotnull
+		AND (
+			(attname IN ('qr_auth_store_id', 'qr_auth_generation') AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
+			OR (attname = 'qr_credential_fingerprint' AND atttypid = 'pg_catalog.text'::pg_catalog.regtype)
+		)) = 3
+)`
+
+func CheckQRPairingReceiptSchema(ctx context.Context, db *gorm.DB) error {
+	db = db.WithContext(ctx)
+	var available bool
+	if err := db.Raw("SELECT " + qrAuthStoreSchemaPresent).Scan(&available).Error; err != nil {
+		return err
+	}
+	if !available {
+		return errors.New("QR pairing receipt schema is unavailable")
+	}
+	for _, query := range []string{
+		"SELECT id, jid, client_name, pending_pairing_jid, pending_pairing_checkpoint FROM instances WHERE false FOR UPDATE",
+		"SELECT store_id, generation, status, verified_at FROM qr_auth_store_bindings WHERE false FOR SHARE",
+	} {
+		if err := db.Exec(query).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (i *instanceRepository) CheckQRAuthStore(ctx context.Context, storeID, generation uuid.UUID) error {
 	return checkQRAuthStore(i.db.WithContext(ctx), &storeID, &generation)
 }
@@ -121,18 +154,7 @@ func checkQRAuthStore(db *gorm.DB, storeID, generation *uuid.UUID) error {
 	var binding instance_model.QRAuthStoreBinding
 	err := db.Clauses(clause.Locking{Strength: "SHARE"}).
 		Where("store_id = ? AND generation = ? AND status = 'active' AND verified_at IS NOT NULL", *storeID, *generation).
-		Where(`EXISTS (
-			SELECT 1 FROM pg_catalog.pg_class AS instance_table
-			JOIN pg_catalog.pg_class AS binding_table ON binding_table.relnamespace = instance_table.relnamespace
-			WHERE instance_table.oid = pg_catalog.to_regclass('instances')
-			AND binding_table.oid = pg_catalog.to_regclass('qr_auth_store_bindings')
-			AND (SELECT count(*) FROM pg_catalog.pg_attribute
-				WHERE attrelid = instance_table.oid AND attnum > 0 AND NOT attisdropped AND NOT attnotnull
-				AND (
-					(attname IN ('qr_auth_store_id', 'qr_auth_generation') AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
-					OR (attname = 'qr_credential_fingerprint' AND atttypid = 'pg_catalog.text'::pg_catalog.regtype)
-				)) = 3
-		)`).
+		Where(qrAuthStoreSchemaPresent).
 		Take(&binding).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrQRPairingCredentialUncertain

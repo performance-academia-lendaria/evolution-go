@@ -593,7 +593,7 @@ func TestRepeatedStartPreservesLatestPendingSettings(t *testing.T) {
 			original := &ClientData{Instance: &instance_model.Instance{Id: "test", Webhook: "http://old.invalid"}}
 			latest := &ClientData{Instance: &instance_model.Instance{Id: "test", Webhook: "http://new.invalid"}, Subscriptions: []string{"Archive"}}
 			run := &clientRun{ctx: ctx, cancel: cancel, writes: &instanceWrites{}, stopped: make(chan struct{}), data: original}
-			w := &whatsmeowService{myClientPointer: new(runtime_registry.Map[*MyClient]), userInfoCache: cache.New(time.Minute, time.Minute)}
+			w := &whatsmeowService{config: &config.Config{}, myClientPointer: new(runtime_registry.Map[*MyClient]), userInfoCache: cache.New(time.Minute, time.Minute)}
 			if published {
 				w.myClientPointer.Set("test", &MyClient{ctx: ctx, Instance: original.Instance})
 			}

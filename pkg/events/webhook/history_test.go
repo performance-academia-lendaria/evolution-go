@@ -60,7 +60,7 @@ func TestLogoutFenceCoversEverySocketWrite(t *testing.T) {
 	result := make(chan error, 1)
 	go func() {
 		endpoint := "http://fixture.test/" + strings.Repeat("p", 4500)
-		result <- deliverConfirmedWebhook(ctx, []byte("fixture"), endpoint, "event-id", transport)
+		result <- deliverConfirmedWebhook(ctx, []byte("fixture"), endpoint, "event-id", transport, true)
 	}()
 	select {
 	case <-started:
@@ -101,7 +101,7 @@ func TestLogoutFenceReleasesBeforeHTTP2Response(t *testing.T) {
 		return send()
 	})
 	defer transport.CloseIdleConnections()
-	if err := deliverConfirmedWebhook(ctx, []byte("fixture"), server.URL, "event-id", transport); err != nil {
+	if err := deliverConfirmedWebhook(ctx, []byte("fixture"), server.URL, "event-id", transport, true); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -136,6 +136,67 @@ func TestLogoutReauthorizesRedirectAndRejectsHTTPFailure(t *testing.T) {
 		return send()
 	}); err == nil {
 		t.Fatal("the destination's HTTP rejection was acknowledged")
+	}
+}
+
+func TestLogoutFollowsSameHostHTTPSUpgrade(t *testing.T) {
+	const origin = "http://127.0.0.1"
+	const secure = "https://127.0.0.1"
+	https := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downgrade":
+			http.Redirect(w, r, origin+"/unexpected", http.StatusTemporaryRedirect)
+		default:
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != "fixture" || r.Method != http.MethodPost || r.Header.Get("Idempotency-Key") != "event-id" {
+				t.Errorf("upgrade changed the method, body or confirmation key: %v", err)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer https.Close()
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/unexpected":
+			t.Error("a TLS redirect sent the payload back to HTTP")
+		case "/other-port":
+			http.Redirect(w, r, "https://127.0.0.1:444/receive", http.StatusPermanentRedirect)
+		default:
+			http.Redirect(w, r, secure+r.URL.Path, http.StatusPermanentRedirect)
+		}
+	}))
+	defer plain.Close()
+	base := https.Client().Transport.(*http.Transport).Clone()
+	base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		switch address {
+		case "127.0.0.1:80":
+			address = plain.Listener.Addr().String()
+		case "127.0.0.1:443":
+			address = https.Listener.Addr().String()
+		default:
+			t.Errorf("unexpected redirect destination %q", address)
+			return nil, errors.New("unexpected redirect destination")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, address)
+	}
+	previous := http.DefaultTransport
+	http.DefaultTransport = base
+	defer func() { http.DefaultTransport = previous }()
+
+	p := &webhookProducer{}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := p.DeliverLogout(ctx, []byte("fixture"), origin+"/receive", "event-id", func(send func() error) error {
+		return send()
+	}); err != nil {
+		t.Fatalf("logout did not follow a same-host HTTPS upgrade: %v", err)
+	}
+	for _, path := range []string{"/downgrade", "/other-port"} {
+		if err := p.DeliverLogout(ctx, []byte("fixture"), origin+path, "event-id", func(send func() error) error {
+			return send()
+		}); err == nil {
+			t.Fatalf("logout followed an unauthorized redirect from %s", path)
+		}
 	}
 }
 
