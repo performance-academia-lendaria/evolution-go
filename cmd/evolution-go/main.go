@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -98,10 +99,16 @@ func init() {
 	}
 }
 
-func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, conn *amqp.Connection, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {
-	killChannel := new(runtime_registry.Map[chan bool])
-	clientPointer := new(runtime_registry.Map[*whatsmeow.Client])
+type eventProducers struct {
+	rabbitmq       producer_interfaces.Producer
+	webhook        producer_interfaces.Producer
+	websocket      producer_interfaces.Producer
+	nats           producer_interfaces.Producer
+	logger         *logger_wrapper.LoggerManager
+	serveWebsocket func(http.ResponseWriter, *http.Request, string)
+}
 
+func newEventProducers(config *config.Config, conn *amqp.Connection) eventProducers {
 	loggerWrapper := logger_wrapper.NewLoggerManager(config)
 
 	var rabbitmqProducer producer_interfaces.Producer
@@ -158,6 +165,19 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 		}
 	}
 
+	return eventProducers{
+		rabbitmq: rabbitmqProducer, webhook: webhookProducer, websocket: websocketProducer, nats: natsProducer,
+		logger: loggerWrapper, serveWebsocket: func(w http.ResponseWriter, r *http.Request, instanceID string) {
+			websocket_producer.ServeWs(w, r, instanceID, websocketProducer)
+		},
+	}
+}
+
+func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, producers eventProducers, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {
+	killChannel := new(runtime_registry.Map[chan bool])
+	clientPointer := new(runtime_registry.Map[*whatsmeow.Client])
+	loggerWrapper := producers.logger
+
 	var mediaStorage storage_interfaces.MediaStorage
 	var err error
 	if config.MinioEnabled {
@@ -186,13 +206,13 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 		config,
 		killChannel,
 		clientPointer,
-		rabbitmqProducer,
-		webhookProducer,
-		websocketProducer,
+		producers.rabbitmq,
+		producers.webhook,
+		producers.websocket,
 		sqliteDB,
 		exPath,
 		mediaStorage,
-		natsProducer,
+		producers.nats,
 		loggerWrapper,
 	)
 	instanceService := instance_service.NewInstanceService(
@@ -274,7 +294,7 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 			return
 		}
 
-		websocket_producer.ServeWs(c.Writer, c.Request, instanceId, websocketProducer)
+		producers.serveWebsocket(c.Writer, c.Request, instanceId)
 	})
 
 	return r
@@ -412,6 +432,8 @@ func readSavedQRAuthStores(ctx context.Context, db *gorm.DB, clientName string) 
 	return stores, nil
 }
 
+var errQRCutoverAuth = errors.New("QR cutover authentication database check")
+
 func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath string, stores []qrSavedAuthStore) error {
 	instances := instance_repository.NewInstanceRepository(db)
 	if err := instances.CheckQRHistoryRevocations(ctx); err != nil {
@@ -422,25 +444,25 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 	}
 	devices, err := qrauth.OpenDeviceStoreForRevocation(postgresAuthDSN, exPath)
 	if err != nil {
-		return fmt.Errorf("QR cutover authentication database check: %w", err)
+		return fmt.Errorf("%w: %w", errQRCutoverAuth, err)
 	}
 	defer devices.Close()
 	if err := devices.CheckPairingReceiptSchema(ctx); err != nil {
-		return fmt.Errorf("QR cutover authentication database check: %w", err)
+		return fmt.Errorf("%w: %w", errQRCutoverAuth, err)
 	}
 	if err := devices.HistoryQueueReady(ctx); err != nil {
-		return fmt.Errorf("QR cutover authentication database check: %w", err)
+		return fmt.Errorf("%w: %w", errQRCutoverAuth, err)
 	}
 	if len(stores) == 0 {
 		return nil
 	}
 	identity, err := devices.CutoverIdentity(ctx)
 	if err != nil {
-		return fmt.Errorf("QR cutover authentication database check: %w", err)
+		return fmt.Errorf("%w: %w", errQRCutoverAuth, err)
 	}
 	for _, saved := range stores {
 		if saved.StoreID != identity.StoreID.String() || saved.Generation != identity.Generation.String() {
-			return fmt.Errorf("QR cutover authentication database check: saved receipts belong to a different authentication store or generation")
+			return fmt.Errorf("%w: saved receipts belong to a different authentication store or generation", errQRCutoverAuth)
 		}
 	}
 	if err := instances.CheckQRAuthStore(ctx, identity.StoreID, identity.Generation); err != nil {
@@ -498,32 +520,46 @@ func configureQRHost(ctx context.Context, db *gorm.DB, cfg *config.Config, exPat
 	return nil
 }
 
-func initAuthDB(config *config.Config) (*sql.DB, string, error) {
-	if config.PostgresAuthDB != "" {
-		return nil, "", nil
-	}
-
-	ex, err := os.Executable()
-	if err != nil {
-		panic(err)
-	}
-	exPath := filepath.Dir(ex)
-
-	dbDirectory := exPath + "/dbdata"
-	_, err = os.Stat(dbDirectory)
-	if os.IsNotExist(err) {
-		errDir := os.MkdirAll(dbDirectory, 0751)
-		if errDir != nil {
-			panic("Could not create dbdata directory")
+func waitForQRAuth(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath string, resume func(context.Context)) error {
+	recovery, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resume(recovery)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	// Only committed notifications run here. There is no router or auth
+	// initialization until both stores pass the same normal startup check.
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			check, stop := context.WithTimeout(ctx, 5*time.Second)
+			err := configureQRHost(check, db, cfg, exPath)
+			stop()
+			if err == nil || !errors.Is(err, errQRCutoverAuth) {
+				return err
+			}
 		}
 	}
+}
 
-	db, err := sql.Open("sqlite", exPath+"/dbdata/users.db?_pragma=foreign_keys(1)&_busy_timeout=3000")
-	if err != nil {
-		return nil, "", err
+func initAuthDB(config *config.Config, exPath string) (*sql.DB, error) {
+	if config.PostgresAuthDB != "" {
+		return nil, nil
 	}
 
-	return db, exPath, nil
+	dbDirectory := filepath.Join(exPath, "dbdata")
+	if err := os.MkdirAll(dbDirectory, 0751); err != nil {
+		return nil, err
+	}
+	return sql.Open("sqlite", filepath.Join(dbDirectory, "users.db")+"?_pragma=foreign_keys(1)&_busy_timeout=3000")
 }
 
 func initPostgresAuthDB(config *config.Config) (*sql.DB, error) {
@@ -648,47 +684,23 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// Inicializar PostgreSQL AUTH
-	authDB, err := initPostgresAuthDB(cfg)
+	exe, err := os.Executable()
 	if err != nil {
 		log.Fatal(err)
 	}
-	if authDB != nil {
-		defer authDB.Close()
-	}
-
-	// Manter inicialização do SQLite
-	sqliteDB, exPath, err := initAuthDB(cfg)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if sqliteDB != nil {
-		defer sqliteDB.Close()
-	}
-
+	exPath := filepath.Dir(exe)
 	if err := migrate(db); err != nil {
 		log.Fatal(err)
 	}
 
-	qrCtx, cancelQRCheck := context.WithTimeout(context.Background(), 5*time.Second)
-	err = configureQRHost(qrCtx, db, cfg, exPath)
+	processCtx, stopProcess := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopProcess()
+	qrCtx, cancelQRCheck := context.WithTimeout(processCtx, 5*time.Second)
+	qrErr := configureQRHost(qrCtx, db, cfg, exPath)
 	cancelQRCheck()
-	if err != nil {
-		log.Fatal(err)
+	if qrErr != nil && !errors.Is(qrErr, errQRCutoverAuth) {
+		log.Fatal(qrErr)
 	}
-
-	// Include instance-specific proxies without exposing their credentials in logs.
-	go whatsmeow_service.RetryWAVersionInitialization(versionCtx, cfg, func(ctx context.Context) ([]string, error) {
-		return loadInstanceProxies(ctx, db, cfg.ClientName)
-	})
-
-	// Initialize core DB + license runtime
-	core.SetDB(db)
-	if err := core.MigrateDB(); err != nil {
-		log.Fatal("Failed to migrate runtime_configs: ", err)
-	}
-	tier := "evolution-go"
-	runtimeCtx := core.InitializeRuntime(tier, version, cfg.GlobalApiKey)
 
 	var conn *amqp.Connection
 
@@ -718,10 +730,49 @@ func main() {
 		logger.LogInfo("RabbitMQ URL not configured, skipping RabbitMQ connection")
 	}
 
-	// Graceful shutdown with heartbeat and pending device unlink work.
-	processCtx, stopProcess := context.WithCancel(context.Background())
-	defer stopProcess()
-	r := setupRouter(processCtx, db, authDB, sqliteDB, cfg, conn, exPath, runtimeCtx)
+	producers := newEventProducers(cfg, conn)
+	if qrErr != nil {
+		logger.LogWarn("QR authentication is unavailable. Resuming committed logout notices while checking the configured store.")
+		if err := waitForQRAuth(processCtx, db, cfg, exPath, func(ctx context.Context) {
+			whatsmeow_service.RecoverQRLogoutNotifications(ctx, cfg, instance_repository.NewInstanceRepository(db),
+				producers.rabbitmq, producers.webhook, producers.websocket, producers.nats, producers.logger)
+		}); err != nil {
+			if processCtx.Err() != nil {
+				return
+			}
+			log.Fatal(err)
+		}
+	}
+
+	authDB, err := initPostgresAuthDB(cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if authDB != nil {
+		defer authDB.Close()
+	}
+	sqliteDB, err := initAuthDB(cfg, exPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sqliteDB != nil {
+		defer sqliteDB.Close()
+	}
+
+	// Include instance-specific proxies without exposing their credentials in logs.
+	go whatsmeow_service.RetryWAVersionInitialization(versionCtx, cfg, func(ctx context.Context) ([]string, error) {
+		return loadInstanceProxies(ctx, db, cfg.ClientName)
+	})
+
+	// Initialize core DB + license runtime
+	core.SetDB(db)
+	if err := core.MigrateDB(); err != nil {
+		log.Fatal("Failed to migrate runtime_configs: ", err)
+	}
+	tier := "evolution-go"
+	runtimeCtx := core.InitializeRuntime(tier, version, cfg.GlobalApiKey)
+
+	r := setupRouter(processCtx, db, authDB, sqliteDB, cfg, producers, exPath, runtimeCtx)
 
 	core.StartHeartbeat(processCtx, runtimeCtx, startTime)
 
@@ -730,9 +781,6 @@ func main() {
 		Handler: r,
 	}
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
 	go func() {
 		logger.LogInfo("Iniciando servidor na porta %s", os.Getenv("SERVER_PORT"))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -740,7 +788,7 @@ func main() {
 		}
 	}()
 
-	<-quit
+	<-processCtx.Done()
 	logger.LogInfo("[SHUTDOWN] Signal received, shutting down...")
 
 	// Stop heartbeat loop

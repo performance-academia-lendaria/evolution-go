@@ -1,16 +1,23 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -82,13 +89,16 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 	if err := configureQRHost(ctx, db, other, basePath); err != nil || !other.QRReceiptSchemasUnavailable {
 		t.Fatalf("another host's proof made ordinary startup depend on a migration: %v", err)
 	}
-	if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !strings.Contains(err.Error(), "authentication database") ||
-		!cfg.QRReceiptSchemasUnavailable {
+	if err := configureQRHost(ctx, db, cfg, basePath); !errors.Is(err, errQRCutoverAuth) || !cfg.QRReceiptSchemasUnavailable {
 		t.Fatalf("the instance database alone allowed the protected host to start: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(basePath, "dbdata")); !os.IsNotExist(err) {
 		t.Fatalf("the check created a replacement authentication store: %v", err)
 	}
+
+	t.Run("committed logout during auth outage", func(t *testing.T) {
+		recoverCommittedQRLogout(t, db, cfg, basePath, storeID, generation)
+	})
 
 	if err := os.Mkdir(filepath.Join(basePath, "dbdata"), 0751); err != nil {
 		t.Fatal(err)
@@ -246,5 +256,89 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 	var after string
 	if err := db.Raw("SELECT xmin::text || to_jsonb(i)::text FROM instances i WHERE id = ?", id).Scan(&after).Error; err != nil || after != original {
 		t.Fatalf("the preflight changed the existing connection: %v", err)
+	}
+}
+
+func recoverCommittedQRLogout(t *testing.T, db *gorm.DB, cfg *config.Config, basePath string, storeID, generation uuid.UUID) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	callbacks := make(chan string, 1)
+	callback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event struct {
+			Event      string
+			InstanceID string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil || event.Event != "LoggedOut" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		callbacks <- event.InstanceID
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer callback.Close()
+
+	id := uuid.New()
+	jid := "15557654321:42@s.whatsapp.net"
+	fingerprint := strings.Repeat("c", 64)
+	if err := db.Exec(`INSERT INTO instances
+		(id, name, token, jid, connected, client_name, qr_auth_store_id, qr_auth_generation, qr_credential_fingerprint, webhook, events)
+		VALUES (?, 'fixture', 'fixture', ?, true, ?, ?, ?, ?, ?, 'CONNECTION')`,
+		id, jid, cfg.ClientName, storeID, generation, fingerprint, callback.URL).Error; err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec("DELETE FROM instances WHERE id = ?", id)
+
+	instances := instance_repository.NewInstanceRepository(db)
+	onConnect := true
+	proof := instance_model.QRHistoryRevocation{
+		InstanceID: id, AuthStoreID: storeID, AuthGeneration: generation, JID: jid, CredentialFingerprint: fingerprint,
+		ClientName: cfg.ClientName, NotifyLogout: true, OnConnect: &onConnect,
+	}
+	if current, err := instances.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil || !current {
+		t.Fatalf("fixture could not commit a notice before restart: %v", err)
+	}
+	cfg.LogDirectory = t.TempDir()
+	cfg.NatsUrl = "nats://127.0.0.1:0"
+	producers := newEventProducers(cfg, nil)
+	done := make(chan error, 1)
+	go func() {
+		done <- waitForQRAuth(ctx, db, cfg, basePath, func(recovery context.Context) {
+			whatsmeow_service.RecoverQRLogoutNotifications(recovery, cfg, instances,
+				producers.rabbitmq, producers.webhook, producers.websocket, producers.nats, producers.logger)
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("the worker did not stay in recovery until canceled: %v", err)
+		}
+	}()
+
+	select {
+	case delivered := <-callbacks:
+		if delivered != id.String() {
+			t.Fatalf("the worker notified a different assignment: %s", delivered)
+		}
+	case <-ctx.Done():
+		t.Fatal("a committed logout was stranded while authentication was unavailable")
+	}
+	for {
+		var completed bool
+		if err := db.WithContext(ctx).Raw(`SELECT notification_completed_at IS NOT NULL
+			FROM qr_history_revocations WHERE instance_id = ?`, id).Scan(&completed).Error; err != nil {
+			t.Fatal(err)
+		}
+		if completed {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the worker did not commit the successful delivery")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if _, err := os.Stat(filepath.Join(basePath, "dbdata")); !os.IsNotExist(err) {
+		t.Fatalf("independent recovery created a replacement authentication store: %v", err)
 	}
 }

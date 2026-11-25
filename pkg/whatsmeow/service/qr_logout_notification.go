@@ -9,9 +9,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evolution-foundation/evolution-go/pkg/config"
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	"gorm.io/gorm"
 )
@@ -36,6 +38,18 @@ const maxLogoutDestinations = 7
 const logoutWorkTimeout = maxLogoutDestinations*(historyDeliveryTimeout+time.Second+historyDatabaseTimeout) + 3*historyDatabaseTimeout
 const logoutClaimLease = logoutWorkTimeout + 15*time.Second
 const logoutWorkerLimit = 4
+
+// RecoverQRLogoutNotifications only uses the instance ledger and event
+// producers. It can deliver committed notices before opening the device store.
+func RecoverQRLogoutNotifications(ctx context.Context, cfg *config.Config, instances instance_repository.InstanceRepository,
+	rabbitmq, webhook, websocket, nats producer_interfaces.Producer, logger *logger_wrapper.LoggerManager,
+) {
+	worker := &whatsmeowService{
+		config: cfg, instanceRepository: instances, rabbitmqProducer: rabbitmq, webhookProducer: webhook,
+		websocketProducer: websocket, natsProducer: nats, loggerWrapper: logger,
+	}
+	worker.resumeQRLogoutNotifications(ctx, cfg.ClientName)
+}
 
 func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owner string) {
 	var workers sync.WaitGroup
