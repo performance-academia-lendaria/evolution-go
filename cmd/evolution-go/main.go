@@ -108,7 +108,7 @@ type eventProducers struct {
 	serveWebsocket func(http.ResponseWriter, *http.Request, string)
 }
 
-func newEventProducers(config *config.Config, conn *amqp.Connection) eventProducers {
+func newEventProducers(config *config.Config, conn *amqp.Connection, recovering bool) eventProducers {
 	loggerWrapper := logger_wrapper.NewLoggerManager(config)
 
 	var rabbitmqProducer producer_interfaces.Producer
@@ -135,7 +135,9 @@ func newEventProducers(config *config.Config, conn *amqp.Connection) eventProduc
 	}
 
 	var natsProducer producer_interfaces.Producer
-	if config.NatsUrl != "" {
+	if recovering {
+		natsProducer = nats_producer.NewNatsLogoutPublisher(config.NatsUrl)
+	} else if config.NatsUrl != "" {
 		logger.LogInfo("NATS enabled")
 		natsProducer = nats_producer.NewNatsProducer(
 			config.NatsUrl,
@@ -434,6 +436,18 @@ func readSavedQRAuthStores(ctx context.Context, db *gorm.DB, clientName string) 
 
 var errQRCutoverAuth = errors.New("QR cutover authentication database check")
 
+type qrCutoverAuthError struct {
+	stage string
+	cause error
+}
+
+func (err qrCutoverAuthError) Error() string {
+	return fmt.Sprintf("%s: %s: %v", errQRCutoverAuth, err.stage, err.cause)
+}
+
+func (err qrCutoverAuthError) Is(target error) bool { return target == errQRCutoverAuth }
+func (err qrCutoverAuthError) Unwrap() error        { return err.cause }
+
 func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath string, stores []qrSavedAuthStore) error {
 	instances := instance_repository.NewInstanceRepository(db)
 	if err := instances.CheckQRHistoryRevocations(ctx); err != nil {
@@ -444,25 +458,25 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 	}
 	devices, err := qrauth.OpenDeviceStoreForRevocation(postgresAuthDSN, exPath)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errQRCutoverAuth, err)
+		return qrCutoverAuthError{stage: "could not open the configured store", cause: err}
 	}
 	defer devices.Close()
 	if err := devices.CheckPairingReceiptSchema(ctx); err != nil {
-		return fmt.Errorf("%w: %w", errQRCutoverAuth, err)
+		return qrCutoverAuthError{stage: "pairing credential schema check failed", cause: err}
 	}
 	if err := devices.HistoryQueueReady(ctx); err != nil {
-		return fmt.Errorf("%w: %w", errQRCutoverAuth, err)
+		return qrCutoverAuthError{stage: "history and notification schema check failed", cause: err}
 	}
 	if len(stores) == 0 {
 		return nil
 	}
 	identity, err := devices.CutoverIdentity(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errQRCutoverAuth, err)
+		return qrCutoverAuthError{stage: "could not verify the device store identity", cause: err}
 	}
 	for _, saved := range stores {
 		if saved.StoreID != identity.StoreID.String() || saved.Generation != identity.Generation.String() {
-			return fmt.Errorf("%w: saved receipts belong to a different authentication store or generation", errQRCutoverAuth)
+			return qrCutoverAuthError{stage: "device store identity check failed", cause: errors.New("saved receipts belong to a different authentication store or generation")}
 		}
 	}
 	if err := instances.CheckQRAuthStore(ctx, identity.StoreID, identity.Generation); err != nil {
@@ -520,19 +534,28 @@ func configureQRHost(ctx context.Context, db *gorm.DB, cfg *config.Config, exPat
 	return nil
 }
 
-func waitForQRAuth(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath string, resume func(context.Context)) error {
-	recovery, cancel := context.WithCancel(ctx)
+func waitForQRAuth(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath string, initial error, resume func(context.Context, <-chan struct{})) error {
+	stopClaims := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		resume(recovery)
+		resume(ctx, stopClaims)
 	}()
 	defer func() {
-		cancel()
+		close(stopClaims)
 		<-done
 	}()
 	// Only committed notifications run here. There is no router or auth
 	// initialization until both stores pass the same normal startup check.
+	var lastStage string
+	logStage := func(err error) {
+		var failure qrCutoverAuthError
+		if errors.As(err, &failure) && failure.stage != lastStage {
+			lastStage = failure.stage
+			logger.LogWarn("QR auth recovery is waiting: %s", lastStage)
+		}
+	}
+	logStage(initial)
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
@@ -546,6 +569,7 @@ func waitForQRAuth(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath 
 			if err == nil || !errors.Is(err, errQRCutoverAuth) {
 				return err
 			}
+			logStage(err)
 		}
 	}
 }
@@ -702,6 +726,20 @@ func main() {
 		log.Fatal(qrErr)
 	}
 
+	if qrErr != nil {
+		logger.LogWarn("QR authentication is unavailable. Resuming committed logout notices while checking the configured store.")
+		recovery := newEventProducers(cfg, nil, true)
+		if err := waitForQRAuth(processCtx, db, cfg, exPath, qrErr, func(ctx context.Context, stopClaims <-chan struct{}) {
+			whatsmeow_service.RecoverQRLogoutNotifications(ctx, stopClaims, cfg, instance_repository.NewInstanceRepository(db),
+				recovery.rabbitmq, recovery.webhook, recovery.websocket, recovery.nats, recovery.logger)
+		}); err != nil {
+			if processCtx.Err() != nil {
+				return
+			}
+			log.Fatal(err)
+		}
+	}
+
 	var conn *amqp.Connection
 
 	if cfg.AmqpUrl != "" {
@@ -728,20 +766,6 @@ func main() {
 		}
 	} else {
 		logger.LogInfo("RabbitMQ URL not configured, skipping RabbitMQ connection")
-	}
-
-	producers := newEventProducers(cfg, conn)
-	if qrErr != nil {
-		logger.LogWarn("QR authentication is unavailable. Resuming committed logout notices while checking the configured store.")
-		if err := waitForQRAuth(processCtx, db, cfg, exPath, func(ctx context.Context) {
-			whatsmeow_service.RecoverQRLogoutNotifications(ctx, cfg, instance_repository.NewInstanceRepository(db),
-				producers.rabbitmq, producers.webhook, producers.websocket, producers.nats, producers.logger)
-		}); err != nil {
-			if processCtx.Err() != nil {
-				return
-			}
-			log.Fatal(err)
-		}
 	}
 
 	authDB, err := initPostgresAuthDB(cfg)
@@ -772,6 +796,7 @@ func main() {
 	tier := "evolution-go"
 	runtimeCtx := core.InitializeRuntime(tier, version, cfg.GlobalApiKey)
 
+	producers := newEventProducers(cfg, conn, false)
 	r := setupRouter(processCtx, db, authDB, sqliteDB, cfg, producers, exPath, runtimeCtx)
 
 	core.StartHeartbeat(processCtx, runtimeCtx, startTime)

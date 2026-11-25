@@ -220,6 +220,10 @@ func (r logoutDrainRepository) WithQRLogoutAssignment(ctx context.Context, job *
 	return use(instance)
 }
 
+func (r logoutDrainRepository) SaveQRLogoutProgress(ctx context.Context, _ *instance_model.QRLogoutNotification, _ string) error {
+	return ctx.Err()
+}
+
 func (r logoutDrainRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
 	if err := r.WithQRLogoutAssignment(ctx, job, check); err != nil {
 		return err
@@ -263,6 +267,51 @@ func TestLogoutWorkersDrainWithoutWaitingForSlowJob(t *testing.T) {
 		synctest.Wait()
 		if got := len(repo.completed); got != total-1 {
 			t.Fatalf("completed %d healthy jobs before the first poll, want %d", got, total-1)
+		}
+	})
+}
+
+func TestLogoutRecoveryCompletesInFlightNoticeWhenAuthReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stopClaims, entered, accepted, done := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		repo := logoutDrainRepository{
+			jobs: make(chan *instance_model.QRLogoutNotification, 1), completed: make(chan uuid.UUID, 1), slow: uuid.New(),
+		}
+		repo.jobs <- &instance_model.QRLogoutNotification{
+			QRHistoryRevocation:               instance_model.QRHistoryRevocation{InstanceID: repo.slow},
+			NotificationConfirmedDestinations: "{}",
+		}
+		cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: t.TempDir()}
+		broker := logoutFixtureBroker{publish: func(ctx context.Context, _, _ string) error {
+			close(entered)
+			select {
+			case <-accepted:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}}
+		go func() {
+			RecoverQRLogoutNotifications(t.Context(), stopClaims, cfg, repo, broker, nil, nil, nil, logger_wrapper.NewLoggerManager(cfg))
+			close(done)
+		}()
+		<-entered
+		close(stopClaims)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("the handoff stopped an authorized send before its confirmation")
+		default:
+		}
+		close(accepted)
+		<-done
+		select {
+		case completed := <-repo.completed:
+			if completed != repo.slow {
+				t.Fatal("the handoff completed a different notification")
+			}
+		default:
+			t.Fatal("the authorized send did not persist its completion")
 		}
 	})
 }

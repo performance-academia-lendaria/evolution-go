@@ -41,28 +41,37 @@ const logoutWorkerLimit = 4
 
 // RecoverQRLogoutNotifications only uses the instance ledger and event
 // producers. It can deliver committed notices before opening the device store.
-func RecoverQRLogoutNotifications(ctx context.Context, cfg *config.Config, instances instance_repository.InstanceRepository,
+func RecoverQRLogoutNotifications(ctx context.Context, stopClaims <-chan struct{}, cfg *config.Config, instances instance_repository.InstanceRepository,
 	rabbitmq, webhook, websocket, nats producer_interfaces.Producer, logger *logger_wrapper.LoggerManager,
 ) {
 	worker := &whatsmeowService{
 		config: cfg, instanceRepository: instances, rabbitmqProducer: rabbitmq, webhookProducer: webhook,
 		websocketProducer: websocket, natsProducer: nats, loggerWrapper: logger,
 	}
-	worker.resumeQRLogoutNotifications(ctx, cfg.ClientName)
+	worker.resumeQRLogoutNotificationsUntil(ctx, cfg.ClientName, stopClaims)
 }
 
 func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owner string) {
+	w.resumeQRLogoutNotificationsUntil(ctx, owner, nil)
+}
+
+func (w *whatsmeowService) resumeQRLogoutNotificationsUntil(ctx context.Context, owner string, stopClaims <-chan struct{}) {
 	var workers sync.WaitGroup
 	for range logoutWorkerLimit {
-		workers.Go(func() { w.drainQRLogoutNotifications(ctx, owner) })
+		workers.Go(func() { w.drainQRLogoutNotifications(ctx, owner, stopClaims) })
 	}
 	workers.Wait()
 }
 
-func (w *whatsmeowService) drainQRLogoutNotifications(ctx context.Context, owner string) {
+func (w *whatsmeowService) drainQRLogoutNotifications(ctx context.Context, owner string, stopClaims <-chan struct{}) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		select {
+		case <-stopClaims:
+			return
+		default:
+		}
 		claimed, err := w.deliverNextQRLogout(ctx, owner)
 		if err != nil && ctx.Err() == nil {
 			w.loggerWrapper.GetLogger(owner).LogWarn("QR logout notification remains pending")
@@ -72,6 +81,8 @@ func (w *whatsmeowService) drainQRLogoutNotifications(ctx context.Context, owner
 		}
 		select {
 		case <-ctx.Done():
+			return
+		case <-stopClaims:
 			return
 		case <-ticker.C:
 		}

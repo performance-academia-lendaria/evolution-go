@@ -300,11 +300,11 @@ func recoverCommittedQRLogout(t *testing.T, db *gorm.DB, cfg *config.Config, bas
 	}
 	cfg.LogDirectory = t.TempDir()
 	cfg.NatsUrl = "nats://127.0.0.1:0"
-	producers := newEventProducers(cfg, nil)
+	producers := newEventProducers(cfg, nil, true)
 	done := make(chan error, 1)
 	go func() {
-		done <- waitForQRAuth(ctx, db, cfg, basePath, func(recovery context.Context) {
-			whatsmeow_service.RecoverQRLogoutNotifications(recovery, cfg, instances,
+		done <- waitForQRAuth(ctx, db, cfg, basePath, nil, func(recovery context.Context, stopClaims <-chan struct{}) {
+			whatsmeow_service.RecoverQRLogoutNotifications(recovery, stopClaims, cfg, instances,
 				producers.rabbitmq, producers.webhook, producers.websocket, producers.nats, producers.logger)
 		})
 	}()
