@@ -61,11 +61,17 @@ var postgresHistoryRevocationSchema string
 //go:embed history_revocation_sqlite.sql
 var sqliteHistoryRevocationSchema string
 
+//go:embed logout_notification_postgres.sql
+var postgresLogoutNotificationSchema string
+
+//go:embed logout_notification_sqlite.sql
+var sqliteLogoutNotificationSchema string
+
 // Migrate installs the proof tables without attaching an identity to the store.
 func Migrate(ctx context.Context, db *sql.DB, driver string) error {
 	switch driver {
 	case "postgres":
-		return MigratePostgres(ctx, db, postgresSchema+"\n"+postgresHistorySchema+"\n"+postgresHistoryRevocationSchema)
+		return MigratePostgres(ctx, db, postgresSchema+"\n"+postgresHistorySchema+"\n"+postgresHistoryRevocationSchema+"\n"+postgresLogoutNotificationSchema)
 	case "sqlite":
 		return migrateSQLite(ctx, db)
 	default:
@@ -87,6 +93,16 @@ func migrateSQLite(ctx context.Context, db *sql.DB) error {
 	}
 	if _, err := tx.ExecContext(ctx, sqliteHistoryRevocationSchema); err != nil {
 		return fmt.Errorf("install QR history revocation outbox: %w", err)
+	}
+	var installed bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM
+		pragma_table_info('qr_auth_history_revocation_outbox', 'main') WHERE name = 'on_connect')`).Scan(&installed); err != nil {
+		return err
+	}
+	if !installed {
+		if _, err := tx.ExecContext(ctx, sqliteLogoutNotificationSchema); err != nil {
+			return fmt.Errorf("install QR auth logout state: %w", err)
+		}
 	}
 	return tx.Commit()
 }

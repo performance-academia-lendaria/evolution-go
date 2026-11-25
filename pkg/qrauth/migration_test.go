@@ -296,7 +296,7 @@ func assertEmptyAuthSchema(t *testing.T, db *sql.DB) {
 	if err := db.QueryRowContext(t.Context(), `SELECT
 		(SELECT COUNT(*) FROM qr_auth_store_identity),
 		(SELECT COUNT(*) FROM qr_auth_pairing_attempts),
-		(SELECT COUNT(*) FROM qr_auth_history_revocation_outbox)`).Scan(&identities, &attempts, &revocations); err != nil {
+		(SELECT COUNT(*) FROM qr_auth_history_revocation_outbox WHERE on_connect IS NULL)`).Scan(&identities, &attempts, &revocations); err != nil {
 		t.Fatal(err)
 	}
 	if identities != 0 || attempts != 0 || revocations != 0 {

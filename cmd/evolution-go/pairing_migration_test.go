@@ -92,7 +92,8 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	}
 	var historyIndex bool
 	if err := db.Raw(`SELECT to_regclass('qr_history_revocations') IS NOT NULL
-		AND to_regclass('idx_qr_history_revocations_pending') IS NOT NULL`).Scan(&historyIndex).Error; err != nil || !historyIndex {
+		AND to_regclass('idx_qr_history_revocations_pending') IS NOT NULL
+		AND to_regclass('idx_qr_logout_notifications_pending') IS NOT NULL`).Scan(&historyIndex).Error; err != nil || !historyIndex {
 		t.Fatalf("explicit QR migration did not install the revocation queue and due index: %v", err)
 	}
 	var column struct {
