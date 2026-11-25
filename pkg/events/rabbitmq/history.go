@@ -65,10 +65,16 @@ func (p *rabbitMQProducer) PublishHistory(ctx context.Context, queue string, pay
 	if !accepted {
 		return errors.New("RabbitMQ refused the history publication")
 	}
+	return rejectReturnedHistory(returned)
+}
+
+func rejectReturnedHistory(returned <-chan amqp.Return) error {
 	select {
-	case <-returned:
-		return errors.New("RabbitMQ returned the history publication")
+	case _, ok := <-returned:
+		if ok {
+			return errors.New("RabbitMQ returned the history publication")
+		}
 	default:
-		return nil
 	}
+	return nil
 }

@@ -12,6 +12,7 @@ import (
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
+	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
@@ -50,8 +51,11 @@ func (mycli *MyClient) queueReceiptHistory(messageID types.MessageID, notificati
 	session := mycli.run.receiptSession
 	ctx, cancel := context.WithTimeout(mycli.run.ctx, historyDatabaseTimeout)
 	defer cancel()
-	_, err = mycli.withHistoryInstance(ctx, func() error {
-		return session.history.Enqueue(ctx, messageID, payload)
+	err = mycli.withReceiptHistoryGate(ctx, func(ctx context.Context) error {
+		_, err := mycli.withHistoryInstance(ctx, func() error {
+			return session.history.Enqueue(ctx, messageID, payload)
+		})
+		return err
 	})
 	select {
 	case session.historyWake <- struct{}{}:
@@ -68,7 +72,7 @@ func (mycli *MyClient) withHistoryInstance(ctx context.Context, check func() err
 	proof := &mycli.run.receiptSession.historyProof
 	jid := proof.JID.String()
 	run := mycli.run
-	if !mycli.hasConfirmedPairing(jid) || (run.writes != nil && run.writes.fence.Load() != nil) {
+	if run.receiptSession.historyRevoked.Load() || !mycli.hasConfirmedPairing(jid) || (run.writes != nil && run.writes.fence.Load() != nil) {
 		return nil, ErrQRPairingPending
 	}
 	instance, err := mycli.instanceRepository.GetInstanceByIDContext(ctx, mycli.userID)
@@ -91,7 +95,7 @@ func (mycli *MyClient) runReceiptHistory() {
 	}
 	session := run.receiptSession
 	ctx := run.ctx
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && !session.historyRevoked.Load() {
 		claimCtx, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 		job, due, err := session.history.Claim(claimCtx, time.Now(), historyClaimTimeout)
 		cancel()
@@ -180,12 +184,18 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 			}
 			return err
 		}
-		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, func(ctx context.Context, send func(context.Context) error) error {
-			return mycli.withReceiptHistorySend(ctx, check, send)
-		}, save); err != nil {
+		withCurrentRoute := func(ctx context.Context, use func(context.Context) error) error {
+			return mycli.withReceiptHistoryGate(ctx, func(ctx context.Context) error {
+				if err := check(ctx); err != nil {
+					return err
+				}
+				return use(ctx)
+			})
+		}
+		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, withCurrentRoute, save); err != nil {
 			return err
 		}
-		return session.history.Accepted(ctx, job)
+		return withCurrentRoute(ctx, func(ctx context.Context) error { return session.history.Accepted(ctx, job) })
 	case qrauth.HistoryReceiptPending:
 		if err := socket.SendProtocolMessageReceipt(ctx, job.MessageID, types.ReceiptTypeHistorySync); err != nil {
 			return err
@@ -196,9 +206,8 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 	}
 }
 
-// Hold the local removal gate through the bounded send. Removal and sends
-// can never begin concurrently for the same instance.
-func (mycli *MyClient) withReceiptHistorySend(ctx context.Context, check func(context.Context) error, send func(context.Context) error) error {
+// Serialize history changes and bounded sends with removal and route changes.
+func (mycli *MyClient) withReceiptHistoryGate(ctx context.Context, use func(context.Context) error) error {
 	writes := mycli.run.writes
 	if writes == nil || !writes.mu.TryRLock() {
 		return ErrQRPairingPending
@@ -207,13 +216,42 @@ func (mycli *MyClient) withReceiptHistorySend(ctx context.Context, check func(co
 	if writes.retired || writes.fence.Load() != nil {
 		return ErrQRPairingPending
 	}
-	if err := check(ctx); err != nil {
-		return err
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return send(ctx)
+	return use(ctx)
+}
+
+func (mycli *MyClient) purgeRevokedReceiptHistory(event *events.LoggedOut) error {
+	if event.Reason != events.ConnectFailureLoggedOut {
+		return nil
+	}
+
+	run := mycli.run
+	session := run.receiptSession
+	session.historyRevoked.Store(true)
+	session.mu.Lock()
+	history := session.history
+	session.mu.Unlock()
+	if history == nil {
+		if session.restored == nil {
+			return nil
+		}
+		id, err := uuid.Parse(mycli.userID)
+		if err != nil {
+			return err
+		}
+		history = run.pairingDevices.HistoryQueue(id, *session.restored)
+	}
+	// The SDK has verified revocation, but its guarded deletion intentionally
+	// preserves the credential. Stop using its history and erase only its queue.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), 7*time.Second)
+	defer cancel()
+	if err := run.writes.lock(ctx); err != nil {
+		return err
+	}
+	defer run.writes.mu.Unlock()
+	return history.PurgeRevoked(ctx)
 }
 
 type confirmedWebhook interface {

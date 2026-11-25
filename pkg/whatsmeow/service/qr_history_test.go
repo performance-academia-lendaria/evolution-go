@@ -38,10 +38,14 @@ const historyFixtureJID = "15551234007:42@s.whatsapp.net"
 
 type historyFixtureRepository struct {
 	instance_repository.InstanceRepository
-	instance *instance_model.Instance
+	instance     *instance_model.Instance
+	readInstance func() *instance_model.Instance
 }
 
 func (r historyFixtureRepository) GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error) {
+	if r.readInstance != nil {
+		return r.readInstance(), nil
+	}
 	return r.instance, nil
 }
 
@@ -148,7 +152,7 @@ func retryWithSQLiteWriter(t *testing.T, ctx context.Context, raw *sql.DB, opera
 	}
 }
 
-func testHistoryReadOnlyRole(t *testing.T, raw *sql.DB, devices *qrauth.DeviceStore, schema string) {
+func testHistoryRuntimePermissions(t *testing.T, raw *sql.DB, devices *qrauth.DeviceStore, schema string) {
 	t.Helper()
 	ctx := t.Context()
 	raw.SetMaxOpenConns(1)
@@ -177,9 +181,17 @@ func testHistoryReadOnlyRole(t *testing.T, raw *sql.DB, devices *qrauth.DeviceSt
 	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications").Scan(&count); err != nil {
 		t.Fatalf("the test role must be able to read the history queue: %v", err)
 	}
-	var permission *pgconn.PgError
-	if err := devices.HistoryQueueReady(ctx); !errors.As(err, &permission) || permission.Code != "42501" {
-		t.Fatalf("history preflight allowed a role without insert permission: %v", err)
+	for _, privilege := range []string{"INSERT", "UPDATE", "DELETE"} {
+		var permission *pgconn.PgError
+		if err := devices.HistoryQueueReady(ctx); !errors.As(err, &permission) || permission.Code != "42501" {
+			t.Fatalf("history preflight allowed a role without %s permission: %v", privilege, err)
+		}
+		exec("RESET ROLE")
+		exec("GRANT " + privilege + " ON qr_auth_history_notifications TO " + role)
+		exec("SET ROLE " + role)
+	}
+	if err := devices.HistoryQueueReady(ctx); err != nil {
+		t.Fatalf("history preflight rejected the runtime grants: %v", err)
 	}
 }
 
@@ -225,7 +237,7 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			}
 
 			if dialect == "postgres" {
-				testHistoryReadOnlyRole(t, raw, devices, schema)
+				testHistoryRuntimePermissions(t, raw, devices, schema)
 			}
 			if _, err := raw.ExecContext(ctx, "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", uuid.New(), uuid.New()); err != nil {
 				t.Fatal(err)
@@ -341,6 +353,22 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 					t.Fatal("the confirmation was not retained after SQLite contention")
 				}
 			}
+			original := client.instanceRepository.(historyFixtureRepository)
+			before := *original.instance
+			before.Webhook = ""
+			reads := 0
+			client.instanceRepository = historyFixtureRepository{readInstance: func() *instance_model.Instance {
+				reads++
+				if reads == 1 {
+					return &before
+				}
+				return original.instance
+			}}
+			if err := client.processReceiptHistory(ctx, socket, job); !errors.Is(err, ErrQRPairingPending) || requests.Load() != 0 {
+				t.Fatalf("history was cleared while a new destination was being enabled: %v", err)
+			}
+			client.instanceRepository = original
+
 			downloads := socket.downloads
 			socket.failDownload = true
 			if err := client.processReceiptHistory(ctx, socket, job); err == nil || requests.Load() != 1 {
@@ -389,6 +417,32 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			if retry := claim(); retry.MessageID != older.MessageID {
 				t.Fatal("a newer item overtook an overdue retry")
 			}
+			if !otherInstance.handleReceiptEvent(receiptHistoryMessage(t, "separate-scope")) {
+				t.Fatal("could not stage a separate queue to verify scoped revocation")
+			}
+			if err := client.purgeRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureMainDeviceGone}); err != nil {
+				t.Fatal(err)
+			}
+			var pending int
+			if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1 AND state <> 'complete'", id).Scan(&pending); err != nil || pending != 2 {
+				t.Fatalf("ambiguous logout erased history: pending=%d, err=%v", pending, err)
+			}
+			if err := client.purgeRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.purgeRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); err != nil {
+				t.Fatalf("repeated confirmed revocation did not remain idempotent: %v", err)
+			}
+			if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM qr_auth_history_notifications").Scan(&pending); err != nil || pending != 1 {
+				t.Fatalf("confirmed revocation did not purge just its queue: retained=%d, err=%v", pending, err)
+			}
+			if client.handleReceiptEvent(receiptHistoryMessage(t, "after-revocation")) {
+				t.Fatal("the revoked session acknowledged another history notification")
+			}
+			if saved, err := devices.GetDevice(ctx, device.GetJID()); err != nil || qrauth.Fingerprint(saved) != qrauth.Fingerprint(device) {
+				t.Fatalf("history cleanup changed the guarded credential: %v", err)
+			}
+
 			remove := func() error { return devices.DeleteDevice(ctx, device) }
 			if dialect == "sqlite" {
 				retryWithSQLiteWriter(t, ctx, raw, remove)

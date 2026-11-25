@@ -3,6 +3,7 @@ package whatsmeow_service
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -15,15 +16,16 @@ import (
 const pendingSessionEvents = 128
 
 type receiptSession struct {
-	ready        chan struct{}
-	restored     *qrauth.PairingAttempt
-	authIdentity qrauth.Identity
-	historyProof qrauth.PairingAttempt
-	history      *qrauth.HistoryQueue
-	historyWake  chan struct{}
-	mu           sync.Mutex
-	opening      bool
-	events       []any
+	ready          chan struct{}
+	restored       *qrauth.PairingAttempt
+	authIdentity   qrauth.Identity
+	historyProof   qrauth.PairingAttempt
+	history        *qrauth.HistoryQueue
+	historyWake    chan struct{}
+	historyRevoked atomic.Bool
+	mu             sync.Mutex
+	opening        bool
+	events         []any
 }
 
 type receiptAppStateStore struct {
@@ -113,8 +115,14 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 			}
 		}
 		return true
+	case *events.LoggedOut:
+		if err := mycli.purgeRevokedReceiptHistory(evt); err != nil {
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] History cleanup after verified revocation did not finish", mycli.userID)
+		}
+		mycli.handleEvent(event, "")
+		return true
 	case *events.QR, *events.PairError, *events.PairPasskeyRequest, *events.PairPasskeyConfirmation,
-		*events.PairPasskeyError, *events.Disconnected, *events.ConnectFailure, *events.LoggedOut,
+		*events.PairPasskeyError, *events.Disconnected, *events.ConnectFailure,
 		*events.TemporaryBan, *events.StreamReplaced:
 		mycli.handleEvent(event, "")
 		return true
@@ -185,7 +193,7 @@ func (mycli *MyClient) openReceiptSession(event *events.Connected, jid string) {
 	run := mycli.run
 	session := run.receiptSession
 	session.mu.Lock()
-	if session.opening {
+	if session.opening || session.historyRevoked.Load() {
 		session.mu.Unlock()
 		return
 	}

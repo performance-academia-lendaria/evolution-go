@@ -125,11 +125,11 @@ func TestQRHistorySendAndRemovalUseTheSameGate(t *testing.T) {
 	checked := make(chan struct{})
 	sent := make(chan error, 1)
 	go func() {
-		sent <- client.withReceiptHistorySend(t.Context(), func(context.Context) error {
+		sent <- client.withReceiptHistoryGate(t.Context(), func(context.Context) error {
 			close(validating)
 			<-checked
 			return nil
-		}, func(context.Context) error { return nil })
+		})
 	}()
 	<-validating
 	removeCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
@@ -143,10 +143,10 @@ func TestQRHistorySendAndRemovalUseTheSameGate(t *testing.T) {
 		t.Fatalf("history and removal did not serialize: publish=%v remove=%v", sendErr, err)
 	}
 	err = w.RemoveQRInstance(t.Context(), id, true, func(func() bool) (string, *instance_model.Instance, error) {
-		err := client.withReceiptHistorySend(t.Context(), func(context.Context) error {
+		err := client.withReceiptHistoryGate(t.Context(), func(context.Context) error {
 			t.Error("a live send began during removal")
 			return nil
-		}, func(context.Context) error { return nil })
+		})
 		return "", nil, err
 	})
 	if !errors.Is(err, ErrQRPairingPending) {

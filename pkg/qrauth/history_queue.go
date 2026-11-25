@@ -75,11 +75,18 @@ func (s *DeviceStore) HistoryQueueReady(ctx context.Context) error {
 			if err := rows.Close(); err != nil {
 				return err
 			}
-			// An insert that selects no rows checks the write permission and
-			// conflict target without retaining synthetic history.
-			_, err = s.db.Exec(tx, insertHistory+
-				" SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 1 = 0"+ignoreExistingHistory)
-			return err
+			// Statements affecting zero rows verify write permissions and the
+			// insert conflict target without retaining synthetic history.
+			for _, statement := range []string{
+				insertHistory + " SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 1 = 0" + ignoreExistingHistory,
+				"UPDATE qr_auth_history_notifications SET payload = NULL, state = 'complete', retry_at = 0, failures = 0, confirmed_destinations = '{}', claim_id = NULL WHERE 1 = 0",
+				"DELETE FROM qr_auth_history_notifications WHERE 1 = 0",
+			} {
+				if _, err := s.db.Exec(tx, statement); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 	})
 }
@@ -255,6 +262,16 @@ func (s *DeviceStore) DeleteDevice(ctx context.Context, device *store.Device) er
 				return nil
 			}
 			return s.Container.DeleteDevice(tx, device)
+		})
+	})
+}
+
+// PurgeRevoked removes only the history belonging to this authorized proof.
+func (q *HistoryQueue) PurgeRevoked(ctx context.Context) error {
+	return q.devices.retryHistoryWrite(ctx, func() error {
+		return q.withCredential(ctx, func(tx context.Context) error {
+			_, err := q.devices.db.Exec(tx, "DELETE FROM qr_auth_history_notifications WHERE "+historyScopeSQL, q.args()...)
+			return err
 		})
 	})
 }
