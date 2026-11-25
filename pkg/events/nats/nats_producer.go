@@ -115,28 +115,27 @@ func connectedNATSPeer(conn *nats.Conn) natsPeer {
 		cluster:    conn.ConnectedClusterName(),
 		discovered: conn.DiscoveredServers(),
 	}
-	peer.tls = negotiatedNATSTLS(conn)
+	peer.tls = natsTLSConfig(conn)
 	if peer.endpoint != conn.ConnectedUrl() || peer.serverID != conn.ConnectedServerId() {
 		return natsPeer{}
 	}
 	return peer
 }
 
-func negotiatedNATSTLS(conn *nats.Conn) *tls.Config {
-	state, err := conn.TLSConnectionState()
-	if err != nil {
+func natsTLSConfig(conn *nats.Conn) *tls.Config {
+	endpoint := conn.ConnectedUrl()
+	if endpoint == "" || !natsConnectionUsesTLS(conn) || conn.ConnectedUrl() != endpoint {
 		return nil
 	}
 	config := conn.Opts.TLSConfig.Clone()
 	if config == nil {
 		config = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
-	config.ServerName = state.ServerName
 	return config
 }
 
 func (p *natsProducer) rememberTLS(conn *nats.Conn) {
-	if config := negotiatedNATSTLS(conn); config != nil {
+	if config := natsTLSConfig(conn); config != nil {
 		p.negotiatedTLS.Store(config)
 	}
 }
@@ -148,6 +147,22 @@ func (p *natsProducer) logoutPeer() natsPeer {
 	peer := connectedNATSPeer(p.conn)
 	if peer.tls != nil {
 		p.negotiatedTLS.Store(peer.tls)
+		// A discovered IP may use the certificate of its configured DNS
+		// endpoint. Preserve that name when there is a single configured seed.
+		if peer.tls.ServerName == "" {
+			active, _ := parseNATSEndpoint(peer.endpoint)
+			seeds := natsFallback(p.url, natsPeer{}, nil)
+			if active != nil && net.ParseIP(active.Hostname()) != nil && len(seeds) == 1 &&
+				slices.ContainsFunc(peer.discovered, func(endpoint string) bool {
+					return sameNATSDialTarget(endpoint, peer.endpoint)
+				}) {
+				seed, err := parseNATSEndpoint(seeds[0].url)
+				if err == nil && net.ParseIP(seed.Hostname()) == nil {
+					peer.tls = peer.tls.Clone()
+					peer.tls.ServerName = seed.Hostname()
+				}
+			}
+		}
 	}
 	if p.conn.IsClosed() {
 		peer.tls = p.closedTLS()
@@ -159,7 +174,7 @@ func (p *natsProducer) closedTLS() *tls.Config {
 	if config := p.negotiatedTLS.Load(); config != nil {
 		return config
 	}
-	if p.conn.Opts.Secure || p.conn.TLSRequired() {
+	if p.conn.Opts.Secure {
 		return &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	return nil
@@ -183,8 +198,10 @@ func (peer natsPeer) sameRoute(conn *nats.Conn) bool {
 }
 
 func natsConnectionUsesTLS(conn *nats.Conn) bool {
-	_, err := conn.TLSConnectionState()
-	return err == nil || strings.HasPrefix(conn.ConnectedUrl(), "wss://")
+	// In nats.go v1.39, TLSConnectionState reads connection status without
+	// locking. TLSRequired reads the TLS policy announced by the broker under
+	// lock. The configured Secure flag is fixed before Connect returns.
+	return conn.Opts.Secure || conn.TLSRequired()
 }
 
 type natsEndpoint struct {

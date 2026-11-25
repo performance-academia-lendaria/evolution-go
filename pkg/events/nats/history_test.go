@@ -425,6 +425,46 @@ func TestLogoutKeepsTLSAfterOrdinaryConnectionCloses(t *testing.T) {
 	}
 }
 
+func TestLogoutRecoversPlaintextAfterFailedTLSReconnect(t *testing.T) {
+	certificate := httptest.NewTLSServer(http.NotFoundHandler())
+	defer certificate.Close()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	endpoint := "nats://" + listener.Addr().String()
+	serveLogoutCoreFixture(listener)
+	producer := &natsProducer{url: endpoint}
+	closed := make(chan struct{})
+	ordinary, err := nats.Connect(endpoint, nats.MaxReconnects(1), nats.ReconnectWait(time.Millisecond),
+		nats.ReconnectHandler(producer.rememberTLS), nats.ClosedHandler(func(*nats.Conn) { close(closed) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ordinary.Close()
+	producer.conn = ordinary
+	producer.rememberTLS(ordinary)
+	rejected := serveTLSFixture(listener, certificate.TLS, true)
+	if err := ordinary.ForceReconnect(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the ordinary connection did not close after the failed handshake")
+	}
+	select {
+	case usedTLS := <-rejected:
+		if !usedTLS {
+			t.Fatal("the broker did not induce the failed TLS reconnect")
+		}
+	default:
+		t.Fatal("the broker did not receive the attempted TLS handshake")
+	}
+	checkLogoutCorePublish(t, listener, producer)
+}
+
 func serveTLSFixture(listener net.Listener, certificate *tls.Config, required bool) <-chan bool {
 	encrypted := make(chan bool, 1)
 	go func() {
