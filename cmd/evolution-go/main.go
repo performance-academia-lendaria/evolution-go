@@ -387,8 +387,34 @@ func installQRInstanceSchema(ctx context.Context, dsn string) error {
 	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema)
 }
 
-func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath string) error {
-	if err := instance_repository.NewInstanceRepository(db).CheckQRHistoryRevocations(ctx); err != nil {
+type qrSavedAuthStore struct {
+	StoreID    string
+	Generation string
+}
+
+func readSavedQRAuthStores(ctx context.Context, db *gorm.DB, clientName string) ([]qrSavedAuthStore, error) {
+	// The proof columns may be absent until the explicit QR migration.
+	var stores []qrSavedAuthStore
+	err := db.WithContext(ctx).Raw(`SELECT DISTINCT
+		COALESCE(CASE WHEN i.pending_pairing_jid IS NULL THEN to_jsonb(i)->>'qr_auth_store_id'
+			ELSE i.pending_pairing_checkpoint->>'auth_store_id' END, '') AS store_id,
+		COALESCE(CASE WHEN i.pending_pairing_jid IS NULL THEN to_jsonb(i)->>'qr_auth_generation'
+			ELSE i.pending_pairing_checkpoint->>'auth_generation' END, '') AS generation
+		FROM instances i WHERE i.client_name = ? AND (
+			to_jsonb(i)->>'qr_auth_store_id' IS NOT NULL OR
+			to_jsonb(i)->>'qr_auth_generation' IS NOT NULL OR
+			to_jsonb(i)->>'qr_credential_fingerprint' IS NOT NULL OR
+			i.pending_pairing_checkpoint->>'auth_store_id' IS NOT NULL OR
+			i.pending_pairing_checkpoint->>'auth_generation' IS NOT NULL)`, clientName).Scan(&stores).Error
+	if err != nil {
+		return nil, fmt.Errorf("check whether this host has existing QR receipt sessions: %w", err)
+	}
+	return stores, nil
+}
+
+func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath string, stores []qrSavedAuthStore) error {
+	instances := instance_repository.NewInstanceRepository(db)
+	if err := instances.CheckQRHistoryRevocations(ctx); err != nil {
 		return fmt.Errorf("QR cutover instance database check: %w", err)
 	}
 	if err := instance_repository.CheckQRPairingReceiptSchema(ctx, db); err != nil {
@@ -404,6 +430,21 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 	}
 	if err := devices.HistoryQueueReady(ctx); err != nil {
 		return fmt.Errorf("QR cutover authentication database check: %w", err)
+	}
+	if len(stores) == 0 {
+		return nil
+	}
+	identity, err := devices.Identity(ctx)
+	if err != nil {
+		return fmt.Errorf("QR cutover authentication database check: %w", err)
+	}
+	for _, saved := range stores {
+		if saved.StoreID != identity.StoreID.String() || saved.Generation != identity.Generation.String() {
+			return fmt.Errorf("QR cutover authentication database check: saved receipts belong to a different authentication store or generation")
+		}
+	}
+	if err := instances.CheckQRAuthStore(ctx, identity.StoreID, identity.Generation); err != nil {
+		return fmt.Errorf("QR cutover instance database check: %w", err)
 	}
 	return nil
 }
@@ -428,7 +469,11 @@ func preflightQRCutover(ctx context.Context, instanceDSN, postgresAuthDSN, clien
 	if err != nil {
 		return err
 	}
-	return checkQRCutover(ctx, db, postgresAuthDSN, filepath.Dir(exe))
+	stores, err := readSavedQRAuthStores(ctx, db, clientName)
+	if err != nil {
+		return err
+	}
+	return checkQRCutover(ctx, db, postgresAuthDSN, filepath.Dir(exe), stores)
 }
 
 func configureQRHost(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath string) error {
@@ -439,23 +484,12 @@ func configureQRHost(ctx context.Context, db *gorm.DB, cfg *config.Config, exPat
 		}
 		return nil
 	}
-	required := cfg.QRPairingReceipts
-	if !required {
-		// The explicit QR migration adds the promoted proof columns. JSON
-		// access keeps the legacy instance layout eligible for ordinary startup.
-		if err := db.WithContext(ctx).Raw(`SELECT EXISTS (
-			SELECT 1 FROM instances i WHERE i.client_name = ? AND (
-				to_jsonb(i)->>'qr_auth_store_id' IS NOT NULL OR
-				to_jsonb(i)->>'qr_auth_generation' IS NOT NULL OR
-				to_jsonb(i)->>'qr_credential_fingerprint' IS NOT NULL OR
-				i.pending_pairing_checkpoint->>'auth_store_id' IS NOT NULL OR
-				i.pending_pairing_checkpoint->>'auth_generation' IS NOT NULL))`, cfg.ClientName).
-			Scan(&required).Error; err != nil {
-			return fmt.Errorf("check whether this host has existing QR receipt sessions: %w", err)
-		}
+	stores, err := readSavedQRAuthStores(ctx, db, cfg.ClientName)
+	if err != nil {
+		return err
 	}
-	if err := checkQRCutover(ctx, db, cfg.PostgresAuthDB, exPath); err != nil {
-		if required {
+	if err := checkQRCutover(ctx, db, cfg.PostgresAuthDB, exPath, stores); err != nil {
+		if cfg.QRPairingReceipts || len(stores) != 0 {
 			return err
 		}
 		return nil

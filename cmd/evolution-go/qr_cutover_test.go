@@ -63,9 +63,14 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := uuid.New()
+	storeID, generation := uuid.New(), uuid.New()
 	if err := db.Exec(`INSERT INTO instances (id, jid, connected, client_name, qr_auth_store_id, qr_auth_generation, qr_credential_fingerprint)
 		VALUES (?, '15551234567:42@s.whatsapp.net', true, ?, ?, ?, ?)`,
-		id, cfg.ClientName, uuid.New(), uuid.New(), strings.Repeat("a", 64)).Error; err != nil {
+		id, cfg.ClientName, storeID, generation, strings.Repeat("a", 64)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO qr_auth_store_bindings (store_id, generation, status, verified_at)
+		VALUES (?, ?, 'active', statement_timestamp())`, storeID, generation).Error; err != nil {
 		t.Fatal(err)
 	}
 	var original string
@@ -126,8 +131,40 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at").Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !cfg.QRReceiptSchemasUnavailable {
+		t.Error("cutover approved an empty authentication store for a host with an existing receipt")
+	}
+	if _, err := qrauth.NewDeviceStore(ctx, auth, "sqlite", nil); err != nil {
+		t.Fatal(err)
+	}
+	wrongGeneration := uuid.New()
+	if _, err := auth.Exec("INSERT INTO qr_auth_store_identity (singleton,store_id,generation) VALUES (1,$1,$2)", storeID, wrongGeneration); err != nil {
+		t.Fatal(err)
+	}
+	if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !cfg.QRReceiptSchemasUnavailable {
+		t.Error("cutover approved the wrong authentication generation")
+	}
+	if _, err := auth.Exec("UPDATE qr_auth_store_identity SET generation = $1", generation); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE qr_auth_store_bindings SET status = 'blocked' WHERE store_id = ?", storeID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !cfg.QRReceiptSchemasUnavailable {
+		t.Fatal("cutover approved a store with a blocked binding")
+	}
+	if err := db.Exec("UPDATE qr_auth_store_bindings SET status = 'active' WHERE store_id = ?", storeID).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := configureQRHost(ctx, db, cfg, basePath); err != nil || cfg.QRReceiptSchemasUnavailable {
 		t.Fatalf("the two migrations did not enable the receipt flow: %v", err)
+	}
+	if err := db.Exec(`UPDATE instances SET pending_pairing_checkpoint = jsonb_build_object('auth_store_id', ?::text, 'auth_generation', ?::text)
+		WHERE client_name = ?`, storeID.String(), generation.String(), pendingHost.ClientName).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := configureQRHost(ctx, db, pendingHost, basePath); err != nil || pendingHost.QRReceiptSchemasUnavailable {
+		t.Fatalf("cutover rejected a pending receipt in its original store: %v", err)
 	}
 	for _, layout := range []struct {
 		name, hide, restore string
@@ -161,6 +198,11 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			name:    "base cleanup key",
 			hide:    "ALTER TABLE qr_history_revocations DROP CONSTRAINT qr_history_revocations_pkey",
 			restore: "ALTER TABLE qr_history_revocations ADD PRIMARY KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)",
+		},
+		{
+			name:    "base cleanup default",
+			hide:    "ALTER TABLE qr_history_revocations ALTER COLUMN confirmed_at DROP DEFAULT",
+			restore: "ALTER TABLE qr_history_revocations ALTER COLUMN confirmed_at SET DEFAULT statement_timestamp()",
 		},
 	} {
 		t.Run(layout.name, func(t *testing.T) {

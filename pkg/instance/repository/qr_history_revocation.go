@@ -44,7 +44,8 @@ func (i *instanceRepository) CheckQRHistoryRevocations(ctx context.Context) erro
 			AND attnum > 0 AND NOT attisdropped AND (
 				(attname IN ('instance_id', 'auth_store_id', 'auth_generation') AND attnotnull AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
 				OR (attname IN ('jid', 'credential_fingerprint', 'client_name') AND attnotnull AND atttypid = 'pg_catalog.text'::pg_catalog.regtype)
-				OR (attname IN ('confirmed_at', 'retry_at') AND attnotnull AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
+				OR (attname IN ('confirmed_at', 'retry_at') AND attnotnull AND atthasdef
+					AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
 				OR (attname = 'claim_id' AND NOT attnotnull AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
 				OR (attname = 'completed_at' AND NOT attnotnull AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
 			)`).Scan(&available).Error
