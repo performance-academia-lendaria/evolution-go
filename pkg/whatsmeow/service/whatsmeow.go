@@ -730,8 +730,14 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 
 		if receiptIdentity != nil || recoveredProof != nil {
-			run.receiptSession = &receiptSession{ready: make(chan struct{})}
+			run.receiptSession = &receiptSession{
+				ready: make(chan struct{}), history: make(chan receiptHistory, 16),
+				historyPending: make(map[types.MessageID]struct{}),
+			}
 			run.receiptAwaiting.Store(true)
+			if recoveredProof != nil {
+				deviceStore.AppState = receiptAppStateStore{AppStateStore: deviceStore.AppState, run: run}
+			}
 			if recoveredProof != nil && recoveredProof.ID == uuid.Nil {
 				run.receiptSession.restored = recoveredProof
 			}
@@ -739,6 +745,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			client.EnableDecryptedEventBuffer = true
 			client.ManualHistorySyncDownload = true
 			client.DisableManualHistorySyncReceipt = true
+			client.DisableLoginAutoReconnect = true
 		} else {
 			w.clientPointer.Set(cd.Instance.Id, client)
 		}
@@ -811,6 +818,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 		if run.receiptSession != nil {
 			mycli.eventHandlerID = client.AddEventHandlerWithSuccessStatus(mycli.handleReceiptEvent)
+			go mycli.runReceiptHistory()
 		} else {
 			mycli.eventHandlerID = client.AddEventHandler(mycli.myEventHandler)
 		}
@@ -1087,10 +1095,10 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 			base64qrcode := "data:image/png;base64," + base64.StdEncoding.EncodeToString(image)
 			base64WithCode := base64qrcode + "|" + code
 
-			if err := mycli.instanceRepository.UpdateQrcode(instanceID, base64WithCode); err != nil {
+			if err := mycli.updateCurrentQR(base64WithCode); err != nil {
 				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Error updating instance: %s", instanceID, err)
 			}
-			if mycli.pendingQRPairing() != nil {
+			if mycli.ctx != nil && mycli.ctx.Err() != nil || mycli.pendingQRPairing() != nil {
 				return
 			}
 
@@ -2437,12 +2445,12 @@ func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 
 			postMap["data"] = evt
 		} else if strings.HasPrefix(evt.Info.ID, "66") || strings.HasPrefix(evt.Info.ID, "67") {
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] ID 66 or 67 found, reconnecting client", mycli.userID)
 			if mycli.run != nil && mycli.run.receiptSession != nil {
-				service := mycli.service.(*whatsmeowService)
-				go service.reconnectClient(mycli.userID, mycli.WAClient)
+				// Let the SDK send its retry receipt and ACK first. A
+				// reconnect here can repeat forever on the same message.
 				return
 			}
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] ID 66 or 67 found, reconnecting client", mycli.userID)
 			mycli.WAClient.Disconnect()
 			err := mycli.WAClient.Connect()
 			if err != nil {

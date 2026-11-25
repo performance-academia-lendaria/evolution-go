@@ -15,6 +15,7 @@ import (
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/passkey/ceremony"
 	runtime_registry "github.com/evolution-foundation/evolution-go/pkg/runtime"
+	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
@@ -22,6 +23,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+	"gorm.io/gorm"
 )
 
 func TestReceiptSocketRemainsPrivateBeforeAuthenticating(t *testing.T) {
@@ -96,15 +98,19 @@ func TestReceiptEventsWaitForSessionOrRetirement(t *testing.T) {
 func TestReceiptHistoryUsesOriginalNotificationAfterReadiness(t *testing.T) {
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	capture := &archiveCaptureService{calls: make(chan archiveWebhookCall, 1)}
-	instance := &instance_model.Instance{Id: "history-receipt"}
+	instance := &instance_model.Instance{Id: "history-receipt", IgnoreStatus: true}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	run := &clientRun{ctx: ctx}
+	run := &clientRun{ctx: ctx, receiptSession: &receiptSession{
+		ready: make(chan struct{}), history: make(chan receiptHistory, 1), historyPending: map[types.MessageID]struct{}{},
+	}}
+	close(run.receiptSession.ready)
 	jid := "15551230000:42@s.whatsapp.net"
 	run.pairedJID.Store(&jid)
 	client := &MyClient{
 		service: capture, Instance: instance, userID: instance.Id, config: cfg, run: run,
 		loggerWrapper: logger_wrapper.NewLoggerManager(cfg), WAClient: whatsmeow.NewClient(&store.Device{}, nil),
+		processedMessages: cache.New(time.Minute, 0),
 	}
 	payload, err := proto.Marshal(&waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_INITIAL_BOOTSTRAP.Enum()})
 	if err != nil {
@@ -119,12 +125,17 @@ func TestReceiptHistoryUsesOriginalNotificationAfterReadiness(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{IsFromMe: true}}}
+	event.Info.Chat, _ = types.ParseJID("status@broadcast")
 	event.RawMessage = &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
 		HistorySyncNotification: &waE2E.HistorySyncNotification{InitialHistBootstrapInlinePayload: compressed.Bytes()},
 	}}
-	if !client.deliverReceiptHistory(event, jid) {
-		t.Fatal("the ready session rejected the original history notification")
+	if client.handleReceiptEvent(event) || len(run.receiptSession.history) != 1 {
+		t.Fatal("the SDK must retain the notification while the worker has it queued")
 	}
+	if client.handleReceiptEvent(event) || len(run.receiptSession.history) != 1 {
+		t.Fatal("redelivery acknowledged or duplicated unfinished history")
+	}
+	go client.runReceiptHistory()
 	select {
 	case call := <-capture.calls:
 		if call.queue != instance.Id+".historysync" {
@@ -133,16 +144,67 @@ func TestReceiptHistoryUsesOriginalNotificationAfterReadiness(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("history did not reach the application")
 	}
+	deadline := time.Now().Add(time.Second)
+	for !client.handleReceiptEvent(event) {
+		if time.Now().After(deadline) {
+			t.Fatal("a subsequent delivery could not acknowledge processed history")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+type appStateVersionRecorder struct {
+	store.AppStateStore
+	versions chan uint64
+}
+
+func (s appStateVersionRecorder) PutAppStateVersion(_ context.Context, _ string, version uint64, _ [128]byte) error {
+	s.versions <- version
+	return nil
+}
+
+func TestReceiptAppStateCursorWaitsForConfirmation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, retire := range []bool{true, false} {
+			ctx, cancel := context.WithCancel(t.Context())
+			run := &clientRun{ctx: ctx, receiptSession: &receiptSession{ready: make(chan struct{})}}
+			writes := make(chan uint64, 1)
+			state := receiptAppStateStore{AppStateStore: appStateVersionRecorder{versions: writes}, run: run}
+			done := make(chan error, 1)
+			go func() { done <- state.PutAppStateVersion(t.Context(), "regular", 42, [128]byte{}) }()
+			synctest.Wait()
+			if len(writes) != 0 || len(done) != 0 {
+				t.Fatal("the SDK advanced its app-state cursor before confirmation")
+			}
+			if retire {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) || len(writes) != 0 {
+					t.Fatalf("retirement advanced the cursor: %v", err)
+				}
+			} else {
+				close(run.receiptSession.ready)
+				if err := <-done; err != nil || <-writes != 42 {
+					t.Fatalf("the ready session could not advance the cursor: %v", err)
+				}
+				cancel()
+			}
+		}
+	})
 }
 
 type provisionalQRRepository struct {
 	instance_repository.InstanceRepository
-	cleared string
+	cleared        string
+	rotation       chan struct{}
+	finishRotation chan struct{}
 }
 
 func (r *provisionalQRRepository) UpdateQrcode(id, qr string) error {
 	if qr != "" {
-		return errors.New("expected the stale QR to be cleared")
+		close(r.rotation)
+		<-r.finishRotation
+		r.cleared = ""
+		return nil
 	}
 	r.cleared = id
 	return nil
@@ -150,7 +212,7 @@ func (r *provisionalQRRepository) UpdateQrcode(id, qr string) error {
 
 func TestReceiptLifecycleCanCancelQRBeforeScan(t *testing.T) {
 	cfg := &config.Config{LogDirectory: t.TempDir()}
-	repo := &provisionalQRRepository{}
+	repo := &provisionalQRRepository{rotation: make(chan struct{}), finishRotation: make(chan struct{})}
 	w := &whatsmeowService{
 		config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo,
 		clientPointer: runtime_registry.NewMap[*whatsmeow.Client](nil), myClientPointer: runtime_registry.NewMap[*MyClient](nil),
@@ -174,12 +236,48 @@ func TestReceiptLifecycleCanCancelQRBeforeScan(t *testing.T) {
 		t.Fatalf("a competing cancel interrupted a pairing already in progress: %v", err)
 	}
 	run.pendingPairing.Store(nil)
-	if err := w.CancelProvisionalQR(id, socket); err != nil || repo.cleared != id || w.PairingClient(id) != nil {
+	client := &MyClient{run: run, userID: id, instanceRepository: repo}
+	updated := make(chan error, 1)
+	go func() { updated <- client.updateCurrentQR("fixture rotation") }()
+	<-repo.rotation
+	canceled := make(chan error, 1)
+	go func() { canceled <- w.CancelProvisionalQR(id, socket) }()
+	close(repo.finishRotation)
+	if err := <-updated; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-canceled; err != nil || repo.cleared != id || w.PairingClient(id) != nil {
 		t.Fatalf("an unscanned QR did not cancel cleanly: %v", err)
+	}
+	if err := client.updateCurrentQR("obsolete rotation"); err != nil || repo.cleared != id {
+		t.Fatalf("a retired worker restored the canceled QR: %v", err)
 	}
 }
 
-func TestReceiptRecoveryRetiresTheOldClient(t *testing.T) {
+type terminalReceiptRepository struct {
+	instance_repository.InstanceRepository
+}
+
+func (terminalReceiptRepository) UpdatePairing(context.Context, string, string, string, func(context.Context, instance_model.QRPairingCheckpoint) error) error {
+	return gorm.ErrRecordNotFound
+}
+
+func TestReceiptTerminalConfirmationRetiresTheUnpublishedWorker(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run := &clientRun{ctx: ctx, cancel: cancel, receiptSession: &receiptSession{ready: make(chan struct{})}}
+	run.receiptAwaiting.Store(true)
+	jid := types.JID{User: "15551230000", Device: 42, Server: types.DefaultUserServer}
+	client := &MyClient{
+		run: run, WAClient: whatsmeow.NewClient(&store.Device{ID: &jid}, nil), userID: "terminal-receipt",
+		instanceRepository: terminalReceiptRepository{}, loggerWrapper: logger_wrapper.NewLoggerManager(&config.Config{LogDirectory: t.TempDir()}),
+	}
+	if client.confirmQRPairing(jid.String(), &events.Connected{}) || ctx.Err() == nil {
+		t.Fatal("terminal confirmation left the unpublished worker running")
+	}
+}
+
+func TestReceiptSDKRestartRetiresThePublishedClient(t *testing.T) {
 	readyForReconnectTest(t)
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	restarted := make(chan struct{}, 2)
@@ -196,9 +294,10 @@ func TestReceiptRecoveryRetiresTheOldClient(t *testing.T) {
 	defer cancel()
 	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), receiptSession: &receiptSession{ready: make(chan struct{})}}
 	close(run.receiptSession.ready)
+	run.receiptSession.opening = true
 	jid := "15551230000:42@s.whatsapp.net"
 	run.pairedJID.Store(&jid)
-	socket := whatsmeow.NewClient(&store.Device{}, nil)
+	socket := whatsmeow.NewClient(&store.Device{Deleted: true}, nil)
 	run.socket.Store(socket)
 	const id = "reconnect-fresh-gate"
 	w.starts.Store(id, run)
@@ -209,7 +308,14 @@ func TestReceiptRecoveryRetiresTheOldClient(t *testing.T) {
 		close(run.stopped)
 	}()
 	client := &MyClient{service: w, run: run, userID: id, WAClient: socket, loggerWrapper: w.loggerWrapper}
-	client.handleReceiptEvent(&events.UndecryptableMessage{Info: types.MessageInfo{ID: "66000001"}})
+	if !client.handleReceiptEvent(&events.UndecryptableMessage{Info: types.MessageInfo{ID: "66000001"}}) ||
+		w.clientPointer.Get(id) != socket {
+		t.Fatal("an undecryptable message interrupted the SDK before its retry")
+	}
+	client.handleReceiptEvent(&events.ManualLoginReconnect{})
+	if w.clientPointer.Get(id) != nil {
+		t.Fatal("a server-requested reconnect left the socket accessible")
+	}
 	select {
 	case <-restarted:
 		if ctx.Err() == nil || w.clientPointer.Get(id) != nil {

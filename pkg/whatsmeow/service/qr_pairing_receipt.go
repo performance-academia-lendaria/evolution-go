@@ -121,6 +121,9 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 				return err
 			}
 			device.Identities = &savedPairingIdentity{IdentityStore: device.Identities, address: address, key: key}
+			if run.receiptSession != nil {
+				device.AppState = receiptAppStateStore{AppStateStore: device.AppState, run: run}
+			}
 			return nil
 		}
 		if !writeMayHaveCommitted {

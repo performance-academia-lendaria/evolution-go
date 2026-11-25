@@ -7,6 +7,8 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
@@ -14,11 +16,47 @@ import (
 const pendingSessionEvents = 128
 
 type receiptSession struct {
-	ready    chan struct{}
-	restored *qrauth.PairingAttempt
-	mu       sync.Mutex
-	opening  bool
-	events   []any
+	ready          chan struct{}
+	restored       *qrauth.PairingAttempt
+	history        chan receiptHistory
+	mu             sync.Mutex
+	opening        bool
+	events         []any
+	historyPending map[types.MessageID]struct{}
+}
+
+type receiptHistory struct {
+	event        *events.Message
+	notification *waE2E.HistorySyncNotification
+	jid          string
+}
+
+type receiptAppStateStore struct {
+	store.AppStateStore
+	run *clientRun
+}
+
+func (s receiptAppStateStore) PutAppStateVersion(ctx context.Context, name string, version uint64, hash [128]byte) error {
+	// The SDK saves the collection cursor before dispatching app-state events.
+	// Keep it at the old version if this worker retires before confirmation.
+	if err := s.run.waitReceiptReady(ctx); err != nil {
+		return err
+	}
+	return s.AppStateStore.PutAppStateVersion(ctx, name, version, hash)
+}
+
+func (run *clientRun) waitReceiptReady(ctx context.Context) error {
+	select {
+	case <-run.ctx.Done():
+		return run.ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-run.receiptSession.ready:
+		if err := run.ctx.Err(); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
 }
 
 func (s *receiptSession) deferEvent(event any) bool {
@@ -62,6 +100,9 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 		return false
 	}
 	switch evt := event.(type) {
+	case *events.ManualLoginReconnect:
+		mycli.restartReceiptSocket()
+		return true
 	case *events.Connected:
 		if mycli.WAClient.IsLoggedIn() && mycli.waitForQRRemoval() {
 			jid := mycli.WAClient.Store.GetJID().String()
@@ -93,45 +134,120 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 }
 
 func (mycli *MyClient) dispatchWhenReceiptReady(event any) bool {
-	select {
-	case <-mycli.run.ctx.Done():
+	if err := mycli.run.waitReceiptReady(mycli.run.ctx); err != nil {
 		return false
-	case <-mycli.run.receiptSession.ready:
 	}
 	jid := mycli.run.pairedJID.Load()
 	if jid == nil || !mycli.hasConfirmedPairing(*jid) || !mycli.waitForQRRemoval() {
 		return false
 	}
-	if msg, ok := event.(*events.Message); ok && !mycli.deliverReceiptHistory(msg, *jid) {
-		return false
+	if msg, ok := event.(*events.Message); ok {
+		if notification := historyNotification(msg); notification != nil {
+			return mycli.queueReceiptHistory(receiptHistory{event: msg, notification: notification, jid: *jid})
+		}
 	}
 	mycli.handleEvent(event, *jid)
 	return mycli.hasConfirmedPairing(*jid)
 }
 
-func (mycli *MyClient) deliverReceiptHistory(event *events.Message, jid string) bool {
+func historyNotification(event *events.Message) *waE2E.HistorySyncNotification {
+	if !event.Info.IsFromMe {
+		return nil
+	}
 	msg := event.RawMessage
 	if sent := msg.GetDeviceSentMessage().GetMessage(); sent != nil {
 		msg = sent
 	}
-	notification := msg.GetProtocolMessage().GetHistorySyncNotification()
-	if !event.Info.IsFromMe || notification == nil {
+	return msg.GetProtocolMessage().GetHistorySyncNotification()
+}
+
+func (mycli *MyClient) queueReceiptHistory(job receiptHistory) bool {
+	session := mycli.run.receiptSession
+	id := job.event.Info.ID
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if _, done := mycli.processedMessages.Get(mycli.historyKey(job)); done {
 		return true
 	}
+	if _, running := session.historyPending[id]; !running {
+		select {
+		case session.history <- job:
+			session.historyPending[id] = struct{}{}
+		default:
+		}
+	}
+	// Let the SDK retain the original decrypted notification until a replay
+	// observes that the bounded history worker has accepted it.
+	return false
+}
+
+func (mycli *MyClient) historyKey(job receiptHistory) string {
+	return "history:" + mycli.userID + ":" + job.jid + ":" + job.event.Info.ID
+}
+
+func (mycli *MyClient) runReceiptHistory() {
+	session := mycli.run.receiptSession
+	for {
+		select {
+		case <-mycli.run.ctx.Done():
+			return
+		case job := <-session.history:
+			ok := mycli.deliverReceiptHistory(job)
+			session.mu.Lock()
+			if ok {
+				mycli.processedMessages.SetDefault(mycli.historyKey(job), true)
+			}
+			delete(session.historyPending, job.event.Info.ID)
+			session.mu.Unlock()
+		}
+	}
+}
+
+func (mycli *MyClient) deliverReceiptHistory(job receiptHistory) bool {
 	ctx, cancel := context.WithTimeout(mycli.run.ctx, 45*time.Second)
 	defer cancel()
-	history, err := mycli.WAClient.DownloadHistorySync(ctx, notification, true)
+	history, err := mycli.WAClient.DownloadHistorySync(ctx, job.notification, true)
 	if err != nil {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not download receipt-backed history sync: %v", mycli.userID, err)
 		return false
 	}
-	if !mycli.hasConfirmedPairing(jid) || !mycli.waitForQRRemoval() {
+	if !mycli.hasConfirmedPairing(job.jid) || !mycli.waitForQRRemoval() {
 		return false
 	}
-	mycli.handleEvent(&events.HistorySync{Data: history, Notification: notification}, jid)
+	mycli.handleEvent(&events.HistorySync{Data: history, Notification: job.notification}, job.jid)
+	mycli.handleEvent(job.event, job.jid)
 	// Leave the media to WhatsApp's retention policy. Dispatch schedules
 	// the webhook but cannot confirm that the subscriber received it.
-	return mycli.WAClient.SendProtocolMessageReceipt(ctx, event.Info.ID, types.ReceiptTypeHistorySync) == nil
+	return mycli.WAClient.SendProtocolMessageReceipt(ctx, job.event.Info.ID, types.ReceiptTypeHistorySync) == nil
+}
+
+func (mycli *MyClient) restartReceiptSocket() {
+	w := mycli.service.(*whatsmeowService)
+	session := mycli.run.receiptSession
+	session.mu.Lock()
+	published := session.opening
+	if published {
+		w.clientPointer.DeleteIf(mycli.userID, mycli.WAClient)
+	}
+	session.mu.Unlock()
+	if published {
+		go w.reconnectClient(mycli.userID, mycli.WAClient)
+		return
+	}
+	// A 515 is also the normal transition from QR acceptance to the
+	// first authenticated login. The gate is still closed and keeps its
+	// pending PairSuccess event when the SDK socket changes.
+	go func() {
+		unlock := w.lockLifecycle(mycli.userID)
+		defer unlock()
+		if w.PairingClient(mycli.userID) != mycli.WAClient {
+			return
+		}
+		mycli.WAClient.Disconnect()
+		if err := mycli.WAClient.ConnectContext(mycli.run.ctx); err != nil {
+			mycli.run.cancel()
+		}
+	}()
 }
 
 func (mycli *MyClient) openReceiptSession(event *events.Connected, jid string) {
@@ -142,7 +258,7 @@ func (mycli *MyClient) openReceiptSession(event *events.Connected, jid string) {
 		session.mu.Unlock()
 		return
 	}
-	if !mycli.WAClient.IsLoggedIn() || !mycli.publishReceiptSocket(jid) {
+	if !mycli.publishReceiptSocket(jid) {
 		session.mu.Unlock()
 		return
 	}
@@ -167,7 +283,7 @@ func (mycli *MyClient) publishReceiptSocket(jid string) bool {
 	defer run.dataMu.Unlock()
 	current, _ := w.starts.Load(mycli.userID)
 	if current != run || run.writes.retired || !mycli.hasConfirmedPairing(jid) ||
-		run.socket.Load() != mycli.WAClient || !mycli.WAClient.IsLoggedIn() {
+		run.socket.Load() != mycli.WAClient || !mycli.WAClient.IsLoggedIn() || !mycli.WAClient.IsConnected() {
 		return false
 	}
 	w.clientPointer.Set(mycli.userID, mycli.WAClient)

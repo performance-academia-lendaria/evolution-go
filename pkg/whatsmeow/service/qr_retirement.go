@@ -56,6 +56,17 @@ func (mycli *MyClient) claimQRExpiry() bool {
 	return run == nil || run.qrEnding.CompareAndSwap(false, true)
 }
 
+func (mycli *MyClient) updateCurrentQR(code string) error {
+	if mycli.run != nil {
+		mycli.run.pairingGate.Lock()
+		defer mycli.run.pairingGate.Unlock()
+		if mycli.run.ctx.Err() != nil || mycli.pendingQRPairing() != nil {
+			return nil
+		}
+	}
+	return mycli.instanceRepository.UpdateQrcode(mycli.userID, code)
+}
+
 func (w *whatsmeowService) lockQRInstance(ctx context.Context, id string) error {
 	for !w.lifecycles.TryLock(id) {
 		select {
