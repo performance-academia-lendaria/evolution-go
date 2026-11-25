@@ -60,9 +60,20 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut) (boo
 	}
 	handedOff, liveFallback, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job, 8*time.Second)
 	emitLive := liveFallback && run.ctx.Err() == nil
-	if !handedOff && !emitLive {
+	if !handedOff {
 		if w, ok := mycli.service.(*whatsmeowService); ok {
-			w.deferredHistoryRevocations.LoadOrStore(historyRevocationKey{id, proof}, job)
+			key := historyRevocationKey{id, proof}
+			switch {
+			case !emitLive:
+				w.deferredHistoryRevocations.LoadOrStore(key, job)
+			case errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema):
+				// The legacy event can go out, but neither store has
+				// recorded the revocation. Keep the instance proof
+				// pending without scheduling a second notification.
+				job.NotifyLogout = false
+				job.queue = nil
+				w.deferredHistoryRevocations.Store(key, job)
+			}
 		}
 	}
 	return emitLive, err
@@ -128,7 +139,7 @@ func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) 
 		pending := value.(deferredHistoryRevocation)
 		handedOff, _, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending, historyDatabaseTimeout)
 		if handedOff {
-			w.deferredHistoryRevocations.Delete(key)
+			w.deferredHistoryRevocations.CompareAndDelete(key, value)
 		}
 		return true
 	})

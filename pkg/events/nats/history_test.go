@@ -3,11 +3,13 @@ package nats_producer
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/url"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +22,23 @@ func TestLogoutPublishesToCoreServerWithoutHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkLogoutCorePublish(t, listener, "nats://"+listener.Addr().String())
+}
+
+func TestLogoutUsesDefaultCoreServer(t *testing.T) {
+	address := strings.TrimPrefix(nats.DefaultURL, "nats://")
+	listener, err := net.Listen("tcp", address)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		t.Skip("the NATS default port is already in use")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLogoutCorePublish(t, listener, "")
+}
+
+func checkLogoutCorePublish(t *testing.T, listener net.Listener, producerURL string) {
+	t.Helper()
 	defer listener.Close()
 	published := make(chan bool, 1)
 	go func() {
@@ -45,7 +64,7 @@ func TestLogoutPublishesToCoreServerWithoutHeaders(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	producer := &natsProducer{url: "nats://" + listener.Addr().String()}
+	producer := &natsProducer{url: producerURL}
 	if err := producer.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "event"); err != nil {
 		t.Fatal(err)
 	}

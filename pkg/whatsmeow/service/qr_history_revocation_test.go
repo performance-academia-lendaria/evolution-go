@@ -312,12 +312,23 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
 				t.Fatalf("fallback left the exact revoked credential marked online: %v", err)
 			}
+			key := historyRevocationKey{id, newClient.run.receiptSession.historyProof}
+			if pending, ok := recovery.deferredHistoryRevocations.LoadAndDelete(key); !ok || !pending.(deferredHistoryRevocation).NotifyLogout {
+				t.Fatal("a cancelled socket did not retain the notice and the proof")
+			}
 			newClient.run.ctx = liveContext
 			if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
 				t.Fatal(err)
 			}
 			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); !dispatch || !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 				t.Fatalf("the live socket lost logout delivery before both ledgers were installed: %v", err)
+			}
+			pending, ok := recovery.deferredHistoryRevocations.Load(key)
+			if !ok {
+				t.Fatal("the live notice discarded the only remaining revocation proof")
+			}
+			if retry := pending.(deferredHistoryRevocation); retry.NotifyLogout || retry.queue != nil {
+				t.Fatal("the revocation retry would queue another notification")
 			}
 			if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
 				t.Fatal(err)
@@ -326,9 +337,18 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatal(err)
 			}
 			recovery.retryDeferredHistoryRevocations(ctx)
-			key := historyRevocationKey{id, newClient.run.receiptSession.historyProof}
-			if _, pending := recovery.deferredHistoryRevocations.Load(key); !pending {
-				t.Fatal("the staged instance ledger discarded the only pending notification")
+			if _, pending := recovery.deferredHistoryRevocations.Load(key); pending {
+				t.Fatal("the restored base ledger did not take over the proof-only retry")
+			}
+			assignment, err := repo.GetInstanceByID(id.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.WithQRActiveHistory(ctx, assignment, func() error {
+				t.Fatal("the retained credential could get through the revocation fence")
+				return nil
+			}); !errors.Is(err, instance_repository.ErrQRHistoryRevoked) {
+				t.Fatalf("the recovered revocation fence is missing: %v", err)
 			}
 			if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
 				t.Fatal(err)
@@ -350,6 +370,11 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			}
 			if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
 				t.Fatal(err)
+			}
+			var duplicate bool
+			if err := db.Raw(`SELECT notification_due_at IS NOT NULL FROM qr_history_revocations
+				WHERE instance_id = ? AND credential_fingerprint = ?`, id, newFingerprint).Scan(&duplicate).Error; err != nil || duplicate {
+				t.Fatalf("proof recovery queued a duplicate of the live event: %v", err)
 			}
 			if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
 				t.Fatalf("the socket-independent retry did not record the revocation: %v", err)

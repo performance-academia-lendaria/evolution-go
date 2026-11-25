@@ -46,6 +46,9 @@ func (p *natsProducer) ValidateHistory(ctx context.Context, subject string) erro
 }
 
 func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, use func(nats.JetStreamContext, string) error) error {
+	if p.url == "" {
+		return errors.New("NATS history publisher is unconfigured")
+	}
 	return p.withBoundedConnection(ctx, func(conn *nats.Conn) error {
 		js, err := conn.JetStream()
 		if err != nil {
@@ -88,9 +91,6 @@ func eventIDForSubject(subject, eventID string) string {
 }
 
 func (p *natsProducer) withBoundedConnection(ctx context.Context, use func(*nats.Conn) error) error {
-	if p.url == "" {
-		return errors.New("NATS history publisher is unconfigured")
-	}
 	deadline, bounded := ctx.Deadline()
 	if !bounded {
 		return errors.New("NATS history publication requires a deadline")
@@ -100,6 +100,7 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, use func(*nats
 	}
 	// A legacy Core connection can buffer payloads during reconnect, even
 	// after a request times out. Open one unbuffered connection per attempt.
+	// nats.Connect supplies the ordinary Core default for an empty URL.
 	dialer := &historyNATSDialer{ctx: ctx}
 	defer dialer.close()
 	conn, err := nats.Connect(p.url, nats.NoReconnect(), nats.ReconnectBufSize(0), nats.SkipHostLookup(),
