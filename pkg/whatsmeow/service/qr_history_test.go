@@ -216,6 +216,12 @@ func testHistoryRuntimePermissions(t *testing.T, raw *sql.DB, devices *qrauth.De
 		exec("GRANT " + privilege + " ON qr_auth_history_notifications TO " + role)
 		exec("SET ROLE " + role)
 	}
+	if err := devices.HistoryQueueReady(ctx); err == nil {
+		t.Fatal("history preflight allowed a role without access to the auth revocation outbox")
+	}
+	exec("RESET ROLE")
+	exec("GRANT SELECT, INSERT, UPDATE ON qr_auth_history_revocation_outbox TO " + role)
+	exec("SET ROLE " + role)
 	if err := devices.HistoryQueueReady(ctx); err != nil {
 		t.Fatalf("history preflight rejected the runtime grants: %v", err)
 	}

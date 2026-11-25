@@ -200,10 +200,15 @@ func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qr
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	identity := qrauth.Identity{StoreID: *instance.QRAuthStoreID, Generation: *instance.QRAuthGeneration}
+	id, err := uuid.Parse(instance.Id)
+	if err != nil {
+		return nil, err
+	}
+	proof := qrauth.PairingAttempt{Identity: identity, JID: jid, Fingerprint: *instance.QRCredentialFingerprint}
 	var device *store.Device
 	err = w.instanceRepository.WithQRPromotedDevice(ctx, instance, func() error {
 		var err error
-		device, err = devices.RecoverPromotedDevice(ctx, identity, jid, *instance.QRCredentialFingerprint)
+		device, err = devices.RecoverPromotedDevice(ctx, id, proof)
 		return err
 	})
 	if err != nil {

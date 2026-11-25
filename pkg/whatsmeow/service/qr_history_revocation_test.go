@@ -3,10 +3,12 @@ package whatsmeow_service
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/patrickmn/go-cache"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/driver/postgres"
@@ -49,6 +52,27 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 	}
 	repo := instance_repository.NewInstanceRepository(db)
 	if childID != "" {
+		if dialect := os.Getenv("EVOLUTION_QR_REVOCATION_AUTH_DIALECT"); dialect != "" {
+			if err := connection.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, devices, loseCommit := openReceiptFixtureStore(t, dialect,
+				os.Getenv("EVOLUTION_QR_REVOCATION_AUTH_DIR"), os.Getenv("EVOLUTION_QR_REVOCATION_AUTH_SCHEMA"), false)
+			client := historyFixtureClient(t, devices, uuid.MustParse(childID), "")
+			client.instanceRepository = repo
+			client.run.pairingDevices = devices
+			loseCommit.Store(dialect == "postgres")
+			_, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
+			if err == nil || !strings.Contains(err.Error(), "database is closed") {
+				t.Fatalf("the instance database must be unavailable to the callback: %v", err)
+			}
+			if dialect == "postgres" && !strings.Contains(err.Error(), "fixture lost the successful auth commit response") {
+				t.Fatalf("the callback did not encounter the injected auth commit response loss: %v", err)
+			}
+			fmt.Println(revocationCommitted)
+			time.Sleep(30 * time.Second)
+			return
+		}
 		recordQRHistoryRevocationChild(t, repo, childID)
 		return
 	}
@@ -69,7 +93,8 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 		t.Run(dialect, func(t *testing.T) {
 			ctx := t.Context()
 			id := uuid.New()
-			raw, devices, _ := openReceiptFixtureStore(t, dialect, t.TempDir(), schema+"_auth_"+uuid.NewString()[:8], true)
+			dir, authSchema := t.TempDir(), schema+"_auth_"+uuid.NewString()[:8]
+			raw, devices, _ := openReceiptFixtureStore(t, dialect, dir, authSchema, true)
 			if err := qrauth.Migrate(ctx, raw, dialect); err != nil {
 				t.Fatal(err)
 			}
@@ -254,7 +279,12 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
 				t.Fatal(err)
 			}
-			recovery.retryDeferredHistoryRevocations(ctx)
+			if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_history_revocation_outbox SET retry_at = 0 WHERE instance_id = $1", id); err != nil {
+				t.Fatal(err)
+			}
+			if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+				t.Fatal(err)
+			}
 			if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
 				t.Fatalf("the socket-independent retry did not record the revocation: %v", err)
 			}
@@ -269,8 +299,117 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatalf("deferred cleanup did not complete the durable entry for the replacement credential: %v", err)
 			}
 			t.Log("recovered durable cleanup after killing the socket process, covering failed attempts and replacement isolation")
+			checkRevocationWithUnavailableInstanceStore(t, db, repo, raw, devices, replacement, schema, authSchema, dir, dialect, id)
 		})
 	}
+}
+
+func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo instance_repository.InstanceRepository,
+	raw *sql.DB, devices *qrauth.DeviceStore, previous *store.Device, schema, authSchema, dir, dialect string, id uuid.UUID) {
+	t.Helper()
+	ctx := t.Context()
+	if err := devices.DeleteDevice(ctx, previous); err != nil {
+		t.Fatal(err)
+	}
+	companion := previous.GetJID()
+	device := devices.NewDevice()
+	device.ID = &companion
+	saveHistoryTestDevice(t, device)
+	fingerprint := qrauth.Fingerprint(device)
+	if err := db.Exec("UPDATE instances SET qr_credential_fingerprint = ?, connected = true WHERE id = ?", fingerprint, id).Error; err != nil {
+		t.Fatal(err)
+	}
+	client := historyFixtureClient(t, devices, id, "")
+	client.instanceRepository = repo
+	if !client.handleReceiptEvent(receiptHistoryMessage(t, "outbox-retained")) {
+		t.Fatal("history intake failed before the outage")
+	}
+	session := client.run.receiptSession
+	claimed, _, err := session.history.Claim(ctx, time.Now(), 30*time.Second)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim the old item before revocation: %v", err)
+	}
+
+	killAfterQRHistoryRevocation(t, schema, id,
+		"EVOLUTION_QR_REVOCATION_AUTH_DIALECT="+dialect,
+		"EVOLUTION_QR_REVOCATION_AUTH_SCHEMA="+authSchema,
+		"EVOLUTION_QR_REVOCATION_AUTH_DIR="+dir,
+	)
+	var pending, retained int
+	if err := raw.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM qr_auth_history_revocation_outbox WHERE instance_id = $1 AND credential_fingerprint = $2 AND reconciled_at IS NULL),
+		(SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1 AND credential_fingerprint = $2)`,
+		id, fingerprint).Scan(&pending, &retained); err != nil || pending != 1 || retained != 0 {
+		t.Fatalf("interrupted fallback did not persist the proof and purge the old payload: pending=%d retained=%d %v", pending, retained, err)
+	}
+	saved, err := repo.GetInstanceByID(id.String())
+	if err != nil || !saved.Connected {
+		t.Fatalf("the child unexpectedly updated the unavailable instance database: %v", err)
+	}
+	if _, err := devices.RecoverPromotedDevice(ctx, id, session.historyProof); !errors.Is(err, qrauth.ErrHistoryRevoked) {
+		t.Fatalf("restoration could use a revoked credential before reconciliation: %v", err)
+	}
+	if err := session.history.CheckClaim(ctx, claimed); !errors.Is(err, qrauth.ErrHistoryRevoked) ||
+		client.handleReceiptEvent(receiptHistoryMessage(t, "stale-replay")) {
+		t.Fatalf("a different process could continue revoked history: %v", err)
+	}
+	if err := devices.DeleteDevice(ctx, device); err != nil {
+		t.Fatal(err)
+	}
+	replacement := devices.NewDevice()
+	replacement.ID = &companion
+	saveHistoryTestDevice(t, replacement)
+	if err := db.Exec("UPDATE instances SET qr_credential_fingerprint = ? WHERE id = ?", qrauth.Fingerprint(replacement), id).Error; err != nil {
+		t.Fatal(err)
+	}
+	fresh := historyFixtureClient(t, devices, id, "")
+	fresh.instanceRepository = repo
+	if !fresh.handleReceiptEvent(receiptHistoryMessage(t, "outbox-replacement")) {
+		t.Fatal("auth revocation blocked a different credential with the same JID")
+	}
+	makeDue := func() {
+		t.Helper()
+		if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_history_revocation_outbox SET retry_at = 0 WHERE instance_id = $1 AND credential_fingerprint = $2", id, fingerprint); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeDue()
+	if job, err := devices.ClaimHistoryRevocation(ctx, "other-host", time.Minute); err != nil || job != nil {
+		t.Fatalf("another host claimed the outbox: %v", err)
+	}
+	stale, err := devices.ClaimHistoryRevocation(ctx, receiptTestOwner, time.Minute)
+	if err != nil || stale == nil {
+		t.Fatalf("the original host could not claim the outbox: %v", err)
+	}
+	if next, err := devices.ClaimHistoryRevocation(ctx, receiptTestOwner, time.Minute); err != nil || next != nil {
+		t.Fatalf("a second worker could claim an active lease: %v", err)
+	}
+	makeDue()
+	recovery := &whatsmeowService{config: client.config, instanceRepository: repo, deviceStore: deviceStoreInitializer{receipt: devices}}
+	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
+	if err := devices.CompleteHistoryRevocation(ctx, stale); !errors.Is(err, qrauth.ErrHistoryClaim) {
+		t.Fatalf("a stale claim could acknowledge the outbox: %v", err)
+	}
+	if err := recovery.resumeQRHistoryRevocation(ctx, receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
+	var reconciled bool
+	if err := raw.QueryRowContext(ctx, "SELECT reconciled_at IS NOT NULL FROM qr_auth_history_revocation_outbox WHERE instance_id = $1 AND credential_fingerprint = $2", id, fingerprint).Scan(&reconciled); err != nil || !reconciled {
+		t.Fatalf("the auth outbox did not acknowledge reconciliation: %v", err)
+	}
+	var tombstones int64
+	if err := db.Model(&instance_model.QRHistoryRevocation{}).Where("instance_id = ? AND credential_fingerprint = ? AND completed_at IS NOT NULL", id, fingerprint).Count(&tombstones).Error; err != nil || tombstones != 1 {
+		t.Fatalf("the instance ledger did not complete the exact revocation: %v", err)
+	}
+	if current, err := repo.GetInstanceByID(id.String()); err != nil || !current.Connected || *current.QRCredentialFingerprint != qrauth.Fingerprint(replacement) {
+		t.Fatalf("reconciliation changed the replacement's assignment or status: %v", err)
+	}
+	if job, _, err := fresh.run.receiptSession.history.Claim(ctx, time.Now(), 30*time.Second); err != nil || job == nil || job.MessageID != "outbox-replacement" {
+		t.Fatalf("the replay interfered with the replacement's queue: %v", err)
+	}
+	t.Log("revocation and purge survived process death with the instance store unavailable and reconciled without altering a replacement credential")
 }
 
 func recordQRHistoryRevocationChild(t *testing.T, repo instance_repository.InstanceRepository, id string) {
@@ -305,7 +444,7 @@ func recordQRHistoryRevocationChild(t *testing.T, repo instance_repository.Insta
 	time.Sleep(30 * time.Second)
 }
 
-func killAfterQRHistoryRevocation(t *testing.T, schema string, id uuid.UUID) {
+func killAfterQRHistoryRevocation(t *testing.T, schema string, id uuid.UUID, extra ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
@@ -315,6 +454,7 @@ func killAfterQRHistoryRevocation(t *testing.T, schema string, id uuid.UUID) {
 	}
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestQRHistoryRevocationResumesAfterProcessDeath$")
 	cmd.Env = append(os.Environ(), "EVOLUTION_QR_REVOCATION_SCHEMA="+schema, "EVOLUTION_QR_REVOCATION_ID="+id.String())
+	cmd.Env = append(cmd.Env, extra...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

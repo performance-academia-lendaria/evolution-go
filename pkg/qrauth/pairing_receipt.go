@@ -403,17 +403,17 @@ func (s *DeviceStore) updateReceipt(ctx context.Context, attempt PairingAttempt,
 }
 
 func (s *DeviceStore) RecoverPairing(ctx context.Context, attempt PairingAttempt) (*store.Device, error) {
-	return s.recoverCredential(ctx, attempt, true)
+	return s.recoverCredential(ctx, attempt, uuid.Nil, true)
 }
 
-func (s *DeviceStore) RecoverPromotedDevice(ctx context.Context, identity Identity, jid types.JID, fingerprint string) (*store.Device, error) {
-	return s.recoverCredential(ctx, PairingAttempt{Identity: identity, JID: jid, Fingerprint: fingerprint}, false)
+func (s *DeviceStore) RecoverPromotedDevice(ctx context.Context, instanceID uuid.UUID, proof PairingAttempt) (*store.Device, error) {
+	return s.recoverCredential(ctx, proof, instanceID, false)
 }
 
-func (s *DeviceStore) recoverCredential(ctx context.Context, attempt PairingAttempt, requireReceipt bool) (*store.Device, error) {
+func (s *DeviceStore) recoverCredential(ctx context.Context, attempt PairingAttempt, instanceID uuid.UUID, requireReceipt bool) (*store.Device, error) {
 	var device *store.Device
 	err := s.doPairingTxn(ctx, func(txCtx context.Context) error {
-		if requireReceipt && s.db.Dialect == dbutil.Postgres {
+		if s.db.Dialect == dbutil.Postgres {
 			// An uncertain COMMIT can still be in progress. Read the
 			// receipt only after that writer releases the companion lock.
 			if err := s.lockPairingJID(txCtx, attempt.JID); err != nil {
@@ -437,6 +437,8 @@ func (s *DeviceStore) recoverCredential(ctx context.Context, attempt PairingAtte
 			if status != "committed" {
 				return ErrPairingProof
 			}
+		} else if err := s.HistoryQueue(instanceID, attempt).checkNotRevoked(txCtx, false); err != nil {
+			return err
 		}
 		var err error
 		device, err = s.matchingDevice(txCtx, attempt)

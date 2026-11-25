@@ -137,6 +137,17 @@ type DeviceStore struct {
 }
 
 func NewDeviceStore(ctx context.Context, raw *sql.DB, driver string, logger waLog.Logger) (*DeviceStore, error) {
+	devices, err := wrapDeviceStore(raw, driver, logger)
+	if err != nil {
+		return nil, err
+	}
+	if err := devices.Upgrade(ctx); err != nil {
+		return nil, err
+	}
+	return devices, nil
+}
+
+func wrapDeviceStore(raw *sql.DB, driver string, logger waLog.Logger) (*DeviceStore, error) {
 	db, err := dbutil.NewWithDB(raw, driver)
 	if err != nil {
 		return nil, err
@@ -144,8 +155,35 @@ func NewDeviceStore(ctx context.Context, raw *sql.DB, driver string, logger waLo
 	db.UpgradeTable = upgrades.Table
 	db.VersionTable = "whatsmeow_version"
 	container := sqlstore.NewWithWrappedDB(db, logger)
-	if err := container.Upgrade(ctx); err != nil {
-		return nil, err
-	}
 	return &DeviceStore{Container: container, db: db}, nil
+}
+
+// OpenDeviceStoreForRevocation polls the existing schema without initializing
+// the SDK tables or creating a missing SQLite file.
+func OpenDeviceStoreForRevocation(postgresDSN, basePath string) (*DeviceStore, error) {
+	dialect := "postgres"
+	var raw *sql.DB
+	if postgresDSN != "" {
+		connector, err := ReceiptPostgresConnector(postgresDSN)
+		if err != nil {
+			return nil, err
+		}
+		raw = sql.OpenDB(connector)
+	} else {
+		dialect = "sqlite"
+		dsn, err := SQLiteMigrationDSN(basePath, false)
+		if err != nil {
+			return nil, err
+		}
+		raw, err = sql.Open(dialect, strings.Replace(dsn, "&cache=shared&", "&cache=private&", 1))
+		if err != nil {
+			return nil, err
+		}
+	}
+	raw.SetMaxOpenConns(1)
+	devices, err := wrapDeviceStore(raw, dialect, nil)
+	if err != nil {
+		_ = raw.Close()
+	}
+	return devices, err
 }

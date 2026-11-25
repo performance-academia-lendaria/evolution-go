@@ -88,7 +88,7 @@ func (s *DeviceStore) HistoryQueueReady(ctx context.Context) error {
 					return err
 				}
 			}
-			return nil
+			return s.checkHistoryRevocationOutbox(tx)
 		})
 	})
 }
@@ -125,6 +125,9 @@ func (q *HistoryQueue) withStore(ctx context.Context, work func(context.Context)
 
 func (q *HistoryQueue) withCredential(ctx context.Context, work func(context.Context) error) error {
 	return q.withStore(ctx, func(tx context.Context) error {
+		if err := q.checkNotRevoked(tx, true); err != nil {
+			return err
+		}
 		if _, err := q.devices.matchingDevice(tx, q.proof); err != nil {
 			return err
 		}
@@ -341,15 +344,17 @@ func (s *DeviceStore) deleteExactCredential(ctx context.Context, jid types.JID, 
 // PurgeRevoked removes only the history belonging to this authorized proof.
 func (q *HistoryQueue) PurgeRevoked(ctx context.Context) error {
 	return q.devices.retryAuthWrite(ctx, func() error {
-		return q.withStore(ctx, func(tx context.Context) error {
-			table := "qr_auth_history_notifications"
-			if q.devices.db.Dialect == dbutil.SQLite {
-				table = "main." + table
-			}
-			_, err := q.devices.db.Exec(tx, "DELETE FROM "+table+" WHERE "+historyScopeSQL, q.args()...)
-			return err
-		})
+		return q.withStore(ctx, q.purgeHistory)
 	})
+}
+
+func (q *HistoryQueue) purgeHistory(ctx context.Context) error {
+	table := "qr_auth_history_notifications"
+	if q.devices.db.Dialect == dbutil.SQLite {
+		table = "main." + table
+	}
+	_, err := q.devices.db.Exec(ctx, "DELETE FROM "+table+" WHERE "+historyScopeSQL, q.args()...)
+	return err
 }
 
 func (q *HistoryQueue) Complete(ctx context.Context, job *HistoryJob) error {

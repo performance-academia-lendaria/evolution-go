@@ -264,7 +264,11 @@ func (mycli *MyClient) persistReceiptSession(jid string) error {
 		QRAuthStoreID: &proof.StoreID, QRAuthGeneration: &proof.Generation, QRCredentialFingerprint: &proof.Fingerprint,
 	}
 	err := mycli.instanceRepository.ConfirmQRRestoredSession(ctx, expected, func() error {
-		_, err := run.pairingDevices.RecoverPromotedDevice(ctx, proof.Identity, proof.JID, proof.Fingerprint)
+		id, err := uuid.Parse(mycli.userID)
+		if err != nil {
+			return err
+		}
+		_, err = run.pairingDevices.RecoverPromotedDevice(ctx, id, *proof)
 		return err
 	})
 	if err == nil {
