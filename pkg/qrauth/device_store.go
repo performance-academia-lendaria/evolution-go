@@ -2,6 +2,8 @@ package qrauth
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -50,20 +52,15 @@ func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 		if config.TLSConfig == nil && network == "tcp" {
 			return nil, errReceiptPostgresConfig
 		}
-		usesPlaintextFallback := slices.ContainsFunc(config.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {
+		plainTCP := func(fallback *pgconn.FallbackConfig) bool {
 			network, _ := pgconn.NetworkAddress(fallback.Host, fallback.Port)
 			return network == "tcp" && fallback.TLSConfig == nil
-		})
-		if usesPlaintextFallback {
-			// In addition to removing the fallback, parsing in require
-			// mode installs CA verification if a root CA was supplied.
-			dsn, err = requirePostgresTLS(dsn)
-			if err != nil {
-				return nil, err
-			}
-			config, err = pgx.ParseConfig(dsn)
-			if err != nil {
-				return nil, errReceiptPostgresConfig
+		}
+		if slices.ContainsFunc(config.Fallbacks, plainTCP) {
+			config.Fallbacks = slices.DeleteFunc(config.Fallbacks, plainTCP)
+			verifyPostgresRootCA(config.TLSConfig)
+			for _, fallback := range config.Fallbacks {
+				verifyPostgresRootCA(fallback.TLSConfig)
 			}
 		}
 	}
@@ -82,18 +79,25 @@ func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 	return config, nil
 }
 
-func requirePostgresTLS(dsn string) (string, error) {
-	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		address, err := url.Parse(dsn)
-		if err != nil {
-			return "", errReceiptPostgresConfig
-		}
-		params := address.Query()
-		params.Set("sslmode", "require")
-		address.RawQuery = params.Encode()
-		return address.String(), nil
+// Required TLS in lib/pq verifies the chain when a root CA is configured.
+func verifyPostgresRootCA(config *tls.Config) {
+	if config == nil || config.RootCAs == nil || !config.InsecureSkipVerify ||
+		config.VerifyConnection != nil || config.VerifyPeerCertificate != nil {
+		return
 	}
-	return dsn + " sslmode=require", nil
+	config.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.PeerCertificates) == 0 {
+			return errors.New("PostgreSQL did not present a TLS certificate")
+		}
+		intermediates := x509.NewCertPool()
+		for _, certificate := range state.PeerCertificates[1:] {
+			intermediates.AddCert(certificate)
+		}
+		_, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{
+			Roots: config.RootCAs, Intermediates: intermediates,
+		})
+		return err
+	}
 }
 
 func withLegacyPostgresDefaults(dsn string) (string, error) {

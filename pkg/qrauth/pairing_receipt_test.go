@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
 	"encoding/pem"
@@ -28,7 +29,10 @@ import (
 func TestReceiptPostgresConfigPreservesDefaultsAndRedactsErrors(t *testing.T) {
 	t.Setenv("PGHOST", "")
 	t.Setenv("PGSSLMODE", "")
-	for _, dsn := range []string{"postgresql:///fixture", "dbname=fixture", "postgresql:///fixture?sslmode=", "dbname=fixture sslmode=''"} {
+	for _, dsn := range []string{
+		"postgresql:///fixture", "dbname=fixture", "postgresql:///fixture?sslmode=",
+		"dbname=fixture sslmode=''", "dbname=fixture sslmode=", "dbname=fixture sslmode='' application_name=",
+	} {
 		config, err := receiptPostgresConfig(dsn)
 		if err != nil || config.Host != "localhost" || config.TLSConfig == nil {
 			t.Fatalf("receipt connector lost the legacy host or TLS default: %v", err)
@@ -64,13 +68,17 @@ func TestReceiptPostgresConfigPreservesDefaultsAndRedactsErrors(t *testing.T) {
 	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	certificate, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
 	params := url.Values{"sslmode": {""}, "sslrootcert": {path}}
-	for _, dsn := range []string{"postgresql://localhost/fixture?" + params.Encode(), "dbname=fixture sslmode='' sslrootcert='" + path + "'"} {
+	for _, dsn := range []string{"postgresql://localhost/fixture?" + params.Encode(), "dbname=fixture sslrootcert='" + path + "' sslmode='' application_name="} {
 		config, err := receiptPostgresConfig(dsn)
-		if err != nil || config.TLSConfig == nil || config.TLSConfig.VerifyPeerCertificate == nil {
+		if err != nil || config.TLSConfig == nil || config.TLSConfig.VerifyConnection == nil {
 			t.Fatalf("an empty sslmode lost CA verification: %v", err)
 		}
-		if err := config.TLSConfig.VerifyPeerCertificate([][]byte{der}, nil); err != nil {
+		if err := config.TLSConfig.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{certificate}}); err != nil {
 			t.Fatalf("could not verify the synthetic CA: %v", err)
 		}
 	}
