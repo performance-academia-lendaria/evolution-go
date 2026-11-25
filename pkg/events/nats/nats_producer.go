@@ -15,24 +15,55 @@ import (
 )
 
 func (p *natsProducer) PublishHistory(ctx context.Context, subject string, payload []byte, eventID string) error {
-	conn := p.conn
-	if conn == nil || !conn.IsConnected() {
-		if p.url == "" {
-			return errors.New("NATS history publisher is unconfigured")
-		}
-		deadline, bounded := ctx.Deadline()
-		if !bounded {
-			return errors.New("NATS history publication requires a deadline")
-		}
-		var err error
-		dialer := &historyNATSDialer{ctx: ctx}
-		defer dialer.close()
-		conn, err = nats.Connect(p.url, nats.NoReconnect(), nats.SkipHostLookup(), nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(dialer))
+	return p.withHistoryStream(ctx, subject, func(js nats.JetStreamContext, stream string) error {
+		message := nats.NewMsg(subject)
+		message.Data = payload
+		key := sha256.Sum256([]byte(subject + "\x00" + eventID))
+		ack, err := js.PublishMsg(message, nats.ExpectStream(stream), nats.MsgId(fmt.Sprintf("%x", key)), nats.Context(ctx))
 		if err != nil {
-			return errors.New("NATS history connection failed")
+			return err
 		}
-		defer conn.Close()
+		if ack == nil || ack.Stream != stream || ack.Sequence == 0 {
+			return errors.New("NATS did not confirm history publication")
+		}
+		return nil
+	})
+}
+
+func (p *natsProducer) ValidateHistory(ctx context.Context, subject string) error {
+	return p.withHistoryStream(ctx, subject, func(js nats.JetStreamContext, stream string) error {
+		info, err := js.StreamInfo(stream, nats.Context(ctx))
+		if err != nil {
+			return err
+		}
+		if info.Config.NoAck {
+			return errors.New("NATS history stream has publication acknowledgements disabled")
+		}
+		return nil
+	})
+}
+
+func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, use func(nats.JetStreamContext, string) error) error {
+	if p.url == "" {
+		return errors.New("NATS history publisher is unconfigured")
 	}
+	deadline, bounded := ctx.Deadline()
+	if !bounded {
+		return errors.New("NATS history publication requires a deadline")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A legacy Core connection can buffer payloads during reconnect, even
+	// after a request times out. Open one unbuffered connection per attempt.
+	dialer := &historyNATSDialer{ctx: ctx}
+	defer dialer.close()
+	conn, err := nats.Connect(p.url, nats.NoReconnect(), nats.ReconnectBufSize(0), nats.SkipHostLookup(),
+		nats.Timeout(time.Until(deadline)), nats.SetCustomDialer(dialer))
+	if err != nil {
+		return errors.New("NATS history connection failed")
+	}
+	defer conn.Close()
 	js, err := conn.JetStream()
 	if err != nil {
 		return err
@@ -41,17 +72,10 @@ func (p *natsProducer) PublishHistory(ctx context.Context, subject string, paylo
 	if err != nil {
 		return fmt.Errorf("NATS history subject has no verified stream: %w", err)
 	}
-	message := nats.NewMsg(subject)
-	message.Data = payload
-	key := sha256.Sum256([]byte(subject + "\x00" + eventID))
-	ack, err := js.PublishMsg(message, nats.ExpectStream(stream), nats.MsgId(fmt.Sprintf("%x", key)), nats.Context(ctx))
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if ack == nil || ack.Stream != stream || ack.Sequence == 0 {
-		return errors.New("NATS did not confirm history publication")
-	}
-	return nil
+	return use(js, stream)
 }
 
 type historyNATSDialer struct {

@@ -13,32 +13,33 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func TestHistoryWebSocketAcceptsOneSuccessfulReceiver(t *testing.T) {
-	connect := func() (*websocket.Conn, *websocket.Conn) {
-		t.Helper()
-		serverConn := make(chan *websocket.Conn, 1)
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			conn, err := upgrader.Upgrade(w, r, nil)
-			if err != nil {
-				t.Error(err)
-			}
-			serverConn <- conn
-		}))
-		t.Cleanup(server.Close)
-		client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+func connectHistoryWebSocket(t *testing.T) (*websocket.Conn, *websocket.Conn) {
+	t.Helper()
+	serverConn := make(chan *websocket.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
-			t.Fatal(err)
+			t.Error(err)
 		}
-		t.Cleanup(func() { _ = client.Close() })
-		peer := <-serverConn
-		if peer == nil {
-			t.Fatal("no server WebSocket")
-		}
-		t.Cleanup(func() { _ = peer.Close() })
-		return peer, client
+		serverConn <- conn
+	}))
+	t.Cleanup(server.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	out, receiver := connect()
-	broken, _ := connect()
+	t.Cleanup(func() { _ = client.Close() })
+	peer := <-serverConn
+	if peer == nil {
+		t.Fatal("no server WebSocket")
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	return peer, client
+}
+
+func TestHistoryWebSocketAcceptsOneSuccessfulReceiver(t *testing.T) {
+	out, receiver := connectHistoryWebSocket(t)
+	broken, _ := connectHistoryWebSocket(t)
 	_ = broken.Close()
 	p := NewWebsocketProducer(logger_wrapper.NewLoggerManager(&config.Config{LogDirectory: t.TempDir()}))
 	p.AddClient("instance", out)
@@ -54,5 +55,31 @@ func TestHistoryWebSocketAcceptsOneSuccessfulReceiver(t *testing.T) {
 	var got map[string]string
 	if err := receiver.ReadJSON(&got); err != nil || got["payload"] != "retained" || got["queue"] != "instance.historysync" {
 		t.Fatalf("instance receiver did not get history: %v", err)
+	}
+}
+
+func TestHistoryWebSocketSlowReceiverDoesNotBlockOtherReceivers(t *testing.T) {
+	slow, _ := connectHistoryWebSocket(t)
+	out, receiver := connectHistoryWebSocket(t)
+	p := NewWebsocketProducer(logger_wrapper.NewLoggerManager(&config.Config{LogDirectory: t.TempDir()}))
+	p.AddClient("instance", slow)
+	p.AddBroadcastClient(out)
+	// Hold the writer as if it were already blocked sending an ordinary event.
+	p.clients["instance"].writing <- struct{}{}
+	defer func() { <-p.clients["instance"].writing }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- p.PublishHistory(ctx, "instance", []byte("retained"), "message") }()
+	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := receiver.ReadJSON(&got); err != nil || got["payload"] != "retained" {
+		t.Fatalf("a healthy broadcast missed history behind a blocked receiver: %v", err)
+	}
+	cancel()
+	if err := <-result; err != nil {
+		t.Fatalf("healthy delivery should confirm the route: %v", err)
 	}
 }

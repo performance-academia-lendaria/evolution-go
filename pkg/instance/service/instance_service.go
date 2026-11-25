@@ -274,11 +274,19 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 
 	eventString := strings.Join(subscribedEvents, ",")
 
-	instance.Events = eventString
-	instance.Webhook = data.WebhookUrl
-	instance.RabbitmqEnable = data.RabbitmqEnable
-	instance.NatsEnable = data.NatsEnable
-	instance.WebSocketEnable = data.WebSocketEnable
+	requested := *instance
+	requested.Events = eventString
+	requested.Webhook = data.WebhookUrl
+	requested.RabbitmqEnable = data.RabbitmqEnable
+	requested.NatsEnable = data.NatsEnable
+	requested.WebSocketEnable = data.WebSocketEnable
+
+	if instance.HasQRAuthProof() || (i.config.QRPairingReceipts && instance.Jid == "") {
+		if err := i.whatsmeowService.ValidateReceiptHistoryRoutes(&requested); err != nil {
+			return nil, "", "", err
+		}
+	}
+	*instance = requested
 
 	err := i.instanceRepository.UpdateConnectionSettings(instance, preserveWebhook)
 	if err != nil {

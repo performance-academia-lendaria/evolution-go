@@ -180,7 +180,9 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 			}
 			return err
 		}
-		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, check, save); err != nil {
+		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, func(ctx context.Context, send func(context.Context) error) error {
+			return mycli.withReceiptHistorySend(ctx, check, send)
+		}, save); err != nil {
 			return err
 		}
 		return session.history.Accepted(ctx, job)
@@ -192,6 +194,26 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 	default:
 		return errors.New("unknown QR history job state")
 	}
+}
+
+// Hold the local removal gate through the bounded send. Removal and sends
+// can never begin concurrently for the same instance.
+func (mycli *MyClient) withReceiptHistorySend(ctx context.Context, check func(context.Context) error, send func(context.Context) error) error {
+	writes := mycli.run.writes
+	if writes == nil || !writes.mu.TryRLock() {
+		return ErrQRPairingPending
+	}
+	defer writes.mu.RUnlock()
+	if writes.retired || writes.fence.Load() != nil {
+		return ErrQRPairingPending
+	}
+	if err := check(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return send(ctx)
 }
 
 type confirmedWebhook interface {
@@ -208,7 +230,7 @@ type historyDelivery struct {
 	Confirmed map[string]struct{} `json:"confirmed,omitempty"`
 }
 
-func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *instance_model.Instance, messageID string, delivery *historyDelivery, check func(context.Context) error, save func() error) error {
+func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *instance_model.Instance, messageID string, delivery *historyDelivery, send func(context.Context, func(context.Context) error) error, save func() error) error {
 	const eventType = "HistorySync"
 	payload, err := json.Marshal(map[string]any{
 		"event": eventType, "data": delivery.Data, "historyNotificationId": messageID,
@@ -230,10 +252,7 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 			return
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := check(attemptCtx)
-		if err == nil {
-			err = publish(attemptCtx)
-		}
+		err := send(attemptCtx, publish)
 		cancel()
 		if err != nil {
 			deliveryErr = errors.Join(deliveryErr, err)
@@ -254,9 +273,8 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 			return publisher.PublishHistory(ctx, destination, payload, eventID)
 		})
 	}
-	subscriptions := w.eventSubscriptions(instance)
-	if contains(subscriptions, "ALL") || contains(subscriptions, "HISTORY_SYNC") {
-		queueName := instance.Id + ".historysync"
+	if w.receiptHistorySubscribed(instance) {
+		queueName := instanceHistorySubject(instance)
 		if historyDestinationEnabled(instance.RabbitmqEnable) {
 			publish(w.rabbitmqProducer, "rabbitmq", w.config.AmqpUrl, queueName)
 		}
@@ -284,10 +302,50 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 	if w.config.AmqpGlobalEnabled && amqpHistory {
 		publish(w.rabbitmqProducer, "rabbitmq", w.config.AmqpUrl, "historysync")
 	}
-	if w.config.NatsGlobalEnabled && utils.Find(w.config.NatsGlobalEvents, "HISTORY_SYNC") {
+	if w.receiptHistoryNATSGlobal() {
 		publish(w.natsProducer, "nats", w.config.NatsUrl, "historysync")
 	}
 	return deliveryErr
+}
+
+func (w *whatsmeowService) receiptHistorySubscribed(instance *instance_model.Instance) bool {
+	subscriptions := w.eventSubscriptions(instance)
+	return contains(subscriptions, "ALL") || contains(subscriptions, "HISTORY_SYNC")
+}
+
+func (w *whatsmeowService) receiptHistoryNATSGlobal() bool {
+	return w.config.NatsGlobalEnabled && utils.Find(w.config.NatsGlobalEvents, "HISTORY_SYNC")
+}
+
+func instanceHistorySubject(instance *instance_model.Instance) string {
+	return instance.Id + ".historysync"
+}
+
+func (w *whatsmeowService) ValidateReceiptHistoryRoutes(instance *instance_model.Instance) error {
+	var subjects []string
+	if historyDestinationEnabled(instance.NatsEnable) && w.receiptHistorySubscribed(instance) {
+		subjects = append(subjects, instanceHistorySubject(instance))
+	}
+	if w.receiptHistoryNATSGlobal() {
+		subjects = append(subjects, "historysync")
+	}
+	if len(subjects) == 0 {
+		return nil
+	}
+	publisher, ok := w.natsProducer.(interface {
+		ValidateHistory(context.Context, string) error
+	})
+	if !ok {
+		return errors.New("NATS history publisher is unconfigured")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), historyDatabaseTimeout)
+	defer cancel()
+	for _, subject := range subjects {
+		if err := publisher.ValidateHistory(ctx, subject); err != nil {
+			return fmt.Errorf("cannot enable receipt-backed history on NATS subject %q: %w", subject, err)
+		}
+	}
+	return nil
 }
 
 func historyDestinationEnabled(value string) bool {

@@ -91,10 +91,19 @@ func (q *HistoryQueue) withCredential(ctx context.Context, work func(context.Con
 // Enqueue only returns success after a commit or an exact durable duplicate.
 func (q *HistoryQueue) Enqueue(ctx context.Context, messageID string, payload []byte) error {
 	digest := sha256.Sum256(payload)
+	return q.devices.retryHistoryWrite(ctx, func() error {
+		return q.enqueue(ctx, messageID, payload, digest)
+	})
+}
+
+func (s *DeviceStore) retryHistoryWrite(ctx context.Context, write func() error) error {
 	for {
-		err := q.enqueue(ctx, messageID, payload, digest)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := write()
 		var contention *sqlite.Error
-		if q.devices.db.Dialect != dbutil.SQLite || !errors.As(err, &contention) ||
+		if s.db.Dialect != dbutil.SQLite || !errors.As(err, &contention) ||
 			(contention.Code()&0xff != sqlite3.SQLITE_BUSY && contention.Code()&0xff != sqlite3.SQLITE_LOCKED) {
 			return err
 		}
@@ -198,32 +207,36 @@ func (s *DeviceStore) DeleteDevice(ctx context.Context, device *store.Device) er
 	if jid.IsEmpty() || fingerprint == "" {
 		return ErrPairingProof
 	}
-	return s.doPairingTxn(ctx, func(tx context.Context) error {
-		if s.db.Dialect == dbutil.Postgres {
-			if err := s.lockPairingJID(tx, jid); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return s.retryHistoryWrite(ctx, func() error {
+		return s.doPairingTxn(ctx, func(tx context.Context) error {
+			if s.db.Dialect == dbutil.Postgres {
+				if err := s.lockPairingJID(tx, jid); err != nil {
+					return err
+				}
+				var found int
+				err := s.db.QueryRow(tx, "SELECT 1 FROM whatsmeow_device WHERE jid = $1 FOR UPDATE", jid.String()).Scan(&found)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			current, err := s.GetDevice(tx, jid)
+			if err != nil {
 				return err
 			}
-			var found int
-			err := s.db.QueryRow(tx, "SELECT 1 FROM whatsmeow_device WHERE jid = $1 FOR UPDATE", jid.String()).Scan(&found)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if current != nil && Fingerprint(current) != fingerprint {
+				return ErrPairingProof
+			}
+			if _, err := s.db.Exec(tx, `DELETE FROM qr_auth_history_notifications
+				WHERE jid = $1 AND credential_fingerprint = $2`, jid.String(), fingerprint); err != nil {
 				return err
 			}
-		}
-		current, err := s.GetDevice(tx, jid)
-		if err != nil {
-			return err
-		}
-		if current != nil && Fingerprint(current) != fingerprint {
-			return ErrPairingProof
-		}
-		if _, err := s.db.Exec(tx, `DELETE FROM qr_auth_history_notifications
-			WHERE jid = $1 AND credential_fingerprint = $2`, jid.String(), fingerprint); err != nil {
-			return err
-		}
-		if current == nil {
-			return nil
-		}
-		return s.Container.DeleteDevice(tx, device)
+			if current == nil {
+				return nil
+			}
+			return s.Container.DeleteDevice(tx, device)
+		})
 	})
 }
 
@@ -248,18 +261,20 @@ func (q *HistoryQueue) Retry(ctx context.Context, job *HistoryJob, at time.Time)
 }
 
 func (q *HistoryQueue) updateClaim(ctx context.Context, job *HistoryJob, updates, extraWhere string, extra ...any) error {
-	args := q.args(job.MessageID, job.claimID, time.Now().UnixMilli())
-	args = append(args, extra...)
-	return q.withCredential(ctx, func(tx context.Context) error {
-		result, err := q.devices.db.Exec(tx, "UPDATE qr_auth_history_notifications SET "+updates+" WHERE "+
-			historyJobSQL+" AND claim_id = $7 AND retry_at > $8"+extraWhere, args...)
-		if err != nil {
+	return q.devices.retryHistoryWrite(ctx, func() error {
+		args := q.args(job.MessageID, job.claimID, time.Now().UnixMilli())
+		args = append(args, extra...)
+		return q.withCredential(ctx, func(tx context.Context) error {
+			result, err := q.devices.db.Exec(tx, "UPDATE qr_auth_history_notifications SET "+updates+" WHERE "+
+				historyJobSQL+" AND claim_id = $7 AND retry_at > $8"+extraWhere, args...)
+			if err != nil {
+				return err
+			}
+			count, err := result.RowsAffected()
+			if err == nil && count != 1 {
+				return ErrHistoryClaim
+			}
 			return err
-		}
-		count, err := result.RowsAffected()
-		if err == nil && count != 1 {
-			return ErrHistoryClaim
-		}
-		return err
+		})
 	})
 }

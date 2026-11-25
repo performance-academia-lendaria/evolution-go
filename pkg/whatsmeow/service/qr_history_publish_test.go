@@ -66,8 +66,8 @@ func TestQRHistoryPublisherDoesNotSkipHealthyRoutes(t *testing.T) {
 		saved, err = json.Marshal(progress)
 		return err
 	}
-	check := func(context.Context) error { return nil }
-	err := w.publishReceiptHistory(t.Context(), instance, "fixture-message", progress, check, save)
+	send := func(ctx context.Context, publish func(context.Context) error) error { return publish(ctx) }
+	err := w.publishReceiptHistory(t.Context(), instance, "fixture-message", progress, send, save)
 	if !errors.Is(err, rabbitErr) || webhookCalls.Load() != 1 || globalCalls != 1 {
 		t.Fatalf("a bad destination suppressed a healthy one: instance=%d, global=%d, error=%v", webhookCalls.Load(), globalCalls, err)
 	}
@@ -75,7 +75,7 @@ func TestQRHistoryPublisherDoesNotSkipHealthyRoutes(t *testing.T) {
 	if err := json.Unmarshal(saved, progress); err != nil {
 		t.Fatal(err)
 	}
-	err = w.publishReceiptHistory(t.Context(), instance, "fixture-message", progress, check, save)
+	err = w.publishReceiptHistory(t.Context(), instance, "fixture-message", progress, send, save)
 	if !errors.Is(err, rabbitErr) || webhookCalls.Load() != 1 || globalCalls != 1 {
 		t.Fatalf("the retry redelivered to a destination that already confirmed: %v", err)
 	}
@@ -101,16 +101,91 @@ func TestQRHistoryPublisherChecksTheFenceBetweenDestinations(t *testing.T) {
 		}},
 	}
 	instance := &instance_model.Instance{Id: "fenced", Events: "HISTORY_SYNC", RabbitmqEnable: "true"}
-	check := func(context.Context) error {
+	send := func(ctx context.Context, publish func(context.Context) error) error {
 		if fenced {
 			return ErrQRPairingPending
 		}
-		return nil
+		return publish(ctx)
 	}
 	err := w.publishReceiptHistory(t.Context(), instance, "fixture", &historyDelivery{Data: []byte(`{}`)},
-		check, func() error { return nil })
+		send, func() error { return nil })
 	if !fenced || !errors.Is(err, ErrQRPairingPending) {
 		t.Fatalf("the publication did not preserve the pending destination: %v", err)
+	}
+}
+
+func TestQRHistorySendAndRemovalUseTheSameGate(t *testing.T) {
+	writes := &instanceWrites{}
+	const id = "active-history"
+	w := &whatsmeowService{}
+	w.instanceWrites.Store(id, writes)
+	client := &MyClient{run: &clientRun{writes: writes}}
+	validating := make(chan struct{})
+	checked := make(chan struct{})
+	sent := make(chan error, 1)
+	go func() {
+		sent <- client.withReceiptHistorySend(t.Context(), func(context.Context) error {
+			close(validating)
+			<-checked
+			return nil
+		}, func(context.Context) error { return nil })
+	}()
+	<-validating
+	removeCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	err := w.RemoveQRInstance(removeCtx, id, true, func(func() bool) (string, *instance_model.Instance, error) {
+		t.Error("removal entered during authorization of a live send")
+		return "", nil, nil
+	})
+	close(checked)
+	if sendErr := <-sent; sendErr != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("history and removal did not serialize: publish=%v remove=%v", sendErr, err)
+	}
+	err = w.RemoveQRInstance(t.Context(), id, true, func(func() bool) (string, *instance_model.Instance, error) {
+		err := client.withReceiptHistorySend(t.Context(), func(context.Context) error {
+			t.Error("a live send began during removal")
+			return nil
+		}, func(context.Context) error { return nil })
+		return "", nil, err
+	})
+	if !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("removal did not prevent a live send: %v", err)
+	}
+}
+
+type historyNATSValidatorFixture struct {
+	producer_interfaces.Producer
+	validate func(string) error
+}
+
+func (f historyNATSValidatorFixture) ValidateHistory(_ context.Context, subject string) error {
+	return f.validate(subject)
+}
+
+func TestQRHistoryValidatesConfiguredNATSSubjects(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir(), NatsGlobalEnabled: true, NatsGlobalEvents: []string{"HISTORY_SYNC"}}
+	missing := errors.New("missing stream")
+	var subjects []string
+	w := &whatsmeowService{
+		config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		natsProducer: historyNATSValidatorFixture{validate: func(subject string) error {
+			subjects = append(subjects, subject)
+			if subject == "historysync" {
+				return missing
+			}
+			return nil
+		}},
+	}
+	instance := &instance_model.Instance{Id: "fixture", Events: "HISTORY_SYNC", NatsEnable: "enabled"}
+	if err := w.ValidateReceiptHistoryRoutes(instance); !errors.Is(err, missing) ||
+		len(subjects) != 2 || subjects[0] != "fixture.historysync" || subjects[1] != "historysync" {
+		t.Fatalf("preflight did not reject the uncovered route: subjects=%v err=%v", subjects, err)
+	}
+	cfg.NatsGlobalEnabled = false
+	instance.Events = "MESSAGE"
+	subjects = nil
+	if err := w.ValidateReceiptHistoryRoutes(instance); err != nil || len(subjects) != 0 {
+		t.Fatalf("unrelated NATS subscriptions required JetStream: %v", err)
 	}
 }
 
@@ -168,7 +243,23 @@ func TestQRHistoryBrokerConfirmation(t *testing.T) {
 	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{queue, queue + ".global"}}); err != nil {
 		t.Fatal(err)
 	}
-	publisher := nats_producer.NewNatsProducer(natsURL, false, nil, log).(historyPublisher)
+	producer := nats_producer.NewNatsProducer(natsURL, false, nil, log)
+	publisher := producer.(historyPublisher)
+	validator := producer.(interface {
+		ValidateHistory(context.Context, string) error
+	})
+	if err := validator.ValidateHistory(ctx, queue); err != nil {
+		t.Fatalf("preflight rejected a stream with acknowledgements: %v", err)
+	}
+	if err := validator.ValidateHistory(ctx, queue+".unregistered"); err == nil {
+		t.Fatal("preflight allowed a subject without a stream")
+	}
+	if _, err := js.AddStream(&nats.StreamConfig{Name: stream + "_NO_ACK", Subjects: []string{queue + ".noack"}, NoAck: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.ValidateHistory(ctx, queue+".noack"); err == nil {
+		t.Fatal("preflight allowed a stream with acknowledgements disabled")
+	}
 	if err := publisher.PublishHistory(ctx, queue, payload, eventID); err != nil {
 		t.Fatalf("NATS did not confirm the publication: %v", err)
 	}

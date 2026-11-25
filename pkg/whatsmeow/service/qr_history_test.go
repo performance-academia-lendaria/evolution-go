@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,13 +111,38 @@ func historyFixtureClient(t *testing.T, devices *qrauth.DeviceStore, instanceID 
 	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: t.TempDir()}
 	log := logger_wrapper.NewLoggerManager(cfg)
 	service := &whatsmeowService{config: cfg, loggerWrapper: log, webhookProducer: webhook_producer.NewWebhookProducer("", log)}
-	run := &clientRun{ctx: t.Context(), receiptSession: &receiptSession{
+	run := &clientRun{ctx: t.Context(), writes: &instanceWrites{}, receiptSession: &receiptSession{
 		ready: make(chan struct{}), historyProof: proof, history: devices.HistoryQueue(instanceID, proof), historyWake: make(chan struct{}, 1),
 	}}
 	run.pairedJID.Store(&instance.Jid)
 	close(run.receiptSession.ready)
 	return &MyClient{service: service, run: run, userID: instance.Id, config: cfg, loggerWrapper: log,
 		WAClient: whatsmeow.NewClient(device, nil), instanceRepository: historyFixtureRepository{instance: instance}}
+}
+
+func retryWithSQLiteWriter(t *testing.T, ctx context.Context, raw *sql.DB, operation func() error) {
+	t.Helper()
+	writer, err := raw.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = generation"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- operation() }()
+	select {
+	case err := <-done:
+		t.Fatalf("operation returned while a SQLite writer held the lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
@@ -197,28 +223,13 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 					t.Fatal("the lost commit response did not require safe replay")
 				}
 			} else {
-				writer, err := raw.BeginTx(ctx, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer writer.Rollback()
-				if _, err := writer.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = generation"); err != nil {
-					t.Fatal(err)
-				}
-				accepted := make(chan bool, 1)
 				contendedEvent := receiptHistoryMessage(t, "history-24")
-				go func() { accepted <- client.handleReceiptEvent(contendedEvent) }()
-				select {
-				case <-accepted:
-					t.Fatal("the callback returned while the SQLite writer still held the lock")
-				case <-time.After(100 * time.Millisecond):
-				}
-				if err := writer.Commit(); err != nil {
-					t.Fatal(err)
-				}
-				if !<-accepted {
-					t.Fatal("SQLite contention exhausted the ACK before its deadline")
-				}
+				retryWithSQLiteWriter(t, ctx, raw, func() error {
+					if !client.handleReceiptEvent(contendedEvent) {
+						return errors.New("SQLite contention exhausted the ACK before its deadline")
+					}
+					return nil
+				})
 			}
 			otherInstance := historyFixtureClient(t, devices, uuid.New(), "")
 			if job, _, err := otherInstance.run.receiptSession.history.Claim(ctx, time.Now(), time.Minute); err != nil || job != nil {
@@ -260,6 +271,18 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			job = claim()
 			if job.State != qrauth.HistoryReady {
 				t.Fatalf("did not resume from the cached payload: %s", job.State)
+			}
+			if dialect == "sqlite" {
+				retryWithSQLiteWriter(t, ctx, raw, func() error {
+					return queue.SaveDeliveryProgress(ctx, job, `{"fixture-confirmed":{}}`)
+				})
+				if err := queue.Retry(ctx, job, time.UnixMilli(0)); err != nil {
+					t.Fatal(err)
+				}
+				job = claim()
+				if job.ConfirmedDestinations != `{"fixture-confirmed":{}}` {
+					t.Fatal("the confirmation was not retained after SQLite contention")
+				}
 			}
 			downloads := socket.downloads
 			socket.failDownload = true
@@ -309,7 +332,10 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			if retry := claim(); retry.MessageID != older.MessageID {
 				t.Fatal("a newer item overtook an overdue retry")
 			}
-			if err := devices.DeleteDevice(ctx, device); err != nil {
+			remove := func() error { return devices.DeleteDevice(ctx, device) }
+			if dialect == "sqlite" {
+				retryWithSQLiteWriter(t, ctx, raw, remove)
+			} else if err := remove(); err != nil {
 				t.Fatal(err)
 			}
 			var retained int

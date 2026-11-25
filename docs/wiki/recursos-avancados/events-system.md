@@ -397,6 +397,22 @@ evolution.{instance}.{event_type}
 - `evolution.suporte.calloffer` - Chamadas da instância "suporte"
 - `evolution.*.message` - Mensagens de todas as instâncias (wildcard)
 
+### Histórico de pareamentos com recibo
+
+Se `QR_PAIRING_RECEIPTS` estiver ativo, o envio de `HISTORY_SYNC` por NATS
+requer JetStream com confirmação de publicação. Provisione antes do
+pareamento um stream que cubra `<instance-id>.historysync` para o envio por
+instância e `historysync` para o envio global, de acordo com as rotas
+habilitadas. Use `*.historysync` se o mesmo stream atender várias instâncias.
+A conta do produtor precisa descobrir o stream (`$JS.API.STREAM.NAMES`),
+consultar sua configuração (`$JS.API.STREAM.INFO.<stream>`), publicar nos
+assuntos de histórico e assinar a caixa de resposta dessas requisições.
+O produtor valida as rotas antes de liberar um novo pareamento com recibo
+ou aceitar a configuração de histórico pelo NATS em uma sessão com recibo.
+
+O histórico já enfileirado é retentado se o stream ficar indisponível.
+As assinaturas de outros eventos continuam usando NATS Core.
+
 ### Consumindo Eventos
 
 **Go (nats.go)**:

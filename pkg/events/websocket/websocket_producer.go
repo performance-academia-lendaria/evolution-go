@@ -1,7 +1,9 @@
 package websocket_producer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -34,7 +36,7 @@ type websocketWriter struct {
 	writing chan struct{}
 }
 
-func (w *websocketWriter) write(ctx context.Context, message map[string]string) error {
+func (w *websocketWriter) write(ctx context.Context, message []byte) error {
 	select {
 	case w.writing <- struct{}{}:
 		defer func() { <-w.writing }()
@@ -50,7 +52,7 @@ func (w *websocketWriter) write(ctx context.Context, message map[string]string) 
 	}
 	stop := context.AfterFunc(ctx, func() { _ = w.conn.Close() })
 	defer stop()
-	err := w.conn.WriteJSON(message)
+	err := w.conn.WriteMessage(websocket.TextMessage, message)
 	if err != nil {
 		_ = w.conn.Close()
 	}
@@ -148,49 +150,58 @@ func (p *websocketProducer) send(ctx context.Context, queueName string, payload 
 		"payload": string(payload),
 	}
 
+	var encoded bytes.Buffer
+	if err := json.NewEncoder(&encoded).Encode(message); err != nil {
+		return err
+	}
+
 	p.clientsMux.RLock()
 	client := p.clients[instanceID]
 	broadcast := append([]*websocketWriter(nil), p.broadcast...)
 	p.clientsMux.RUnlock()
-	if history && client == nil && len(broadcast) == 0 {
-		return errors.New("history has no connected WebSocket recipients")
-	}
 	write := func(writer *websocketWriter) error {
 		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		return writer.write(attempt, message)
+		return writer.write(attempt, encoded.Bytes())
 	}
-	var sendErr error
-	accepted := false
-	if client != nil {
-		sendErr = write(client)
-		accepted = sendErr == nil
-		if sendErr != nil && !history {
-			return sendErr
+	if history {
+		if client != nil {
+			broadcast = append(broadcast, client)
 		}
-	}
-	if err := ctx.Err(); err != nil {
-		if history && accepted {
+		if len(broadcast) == 0 {
+			return errors.New("history has no connected WebSocket recipients")
+		}
+		results := make(chan error, len(broadcast))
+		for _, receiver := range broadcast {
+			go func() { results <- write(receiver) }()
+		}
+		var sendErr error
+		accepted := false
+		for range broadcast {
+			err := <-results
+			if err != nil {
+				p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar histórico websocket: %v", err)
+			}
+			accepted = accepted || err == nil
+			sendErr = errors.Join(sendErr, err)
+		}
+		// Live history is accepted once a frame was written to a receiver.
+		if accepted {
 			return nil
 		}
-		return errors.Join(sendErr, err)
+		return sendErr
 	}
-	for _, conn := range broadcast {
-		err := write(conn)
-		if err != nil {
-			p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar mensagem broadcast websocket: %v", err)
-			if history {
-				sendErr = errors.Join(sendErr, err)
-			}
-		} else {
-			accepted = true
+	if client != nil {
+		if err := write(client); err != nil {
+			return err
 		}
 	}
-	// Live history delivery is accepted once a frame was written to a receiver.
-	if history && accepted {
-		return nil
+	for _, conn := range broadcast {
+		if err := write(conn); err != nil {
+			p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar mensagem broadcast websocket: %v", err)
+		}
 	}
-	return sendErr
+	return nil
 }
 
 // CreateGlobalQueues não faz nada para websocket producer
