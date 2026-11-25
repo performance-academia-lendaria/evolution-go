@@ -59,7 +59,7 @@ const insertHistory = `INSERT INTO qr_auth_history_notifications
 const ignoreExistingHistory = ` ON CONFLICT (store_id, generation, instance_id, jid, credential_fingerprint, message_id) DO NOTHING`
 
 func (s *DeviceStore) HistoryQueueReady(ctx context.Context) error {
-	return s.retrySQLiteWrite(ctx, func() error {
+	return s.retryAuthWrite(ctx, func() error {
 		return s.doPairingTxn(ctx, func(tx context.Context) error {
 			exists, err := s.historyTableInCredentialSchema(tx)
 			if err != nil {
@@ -128,20 +128,18 @@ func (q *HistoryQueue) withCredential(ctx context.Context, work func(context.Con
 // Enqueue only returns success after a commit or an exact durable duplicate.
 func (q *HistoryQueue) Enqueue(ctx context.Context, messageID string, payload []byte) error {
 	digest := sha256.Sum256(payload)
-	return q.devices.retrySQLiteWrite(ctx, func() error {
+	return q.devices.retryAuthWrite(ctx, func() error {
 		return q.enqueue(ctx, messageID, payload, digest)
 	})
 }
 
-func (s *DeviceStore) retrySQLiteWrite(ctx context.Context, write func() error) error {
+func (s *DeviceStore) retryAuthWrite(ctx context.Context, write func() error) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		err := write()
-		var contention *sqlite.Error
-		if s.db.Dialect != dbutil.SQLite || !errors.As(err, &contention) ||
-			(contention.Code()&0xff != sqlite3.SQLITE_BUSY && contention.Code()&0xff != sqlite3.SQLITE_LOCKED) {
+		if !s.isRetryableAuthWrite(err) {
 			return err
 		}
 		select {
@@ -150,6 +148,18 @@ func (s *DeviceStore) retrySQLiteWrite(ctx context.Context, write func() error) 
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+func (s *DeviceStore) isRetryableAuthWrite(err error) bool {
+	if s.db.Dialect == dbutil.Postgres {
+		// Both PostgreSQL drivers implement SQLState. A serialization
+		// failure aborts the write before it can commit.
+		var rejection interface{ SQLState() string }
+		return errors.As(err, &rejection) && rejection.SQLState() == "40001"
+	}
+	var contention *sqlite.Error
+	return errors.As(err, &contention) &&
+		(contention.Code()&0xff == sqlite3.SQLITE_BUSY || contention.Code()&0xff == sqlite3.SQLITE_LOCKED)
 }
 
 func (q *HistoryQueue) enqueue(ctx context.Context, messageID string, payload []byte, digest [sha256.Size]byte) error {
@@ -243,9 +253,9 @@ func (s *DeviceStore) deleteDevice(ctx context.Context, device *store.Device, wi
 	// The legacy delete is a single atomic statement. A socket shutdown
 	// after its successful execution cannot roll back an open transaction.
 	if !withHistory {
-		return s.retrySQLiteWrite(ctx, func() error { return s.deleteExactCredential(ctx, jid, device.NoiseKey.Priv) })
+		return s.retryAuthWrite(ctx, func() error { return s.deleteExactCredential(ctx, jid, device.NoiseKey.Priv) })
 	}
-	return s.retrySQLiteWrite(ctx, func() error {
+	return s.retryAuthWrite(ctx, func() error {
 		return s.doPairingTxn(ctx, func(tx context.Context) error {
 			if s.db.Dialect == dbutil.Postgres {
 				if err := s.lockPairingJID(tx, jid); err != nil {
@@ -287,7 +297,7 @@ func (s *DeviceStore) deleteExactCredential(ctx context.Context, jid types.JID, 
 
 // PurgeRevoked removes only the history belonging to this authorized proof.
 func (q *HistoryQueue) PurgeRevoked(ctx context.Context) error {
-	return q.devices.retrySQLiteWrite(ctx, func() error {
+	return q.devices.retryAuthWrite(ctx, func() error {
 		return q.withCredential(ctx, func(tx context.Context) error {
 			_, err := q.devices.db.Exec(tx, "DELETE FROM qr_auth_history_notifications WHERE "+historyScopeSQL, q.args()...)
 			return err
@@ -316,7 +326,7 @@ func (q *HistoryQueue) Retry(ctx context.Context, job *HistoryJob, at time.Time)
 }
 
 func (q *HistoryQueue) updateClaim(ctx context.Context, job *HistoryJob, updates, extraWhere string, extra ...any) error {
-	return q.devices.retrySQLiteWrite(ctx, func() error {
+	return q.devices.retryAuthWrite(ctx, func() error {
 		args := q.args(job.MessageID, job.claimID, time.Now().UnixMilli())
 		args = append(args, extra...)
 		return q.withCredential(ctx, func(tx context.Context) error {

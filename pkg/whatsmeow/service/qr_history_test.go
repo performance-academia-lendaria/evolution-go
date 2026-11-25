@@ -217,7 +217,7 @@ func testLegacyUnlinkUsesCallerDeadline(t *testing.T, raw *sql.DB, devices *qrau
 		t.Fatal(err)
 	}
 	defer writer.Rollback()
-	if _, err := writer.ExecContext(ctx, "SELECT 1 FROM whatsmeow_device WHERE jid = $1 FOR UPDATE", device.GetJID().String()); err != nil {
+	if _, err := writer.ExecContext(ctx, "UPDATE whatsmeow_device SET push_name = 'fixture-updated' WHERE jid = $1", device.GetJID().String()); err != nil {
 		t.Fatal(err)
 	}
 	worker, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -229,11 +229,11 @@ func testLegacyUnlinkUsesCallerDeadline(t *testing.T, raw *sql.DB, devices *qrau
 		t.Fatalf("background unlink discarded the caller's deadline: %v", err)
 	case <-time.After(2200 * time.Millisecond):
 	}
-	if err := writer.Rollback(); err != nil {
+	if err := writer.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
-		t.Fatal(err)
+		t.Fatalf("background unlink did not retry after a concurrent commit: %v", err)
 	}
 	if saved, err := devices.GetDevice(ctx, device.GetJID()); err != nil || saved != nil {
 		t.Fatalf("the background unlink did not delete the credential: %v", err)
