@@ -18,17 +18,36 @@ import (
 )
 
 func (w *whatsmeowService) openDeviceStore(ctx context.Context) (*qrauth.DeviceStore, error) {
-	return w.deviceStore.get(func() (*qrauth.DeviceStore, error) {
+	return w.openCredentialStore(ctx, false)
+}
+
+func (w *whatsmeowService) openCredentialStore(ctx context.Context, receipts bool) (*qrauth.DeviceStore, error) {
+	dialect, dsn := qrauth.DeviceStoreConnection(w.config.PostgresAuthDB, w.exPath)
+	receiptPostgres := receipts && dialect == "postgres"
+	initializer := &w.deviceStore
+	if receiptPostgres {
+		initializer = &w.receiptDeviceStore
+	}
+	return initializer.get(func() (*qrauth.DeviceStore, error) {
 		var logger waLog.Logger
 		if w.config.WaDebug != "" {
 			logger = waLog.Stdout("Database", w.config.WaDebug, true)
 		}
-		driver, dsn := qrauth.DeviceStoreConnection(w.config.PostgresAuthDB, w.exPath)
-		db, err := sql.Open(driver, dsn)
-		if err != nil {
-			return nil, err
+		var db *sql.DB
+		if receiptPostgres {
+			connector, err := qrauth.ReceiptPostgresConnector(dsn)
+			if err != nil {
+				return nil, err
+			}
+			db = sql.OpenDB(connector)
+		} else {
+			var err error
+			db, err = sql.Open(dialect, dsn)
+			if err != nil {
+				return nil, err
+			}
 		}
-		devices, err := qrauth.NewDeviceStore(ctx, db, driver, logger)
+		devices, err := qrauth.NewDeviceStore(ctx, db, dialect, logger)
 		if err != nil {
 			_ = db.Close()
 		}

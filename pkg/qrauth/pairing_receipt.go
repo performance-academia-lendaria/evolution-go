@@ -12,12 +12,15 @@ import (
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var (
-	ErrPairingProof      = errors.New("QR pairing credential proof unavailable")
-	ErrPairingRolledBack = errors.New("QR pairing write ended before commit")
-	ErrPairingAbandoned  = errors.New("QR pairing attempt was abandoned")
+	ErrPairingProof           = errors.New("QR pairing credential proof unavailable")
+	ErrPairingRolledBack      = errors.New("QR pairing write ended before commit")
+	ErrPairingAbandoned       = errors.New("QR pairing attempt was abandoned")
+	ErrPairingCommitUncertain = errors.New("QR pairing credential commit outcome is unknown")
 )
 
 type Identity struct {
@@ -121,11 +124,15 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 		}
 		return s.updateReceipt(txCtx, attempt, "committed")
 	})
-	if err != nil && !errors.Is(err, ErrPairingProof) && !errors.Is(err, dbutil.ErrTxnCommit) {
+	switch {
+	case err == nil, errors.Is(err, ErrPairingProof), errors.Is(err, ErrPairingRolledBack):
+		return err
+	case errors.Is(err, dbutil.ErrTxnCommit):
+		return errors.Join(ErrPairingCommitUncertain, err)
+	default:
 		// DoTxn only sends COMMIT when the transaction body succeeds.
 		return errors.Join(ErrPairingRolledBack, err)
 	}
-	return err
 }
 
 // ReservePairing confirms the auth-side reservation before the instance can
@@ -252,7 +259,14 @@ func (s *DeviceStore) doPairingWriteTxn(ctx context.Context, work func(context.C
 	if errors.Is(err, dbutil.ErrTxnCommit) {
 		// SQLite can leave the transaction open on a failed COMMIT. Discard
 		// this connection so database/sql cannot pool its uncommitted rows.
-		_ = rawConn.Raw(func(any) error { return driver.ErrBadConn })
+		discard := rawConn.Raw(func(any) error { return driver.ErrBadConn })
+		var sqliteError *sqlite.Error
+		if errors.Is(discard, driver.ErrBadConn) && errors.As(err, &sqliteError) &&
+			sqliteError.Code()&0xff == sqlite3.SQLITE_BUSY {
+			// A busy SQLite COMMIT leaves the transaction open. With the
+			// connection discarded, that transaction cannot later commit.
+			return errors.Join(ErrPairingRolledBack, err)
+		}
 	}
 	return err
 }

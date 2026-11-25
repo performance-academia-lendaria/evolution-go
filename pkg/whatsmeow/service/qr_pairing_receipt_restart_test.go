@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,10 +86,12 @@ func checkReceiptTestTarget(t *testing.T, target *pgx.ConnConfig, err error, dat
 	}
 }
 
-func openReceiptFixtureStore(t *testing.T, driver, dir, schema string, initialize bool) (*sql.DB, *qrauth.DeviceStore) {
+func openReceiptFixtureStore(t *testing.T, dialect, dir, schema string, initialize bool) (*sql.DB, *qrauth.DeviceStore, *atomic.Bool) {
 	t.Helper()
 	dsn := pairingRestartStore(dir, "receipt-auth.db")
-	if driver == "postgres" {
+	var raw *sql.DB
+	var loseCommit atomic.Bool
+	if dialect == "postgres" {
 		source := os.Getenv("EVOLUTION_QR_AUTH_TEST_DATABASE_URL")
 		if source == "" {
 			t.Skip("set EVOLUTION_QR_AUTH_TEST_DATABASE_URL for the disposable credential database")
@@ -97,14 +101,20 @@ func openReceiptFixtureStore(t *testing.T, driver, dir, schema string, initializ
 		values := url.Values{"sslmode": {"disable"}, "search_path": {pgx.Identifier{schema}.Sanitize()}}
 		address := url.URL{Scheme: "postgresql", Host: fmt.Sprintf("127.0.0.1:%d", target.Port),
 			User: url.UserPassword(target.User, target.Password), Path: "/evolution_qr_auth_test", RawQuery: values.Encode()}
-		dsn = address.String()
-	}
-	raw, err := sql.Open(driver, dsn)
-	if err != nil {
-		t.Fatal(err)
+		connector, err := qrauth.ReceiptPostgresConnector(address.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = sql.OpenDB(receiptCommitConnector{Connector: connector, loseCommit: &loseCommit})
+	} else {
+		var err error
+		raw, err = sql.Open(dialect, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Cleanup(func() { _ = raw.Close() })
-	if driver == "postgres" && initialize {
+	if dialect == "postgres" && initialize {
 		var database string
 		if err := raw.QueryRowContext(t.Context(), "SELECT current_database()").Scan(&database); err != nil || database != "evolution_qr_auth_test" {
 			t.Fatalf("authentication fixture is outside its disposable database: %v", err)
@@ -123,11 +133,50 @@ func openReceiptFixtureStore(t *testing.T, driver, dir, schema string, initializ
 			t.Fatal(err)
 		}
 	}
-	devices, err := qrauth.NewDeviceStore(t.Context(), raw, driver, nil)
+	devices, err := qrauth.NewDeviceStore(t.Context(), raw, dialect, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return raw, devices
+	return raw, devices, &loseCommit
+}
+
+type receiptCommitConnector struct {
+	driver.Connector
+	loseCommit *atomic.Bool
+}
+
+func (c receiptCommitConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return receiptCommitConn{Conn: conn.(*stdlib.Conn), loseCommit: c.loseCommit}, nil
+}
+
+type receiptCommitConn struct {
+	*stdlib.Conn
+	loseCommit *atomic.Bool
+}
+
+func (c receiptCommitConn) BeginTx(ctx context.Context, options driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.Conn.BeginTx(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	return receiptCommitTx{Tx: tx, loseCommit: c.loseCommit}, nil
+}
+
+type receiptCommitTx struct {
+	driver.Tx
+	loseCommit *atomic.Bool
+}
+
+func (t receiptCommitTx) Commit() error {
+	err := t.Tx.Commit()
+	if err == nil && t.loseCommit.Swap(false) {
+		return errors.New("fixture lost the successful auth commit response")
+	}
+	return err
 }
 
 func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repository.InstanceRepository, schema, driver string) {
@@ -135,7 +184,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	ctx, cancel := context.WithTimeout(t.Context(), 18*time.Second)
 	defer cancel()
 	dir, id := t.TempDir(), uuid.NewString()
-	raw, devices := openReceiptFixtureStore(t, driver, dir, schema, true)
+	raw, devices, loseCommit := openReceiptFixtureStore(t, driver, dir, schema, true)
 	if err := qrauth.Migrate(ctx, raw, driver); err != nil {
 		t.Fatal(err)
 	}
@@ -394,6 +443,17 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 			t.Fatalf("a retry discarded the earlier uncertain write: %v", err)
 		}
 		t.Log("released confirmed pre-write failures, accepted independently committed SDK saves, and preserved uncertainty across retries")
+
+		if driver == "postgres" {
+			service, run, device, id = one()
+			service.instanceRepository = &beforeReceiptWriteRepository{
+				InstanceRepository: repo, beforeWrite: func() { loseCommit.Store(true) },
+			}
+			if err := service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(ctx, device); err != nil {
+				t.Fatalf("the exact committed receipt should recover the lost commit response: %v", err)
+			}
+			t.Log("recovered the exact SDK credential after the PostgreSQL driver lost the successful COMMIT response")
+		}
 	})
 }
 
@@ -621,7 +681,7 @@ func (r receiptCrashRepository) ResolveQRPairingReservation(ctx context.Context,
 func stopAfterReceiptCommit(t *testing.T, repo instance_repository.InstanceRepository, schema, driver string) {
 	ctx := t.Context()
 	id, dir := os.Getenv("EVOLUTION_QR_RECEIPT_ID"), os.Getenv("EVOLUTION_QR_RECEIPT_DIR")
-	_, devices := openReceiptFixtureStore(t, driver, dir, schema, false)
+	_, devices, _ := openReceiptFixtureStore(t, driver, dir, schema, false)
 	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: dir, QRPairingReceipts: true}
 	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		instanceRepository: receiptCrashRepository{InstanceRepository: repo, stopAt: os.Getenv("EVOLUTION_QR_RECEIPT_STOP")}}

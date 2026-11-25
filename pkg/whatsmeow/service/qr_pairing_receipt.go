@@ -82,6 +82,16 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 				return committed, err
 			})
 		}
+		if !committed && errors.Is(err, qrauth.ErrPairingCommitUncertain) {
+			proofCtx, cancelProof := context.WithTimeout(run.ctx, 2*time.Second)
+			proofErr := w.instanceRepository.WithQRAuthStore(proofCtx, attempt.StoreID, attempt.Generation, func() error {
+				_, err := devices.RecoverPairing(proofCtx, attempt)
+				return err
+			})
+			cancelProof()
+			committed = proofErr == nil
+			err = errors.Join(err, proofErr)
+		}
 		if committed {
 			// Let the SDK acknowledge the pair. The event handler verifies
 			// the receipt again before publishing the instance as connected.

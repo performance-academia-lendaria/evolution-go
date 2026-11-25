@@ -86,6 +86,7 @@ type whatsmeowService struct {
 	qrRetirements      sync.Map
 	lifecycles         exsync.KeyedMutex[string]
 	deviceStore        deviceStoreInitializer
+	receiptDeviceStore deviceStoreInitializer
 	instanceRepository instance_repository.InstanceRepository
 	authDB             *sql.DB
 	messageRepository  message_repository.MessageRepository
@@ -546,7 +547,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		return
 	}
 
-	container, err := w.openDeviceStore(clientCtx)
+	useReceipts := cd.Instance.HasQRAuthProof() || (w.config.QRPairingReceipts && cd.Instance.Jid == "")
+	container, err := w.openCredentialStore(clientCtx, useReceipts)
 
 	if err != nil {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to create container: %v", cd.Instance.Id, err)

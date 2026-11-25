@@ -1,16 +1,107 @@
 package qrauth
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"net"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/types"
 )
+
+func TestReceiptPostgresCancelsUnansweredBegin(t *testing.T) {
+	peer, err := net.Listen("tcp", "127.0.0.1:0")
+	if errors.Is(err, os.ErrPermission) {
+		t.Skip("loopback unavailable")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	stop := make(chan struct{})
+	var conn *sql.Conn
+	defer func() {
+		close(stop)
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}()
+	begin := make(chan error, 1)
+	go func() {
+		socket, err := peer.Accept()
+		if err != nil {
+			begin <- err
+			return
+		}
+		defer socket.Close()
+		backend := pgproto3.NewBackend(socket, socket)
+		if _, err := backend.ReceiveStartupMessage(); err != nil {
+			begin <- err
+			return
+		}
+		backend.Send(&pgproto3.AuthenticationOk{})
+		backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		if err := backend.Flush(); err != nil {
+			begin <- err
+			return
+		}
+		message, err := backend.Receive()
+		if query, ok := message.(*pgproto3.Query); err == nil && (!ok || !strings.HasPrefix(strings.ToUpper(query.String), "BEGIN")) {
+			err = fmt.Errorf("expected BEGIN, received %T", message)
+		}
+		begin <- err
+		<-stop
+	}()
+	connector, err := ReceiptPostgresConnector(fmt.Sprintf("postgresql://fixture@%s/fixture?sslmode=disable", peer.Addr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := sql.OpenDB(connector)
+	defer raw.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	conn, err = raw.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txCtx, cancelTx := context.WithCancel(ctx)
+	defer cancelTx()
+	finished := make(chan error, 1)
+	go func() {
+		tx, err := conn.BeginTx(txCtx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+		finished <- err
+	}()
+	select {
+	case err := <-begin:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the PostgreSQL fixture did not receive BEGIN")
+	}
+	cancelTx()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation of BEGIN, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Error("the driver remained in BEGIN after cancellation")
+	}
+}
 
 func TestPairingCommitFailureDiscardsSQLiteConnection(t *testing.T) {
 	ctx := t.Context()
@@ -58,8 +149,9 @@ func TestPairingCommitFailureDiscardsSQLiteConnection(t *testing.T) {
 	if err := read.QueryRowContext(ctx, "SELECT count(*) FROM whatsmeow_device").Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if err := devices.SavePairing(ctx, attempt, device); !errors.Is(err, dbutil.ErrTxnCommit) {
-		t.Fatalf("expected a blocked SQLite COMMIT: %v", err)
+	if err := devices.SavePairing(ctx, attempt, device); !errors.Is(err, dbutil.ErrTxnCommit) ||
+		!errors.Is(err, ErrPairingRolledBack) || errors.Is(err, ErrPairingCommitUncertain) {
+		t.Fatalf("expected a blocked SQLite COMMIT with a known rollback: %v", err)
 	}
 	if err := read.Rollback(); err != nil {
 		t.Fatal(err)
