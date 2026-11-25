@@ -116,7 +116,7 @@ func (mycli *MyClient) consumeReceiptHistory(ctx context.Context, wake <-chan st
 		}
 		if job != nil {
 			workCtx, cancel := context.WithTimeout(ctx, historyWorkTimeout)
-			err := mycli.processReceiptHistory(workCtx, mycli.WAClient, job)
+			err := mycli.processReceiptHistory(workCtx, mycli.WAClient, job, release != nil)
 			cancel()
 			if release != nil {
 				release()
@@ -162,16 +162,27 @@ func (mycli *MyClient) claimHistoryPublication(ctx context.Context) (*qrauth.His
 	if err != nil || due.IsZero() || time.Now().Before(due) {
 		return nil, due, nil, err
 	}
-	w := mycli.service.(*whatsmeowService)
-	release, err := w.reserveHistoryDelivery(ctx)
+	read, cancel = context.WithTimeout(ctx, historyDatabaseTimeout)
+	instance, err := mycli.instanceRepository.GetInstanceByIDContext(read, mycli.userID)
+	cancel()
 	if err != nil {
 		return nil, time.Time{}, nil, err
+	}
+	w := mycli.service.(*whatsmeowService)
+	var release func()
+	if w.hasHistoryDestination(instance) {
+		release, err = w.reserveHistoryDelivery(ctx)
+		if err != nil {
+			return nil, time.Time{}, nil, err
+		}
 	}
 	read, cancel = context.WithTimeout(ctx, historyDatabaseTimeout)
 	job, due, err := session.history.ClaimReady(read, time.Now(), historyClaimTimeout)
 	cancel()
 	if job == nil || err != nil {
-		release()
+		if release != nil {
+			release()
+		}
 		return nil, due, nil, err
 	}
 	return job, due, release, nil
@@ -184,7 +195,7 @@ func wakeHistoryWorker(wake chan<- struct{}) {
 	}
 }
 
-func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket historySocket, job *qrauth.HistoryJob) error {
+func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket historySocket, job *qrauth.HistoryJob, publishAllowed bool) error {
 	session := mycli.run.receiptSession
 	inspect := func() (*instance_model.Instance, error) {
 		inspection, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
@@ -212,11 +223,9 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 		if err != nil {
 			return err
 		}
-		if err := session.history.SaveDownloaded(ctx, job, data); err != nil {
-			return err
-		}
+		err = session.history.SaveDownloaded(ctx, job, data)
 		wakeHistoryWorker(session.historyReadyWake)
-		return nil
+		return err
 	case qrauth.HistoryReady:
 		delivery := historyDelivery{Data: job.Payload}
 		if err := json.Unmarshal([]byte(job.ConfirmedDestinations), &delivery.Confirmed); err != nil {
@@ -253,16 +262,23 @@ func (mycli *MyClient) processReceiptHistory(ctx context.Context, socket history
 				return err
 			})
 		}
-		if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, withCurrentRoute, save); err != nil {
-			return err
+		if w.hasHistoryDestination(instance) {
+			if !publishAllowed {
+				return ErrQRPairingPending
+			}
+			if err := w.publishReceiptHistory(ctx, instance, job.MessageID, &delivery, withCurrentRoute, save); err != nil {
+				return err
+			}
 		}
 		finish, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 		defer cancel()
-		if err := withCurrentRoute(finish, func(ctx context.Context) error { return session.history.Accepted(ctx, job) }); err != nil {
+		return withCurrentRoute(finish, func(ctx context.Context) error {
+			err := session.history.Accepted(ctx, job)
+			// A lost commit response or a failure closing the instance
+			// fence can still leave a durable receipt.
+			wakeHistoryWorker(session.historyWake)
 			return err
-		}
-		wakeHistoryWorker(session.historyWake)
-		return nil
+		})
 	case qrauth.HistoryReceiptPending:
 		if err := socket.SendProtocolMessageReceipt(ctx, job.MessageID, types.ReceiptTypeHistorySync); err != nil {
 			return err
@@ -400,9 +416,7 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 			}
 		}
 	}
-	amqpHistory := utils.Find(w.config.AmqpSpecificEvents, eventType) ||
-		len(w.config.AmqpSpecificEvents) == 0 && utils.Find(w.config.AmqpGlobalEvents, "HISTORY_SYNC")
-	if w.config.AmqpGlobalEnabled && amqpHistory {
+	if w.receiptHistoryAMQPGlobal() {
 		publish(w.rabbitmqProducer, "rabbitmq", w.config.AmqpUrl, "historysync")
 	}
 	if w.receiptHistoryNATSGlobal() {
@@ -414,6 +428,20 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 func (w *whatsmeowService) receiptHistorySubscribed(instance *instance_model.Instance) bool {
 	subscriptions := w.eventSubscriptions(instance)
 	return contains(subscriptions, "ALL") || contains(subscriptions, "HISTORY_SYNC")
+}
+
+func (w *whatsmeowService) hasHistoryDestination(instance *instance_model.Instance) bool {
+	if w.receiptHistoryAMQPGlobal() || w.receiptHistoryNATSGlobal() {
+		return true
+	}
+	return w.receiptHistorySubscribed(instance) &&
+		(historyDestinationEnabled(instance.RabbitmqEnable) || historyDestinationEnabled(instance.NatsEnable) ||
+			historyDestinationEnabled(instance.WebSocketEnable) || (instance.Webhook != "" && instance.Webhook != "disabled"))
+}
+
+func (w *whatsmeowService) receiptHistoryAMQPGlobal() bool {
+	return w.config.AmqpGlobalEnabled && (utils.Find(w.config.AmqpSpecificEvents, "HistorySync") ||
+		len(w.config.AmqpSpecificEvents) == 0 && utils.Find(w.config.AmqpGlobalEvents, "HISTORY_SYNC"))
 }
 
 func (w *whatsmeowService) receiptHistoryNATSGlobal() bool {

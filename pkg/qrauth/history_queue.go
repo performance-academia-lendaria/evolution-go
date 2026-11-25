@@ -18,6 +18,7 @@ import (
 
 const historyScopeSQL = "store_id = $1 AND generation = $2 AND instance_id = $3 AND jid = $4 AND credential_fingerprint = $5"
 const historyJobSQL = historyScopeSQL + " AND message_id = $6"
+const activeHistorySQL = " AND state <> 'complete'"
 
 var ErrHistoryClaim = errors.New("QR history notification claim is no longer current")
 var ErrHistoryConflict = errors.New("QR history notification differs from the accepted notification")
@@ -190,7 +191,7 @@ func (q *HistoryQueue) enqueue(ctx context.Context, messageID string, payload []
 // Claim releases the database transaction before any media or publisher I/O.
 // The stored retry time also acts as the claim deadline after process death.
 func (q *HistoryQueue) Claim(ctx context.Context, now time.Time, lease time.Duration) (*HistoryJob, time.Time, error) {
-	return q.claim(ctx, now, lease, " AND state <> 'complete'")
+	return q.claim(ctx, now, lease, "")
 }
 
 func (q *HistoryQueue) ClaimTransport(ctx context.Context, now time.Time, lease time.Duration) (*HistoryJob, time.Time, error) {
@@ -209,7 +210,7 @@ func (q *HistoryQueue) ReadyAt(ctx context.Context) (time.Time, error) {
 		retryAt = sql.NullInt64{}
 		return q.withCredential(ctx, func(tx context.Context) error {
 			return q.devices.db.QueryRow(tx, "SELECT MIN(retry_at) FROM qr_auth_history_notifications WHERE "+
-				historyScopeSQL+" AND state = 'ready'", q.args()...).Scan(&retryAt)
+				historyScopeSQL+activeHistorySQL+" AND state = 'ready'", q.args()...).Scan(&retryAt)
 		})
 	})
 	if err != nil || !retryAt.Valid {
@@ -226,7 +227,7 @@ func (q *HistoryQueue) claim(ctx context.Context, now time.Time, lease time.Dura
 			var deadline int64
 			item := HistoryJob{}
 			err := db.QueryRow(tx, `SELECT message_id, retry_at FROM qr_auth_history_notifications WHERE `+
-				historyScopeSQL+filter+` ORDER BY retry_at, message_id LIMIT 1`, q.args()...).Scan(&item.MessageID, &deadline)
+				historyScopeSQL+activeHistorySQL+filter+` ORDER BY retry_at, message_id LIMIT 1`, q.args()...).Scan(&item.MessageID, &deadline)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -239,7 +240,7 @@ func (q *HistoryQueue) claim(ctx context.Context, now time.Time, lease time.Dura
 			}
 			item.claimID = uuid.New()
 			err = db.QueryRow(tx, `UPDATE qr_auth_history_notifications SET claim_id = $7, retry_at = $8 WHERE `+
-				historyJobSQL+filter+` AND retry_at <= $9 RETURNING payload, failures, state, confirmed_destinations`,
+				historyJobSQL+activeHistorySQL+filter+` AND retry_at <= $9 RETURNING payload, failures, state, confirmed_destinations`,
 				q.args(item.MessageID, item.claimID, now.Add(lease).UnixMilli(), now.UnixMilli())...).
 				Scan(&item.Payload, &item.Failures, &item.State, &item.ConfirmedDestinations)
 			if err == nil {

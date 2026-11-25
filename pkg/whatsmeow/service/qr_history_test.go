@@ -39,9 +39,10 @@ const historyFixtureJID = "15551234007:42@s.whatsapp.net"
 
 type historyFixtureRepository struct {
 	instance_repository.InstanceRepository
-	instance     *instance_model.Instance
-	readInstance func() *instance_model.Instance
-	historyFence *atomic.Bool
+	instance          *instance_model.Instance
+	readInstance      func() *instance_model.Instance
+	historyFence      *atomic.Bool
+	afterHistoryCheck func() error
 }
 
 func (r historyFixtureRepository) GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error) {
@@ -56,7 +57,13 @@ func (r historyFixtureRepository) WithQRActiveHistory(_ context.Context, _ *inst
 		r.historyFence.Store(true)
 		defer r.historyFence.Store(false)
 	}
-	return read()
+	if err := read(); err != nil {
+		return err
+	}
+	if r.afterHistoryCheck != nil {
+		return r.afterHistoryCheck()
+	}
+	return nil
 }
 
 type historyFixtureSocket struct {
@@ -401,7 +408,7 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 					if job.State != state {
 						t.Fatalf("expected %s, got %s", state, job.State)
 					}
-					if err := client.processReceiptHistory(ctx, socket, job); err != nil {
+					if err := client.processReceiptHistory(ctx, socket, job, true); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -410,11 +417,11 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 			// The enqueue and transition clocks are millisecond precision.
 			time.Sleep(2 * time.Millisecond)
 			job := claim()
-			if err := client.processReceiptHistory(ctx, socket, job); err == nil || requests.Load() != 0 {
+			if err := client.processReceiptHistory(ctx, socket, job, true); err == nil || requests.Load() != 0 {
 				t.Fatal("history was delivered despite a media download error")
 			}
 			socket.failDownload = false
-			if err := client.processReceiptHistory(ctx, socket, job); err != nil {
+			if err := client.processReceiptHistory(ctx, socket, job, true); err != nil {
 				t.Fatalf("could not persist the downloaded chunk: %v", err)
 			}
 			consume(total-1, qrauth.HistoryPending)
@@ -445,23 +452,23 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 				}
 				return original.instance
 			}}
-			if err := client.processReceiptHistory(ctx, socket, job); !errors.Is(err, ErrQRPairingPending) || requests.Load() != 0 {
+			if err := client.processReceiptHistory(ctx, socket, job, true); !errors.Is(err, ErrQRPairingPending) || requests.Load() != 0 {
 				t.Fatalf("history was cleared while a new destination was being enabled: %v", err)
 			}
 			client.instanceRepository = original
 
 			downloads := socket.downloads
 			socket.failDownload = true
-			if err := client.processReceiptHistory(ctx, socket, job); err == nil || requests.Load() != 1 {
+			if err := client.processReceiptHistory(ctx, socket, job, true); err == nil || requests.Load() != 1 {
 				t.Fatal("history was completed despite the webhook error")
 			}
-			if err := client.processReceiptHistory(ctx, socket, job); err != nil || requests.Load() != 2 || socket.downloads != downloads {
+			if err := client.processReceiptHistory(ctx, socket, job, true); err != nil || requests.Load() != 2 || socket.downloads != downloads {
 				t.Fatalf("publisher retry downloaded the same chunk again or failed: %v", err)
 			}
 			consume(total-1, qrauth.HistoryReady)
 			job = claim()
 			socket.receiptErr = errors.New("fixture history receipt interrupted")
-			if err := client.processReceiptHistory(ctx, socket, job); !errors.Is(err, socket.receiptErr) {
+			if err := client.processReceiptHistory(ctx, socket, job, true); !errors.Is(err, socket.receiptErr) {
 				t.Fatalf("could not reach the retained history receipt step: %v", err)
 			}
 			if err := queue.Retry(ctx, job, time.UnixMilli(0)); err != nil {
@@ -475,7 +482,7 @@ func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
 				t.Fatalf("old worker could complete a reclaimed job: %v", err)
 			}
 			socket.receiptErr = nil
-			if err := client.processReceiptHistory(ctx, socket, next); err != nil || requests.Load() != int32(total+1) {
+			if err := client.processReceiptHistory(ctx, socket, next, true); err != nil || requests.Load() != int32(total+1) {
 				t.Fatalf("retry re-published an accepted history chunk or failed: %v", err)
 			}
 			consume(total-1, qrauth.HistoryReceiptPending)
@@ -544,7 +551,7 @@ func TestQRHistoryTransportContinuesWhilePublicationWaits(t *testing.T) {
 	device.ID = &jid
 	saveHistoryTestDevice(t, device)
 	id := uuid.New()
-	client := historyFixtureClient(t, devices, id, "")
+	client := historyFixtureClient(t, devices, id, "http://%")
 	queue := client.run.receiptSession.history
 	if !client.handleReceiptEvent(receiptHistoryMessage(t, "ready")) {
 		t.Fatal("could not prepare the history notification")
@@ -604,5 +611,55 @@ func TestQRHistoryTransportContinuesWhilePublicationWaits(t *testing.T) {
 	result := <-publication
 	if result.err != nil || result.job == nil || result.job.MessageID != "ready" || string(result.job.Payload) != "cached payload" {
 		t.Fatalf("the admitted publisher did not load the cached job: %v", result.err)
+	}
+
+	repository := client.instanceRepository.(historyFixtureRepository)
+	repository.instance.Webhook = ""
+	if err := queue.SaveDownloaded(ctx, transport, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	lastSlot, err := w.reserveHistoryDelivery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lastSlot()
+	job, _, release, err := client.claimHistoryPublication(ctx)
+	if release != nil {
+		release()
+	}
+	if err != nil || job == nil || release != nil || job.MessageID != transport.MessageID {
+		t.Fatalf("history without a destination waited for a publication slot: %v", err)
+	}
+
+	repository.instance.Webhook = "http://%"
+	if err := client.processReceiptHistory(ctx, client.WAClient, job, false); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("a route enabled after admission did not require a publication slot: %v", err)
+	}
+	repository.instance.Webhook = ""
+	select {
+	case <-client.run.receiptSession.historyWake:
+	default:
+	}
+	var checks int
+	closeErr := errors.New("fixture instance transaction failed to close")
+	repository.afterHistoryCheck = func() error {
+		checks++
+		if checks == 2 {
+			return closeErr
+		}
+		return nil
+	}
+	client.instanceRepository = repository
+	if err := client.processReceiptHistory(ctx, client.WAClient, job, false); !errors.Is(err, closeErr) {
+		t.Fatalf("the fixture did not fail after the receipt transitioned: %v", err)
+	}
+	select {
+	case <-client.run.receiptSession.historyWake:
+	default:
+		t.Fatal("the transport worker was not woken for the committed receipt")
+	}
+	receipt, _, _, err := client.claimHistoryTransport(ctx)
+	if err != nil || receipt == nil || receipt.State != qrauth.HistoryReceiptPending || receipt.MessageID != job.MessageID {
+		t.Fatalf("the persisted receipt did not remain available for transport: %v", err)
 	}
 }
