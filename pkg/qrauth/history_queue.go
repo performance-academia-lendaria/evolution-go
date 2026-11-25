@@ -1,0 +1,179 @@
+package qrauth
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+	"go.mau.fi/util/dbutil"
+)
+
+const historyScopeSQL = "store_id = $1 AND generation = $2 AND instance_id = $3 AND jid = $4 AND credential_fingerprint = $5"
+const historyJobSQL = historyScopeSQL + " AND message_id = $6"
+
+var ErrHistoryClaim = errors.New("QR history notification claim is no longer current")
+var ErrHistoryConflict = errors.New("QR history notification differs from the accepted notification")
+
+type HistoryQueue struct {
+	devices    *DeviceStore
+	instanceID uuid.UUID
+	proof      PairingAttempt
+}
+
+type HistoryJob struct {
+	MessageID string
+	Payload   []byte
+	Failures  int
+	claimID   uuid.UUID
+}
+
+func (s *DeviceStore) HistoryQueueReady(ctx context.Context) error {
+	if s.db.Dialect == dbutil.Postgres {
+		var colocated bool
+		err := s.db.QueryRow(ctx, `SELECT count(*) = 2 AND count(DISTINCT relnamespace) = 1
+			FROM pg_catalog.pg_class WHERE oid IN (
+				pg_catalog.to_regclass('whatsmeow_device'), pg_catalog.to_regclass('qr_auth_history_notifications')
+			)`).Scan(&colocated)
+		if err != nil {
+			return err
+		}
+		if !colocated {
+			return ErrPairingProof
+		}
+	}
+	rows, err := s.db.Query(ctx, `SELECT store_id, generation, instance_id, jid, credential_fingerprint, message_id,
+		digest, payload, state, retry_at, failures, claim_id FROM qr_auth_history_notifications LIMIT 0`)
+	if err != nil {
+		return err
+	}
+	return rows.Close()
+}
+
+func (s *DeviceStore) HistoryQueue(instanceID uuid.UUID, proof PairingAttempt) *HistoryQueue {
+	return &HistoryQueue{devices: s, instanceID: instanceID, proof: proof}
+}
+
+func (q *HistoryQueue) args(extra ...any) []any {
+	return append([]any{q.proof.StoreID, q.proof.Generation, q.instanceID, q.proof.JID.String(), q.proof.Fingerprint}, extra...)
+}
+
+func (q *HistoryQueue) withCredential(ctx context.Context, work func(context.Context) error) error {
+	s := q.devices
+	return s.doPairingTxn(ctx, func(tx context.Context) error {
+		if s.db.Dialect == dbutil.Postgres {
+			if err := s.lockPairingJID(tx, q.proof.JID); err != nil {
+				return err
+			}
+		}
+		if err := s.verifyIdentity(tx, q.proof.Identity); err != nil {
+			return err
+		}
+		if _, err := s.matchingDevice(tx, q.proof); err != nil {
+			return err
+		}
+		return work(tx)
+	})
+}
+
+// Enqueue only returns success after a commit or an exact durable duplicate.
+func (q *HistoryQueue) Enqueue(ctx context.Context, messageID string, payload []byte) error {
+	digest := sha256.Sum256(payload)
+	return q.withCredential(ctx, func(tx context.Context) error {
+		db := q.devices.db
+		_, err := db.Exec(tx, `INSERT INTO qr_auth_history_notifications
+			(store_id, generation, instance_id, jid, credential_fingerprint, message_id, digest, payload)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (store_id, generation, instance_id, jid, credential_fingerprint, message_id) DO NOTHING`,
+			q.args(messageID, digest[:], payload)...)
+		if err != nil {
+			return err
+		}
+		var stored []byte
+		if err := db.QueryRow(tx, `SELECT digest FROM qr_auth_history_notifications WHERE `+historyJobSQL, q.args(messageID)...).Scan(&stored); err != nil {
+			return err
+		}
+		if !bytes.Equal(stored, digest[:]) {
+			return ErrHistoryConflict
+		}
+		return nil
+	})
+}
+
+// Claim releases the database transaction before any media or publisher I/O.
+// The stored retry time also acts as the claim deadline after process death.
+func (q *HistoryQueue) Claim(ctx context.Context, now time.Time, lease time.Duration) (job *HistoryJob, due time.Time, err error) {
+	err = q.withCredential(ctx, func(tx context.Context) error {
+		db := q.devices.db
+		var deadline int64
+		item := HistoryJob{}
+		err := db.QueryRow(tx, `SELECT message_id, retry_at FROM qr_auth_history_notifications WHERE `+
+			historyScopeSQL+` AND state <> 'complete' ORDER BY retry_at, message_id LIMIT 1`, q.args()...).Scan(&item.MessageID, &deadline)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if deadline > now.UnixMilli() {
+			due = time.UnixMilli(deadline)
+			return nil
+		}
+		item.claimID = uuid.New()
+		err = db.QueryRow(tx, `UPDATE qr_auth_history_notifications SET claim_id = $7, retry_at = $8 WHERE `+
+			historyJobSQL+` AND state <> 'complete' AND retry_at <= $9 RETURNING payload, failures`,
+			q.args(item.MessageID, item.claimID, now.Add(lease).UnixMilli(), now.UnixMilli())...).Scan(&item.Payload, &item.Failures)
+		if err == nil {
+			job = &item
+		}
+		return err
+	})
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return job, due, nil
+}
+
+func (q *HistoryQueue) Accepted(ctx context.Context, job *HistoryJob) error {
+	return q.updateClaim(ctx, job, "state = 'receipt_pending', payload = NULL", " AND state = 'pending'")
+}
+
+func (q *HistoryQueue) Complete(ctx context.Context, job *HistoryJob) error {
+	return q.updateClaim(ctx, job, "state = 'complete', claim_id = NULL", " AND state = 'receipt_pending'")
+}
+
+func (q *HistoryQueue) CheckClaim(ctx context.Context, job *HistoryJob) error {
+	return q.withCredential(ctx, func(tx context.Context) error {
+		var valid bool
+		err := q.devices.db.QueryRow(tx, "SELECT EXISTS (SELECT 1 FROM qr_auth_history_notifications WHERE "+
+			historyJobSQL+" AND claim_id = $7 AND retry_at > $8)", q.args(job.MessageID, job.claimID, time.Now().UnixMilli())...).Scan(&valid)
+		if err == nil && !valid {
+			return ErrHistoryClaim
+		}
+		return err
+	})
+}
+
+func (q *HistoryQueue) Retry(ctx context.Context, job *HistoryJob, at time.Time) error {
+	return q.updateClaim(ctx, job, "retry_at = $9, failures = CASE WHEN failures < 16 THEN failures + 1 ELSE failures END, claim_id = NULL", "", at.UnixMilli())
+}
+
+func (q *HistoryQueue) updateClaim(ctx context.Context, job *HistoryJob, updates, extraWhere string, extra ...any) error {
+	args := q.args(job.MessageID, job.claimID, time.Now().UnixMilli())
+	args = append(args, extra...)
+	return q.withCredential(ctx, func(tx context.Context) error {
+		result, err := q.devices.db.Exec(tx, "UPDATE qr_auth_history_notifications SET "+updates+" WHERE "+
+			historyJobSQL+" AND claim_id = $7 AND retry_at > $8"+extraWhere, args...)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err == nil && count != 1 {
+			return ErrHistoryClaim
+		}
+		return err
+	})
+}

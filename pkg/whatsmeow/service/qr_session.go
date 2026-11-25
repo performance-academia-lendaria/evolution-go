@@ -7,28 +7,23 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
-	"go.mau.fi/whatsmeow/proto/waE2E"
+	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow/store"
-	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
 const pendingSessionEvents = 128
 
 type receiptSession struct {
-	ready          chan struct{}
-	restored       *qrauth.PairingAttempt
-	history        chan receiptHistory
-	mu             sync.Mutex
-	opening        bool
-	events         []any
-	historyPending map[types.MessageID]struct{}
-}
-
-type receiptHistory struct {
-	event        *events.Message
-	notification *waE2E.HistorySyncNotification
-	jid          string
+	ready        chan struct{}
+	restored     *qrauth.PairingAttempt
+	authIdentity qrauth.Identity
+	historyProof qrauth.PairingAttempt
+	history      *qrauth.HistoryQueue
+	historyWake  chan struct{}
+	mu           sync.Mutex
+	opening      bool
+	events       []any
 }
 
 type receiptAppStateStore struct {
@@ -150,82 +145,11 @@ func (mycli *MyClient) dispatchWhenReceiptReady(event any) bool {
 	}
 	if msg, ok := event.(*events.Message); ok {
 		if notification := historyNotification(msg); notification != nil {
-			return mycli.queueReceiptHistory(receiptHistory{event: msg, notification: notification, jid: *jid})
+			return mycli.queueReceiptHistory(msg.Info.ID, notification)
 		}
 	}
 	mycli.handleEvent(event, *jid)
 	return mycli.hasConfirmedPairing(*jid)
-}
-
-func historyNotification(event *events.Message) *waE2E.HistorySyncNotification {
-	if !event.Info.IsFromMe {
-		return nil
-	}
-	msg := event.RawMessage
-	if sent := msg.GetDeviceSentMessage().GetMessage(); sent != nil {
-		msg = sent
-	}
-	return msg.GetProtocolMessage().GetHistorySyncNotification()
-}
-
-func (mycli *MyClient) queueReceiptHistory(job receiptHistory) bool {
-	session := mycli.run.receiptSession
-	id := job.event.Info.ID
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if _, done := mycli.processedMessages.Get(mycli.historyKey(job)); done {
-		return true
-	}
-	if _, running := session.historyPending[id]; !running {
-		select {
-		case session.history <- job:
-			session.historyPending[id] = struct{}{}
-		default:
-		}
-	}
-	// Let the SDK retain the original decrypted notification until a replay
-	// observes that the bounded history worker has accepted it.
-	return false
-}
-
-func (mycli *MyClient) historyKey(job receiptHistory) string {
-	return "history:" + mycli.userID + ":" + job.jid + ":" + job.event.Info.ID
-}
-
-func (mycli *MyClient) runReceiptHistory() {
-	session := mycli.run.receiptSession
-	for {
-		select {
-		case <-mycli.run.ctx.Done():
-			return
-		case job := <-session.history:
-			ok := mycli.deliverReceiptHistory(job)
-			session.mu.Lock()
-			if ok {
-				mycli.processedMessages.SetDefault(mycli.historyKey(job), true)
-			}
-			delete(session.historyPending, job.event.Info.ID)
-			session.mu.Unlock()
-		}
-	}
-}
-
-func (mycli *MyClient) deliverReceiptHistory(job receiptHistory) bool {
-	ctx, cancel := context.WithTimeout(mycli.run.ctx, 45*time.Second)
-	defer cancel()
-	history, err := mycli.WAClient.DownloadHistorySync(ctx, job.notification, true)
-	if err != nil {
-		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not download receipt-backed history sync: %v", mycli.userID, err)
-		return false
-	}
-	if !mycli.hasConfirmedPairing(job.jid) || !mycli.waitForQRRemoval() {
-		return false
-	}
-	mycli.handleEvent(&events.HistorySync{Data: history, Notification: job.notification}, job.jid)
-	mycli.handleEvent(job.event, job.jid)
-	// Leave the media to WhatsApp's retention policy. Dispatch schedules
-	// the webhook but cannot confirm that the subscriber received it.
-	return mycli.WAClient.SendProtocolMessageReceipt(ctx, job.event.Info.ID, types.ReceiptTypeHistorySync) == nil
 }
 
 func (mycli *MyClient) restartReceiptSocket() {
@@ -265,10 +189,20 @@ func (mycli *MyClient) openReceiptSession(event *events.Connected, jid string) {
 		session.mu.Unlock()
 		return
 	}
+	instanceID, err := uuid.Parse(mycli.userID)
+	if err != nil {
+		session.mu.Unlock()
+		run.cancel()
+		return
+	}
 	if !mycli.publishReceiptSocket(jid) {
 		session.mu.Unlock()
 		return
 	}
+	session.historyProof = qrauth.PairingAttempt{
+		Identity: session.authIdentity, JID: mycli.WAClient.Store.GetJID(), Fingerprint: qrauth.Fingerprint(mycli.WAClient.Store),
+	}
+	session.history = run.pairingDevices.HistoryQueue(instanceID, session.historyProof)
 	session.opening = true
 	session.mu.Unlock()
 

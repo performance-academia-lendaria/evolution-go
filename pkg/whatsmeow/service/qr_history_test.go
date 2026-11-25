@@ -1,0 +1,254 @@
+package whatsmeow_service
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/evolution-foundation/evolution-go/pkg/config"
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	"github.com/google/uuid"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
+)
+
+const historyFixtureJID = "15551234007:42@s.whatsapp.net"
+
+type historyFixtureRepository struct {
+	instance_repository.InstanceRepository
+	instance *instance_model.Instance
+}
+
+func (r historyFixtureRepository) GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error) {
+	return r.instance, nil
+}
+
+func (r historyFixtureRepository) WithQRPromotedDevice(_ context.Context, _ *instance_model.Instance, read func() error) error {
+	return read()
+}
+
+type historyFixtureSocket struct {
+	*whatsmeow.Client
+	failDownload bool
+	receiptErr   error
+	downloads    int
+}
+
+func (s *historyFixtureSocket) DownloadHistorySync(ctx context.Context, notification *waE2E.HistorySyncNotification, synchronous bool) (*waHistorySync.HistorySync, error) {
+	s.downloads++
+	if s.failDownload {
+		return nil, errors.New("fixture media service unavailable")
+	}
+	return s.Client.DownloadHistorySync(ctx, notification, synchronous)
+}
+
+func (s *historyFixtureSocket) SendProtocolMessageReceipt(context.Context, types.MessageID, types.ReceiptType) error {
+	return s.receiptErr
+}
+
+func receiptHistoryMessage(t *testing.T, messageID string) *events.Message {
+	t.Helper()
+	payload, err := proto.Marshal(&waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_INITIAL_BOOTSTRAP.Enum()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compressed bytes.Buffer
+	zip := zlib.NewWriter(&compressed)
+	if _, err := zip.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := zip.Close(); err != nil {
+		t.Fatal(err)
+	}
+	message := &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type: waE2E.ProtocolMessage_HISTORY_SYNC_NOTIFICATION.Enum(),
+		HistorySyncNotification: &waE2E.HistorySyncNotification{
+			SyncType:                          waE2E.HistorySyncType_INITIAL_BOOTSTRAP.Enum(),
+			InitialHistBootstrapInlinePayload: compressed.Bytes(),
+		},
+	}}
+	return &events.Message{Info: types.MessageInfo{
+		ID: messageID, MessageSource: types.MessageSource{IsFromMe: true},
+	}, RawMessage: message, Message: message}
+}
+
+func historyFixtureClient(t *testing.T, devices *qrauth.DeviceStore, instanceID uuid.UUID, webhook string) *MyClient {
+	t.Helper()
+	jid, _ := types.ParseJID(historyFixtureJID)
+	device, err := devices.GetDevice(t.Context(), jid)
+	if err != nil || device == nil {
+		t.Fatalf("fixture credential unavailable: %v", err)
+	}
+	identity, err := devices.Identity(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := qrauth.PairingAttempt{Identity: identity, JID: jid, Fingerprint: qrauth.Fingerprint(device)}
+	instance := &instance_model.Instance{
+		Id: instanceID.String(), ClientName: receiptTestOwner, Jid: jid.String(), Events: "HISTORY_SYNC", Webhook: webhook,
+		QRAuthStoreID: &proof.StoreID, QRAuthGeneration: &proof.Generation, QRCredentialFingerprint: &proof.Fingerprint,
+	}
+	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: t.TempDir()}
+	log := logger_wrapper.NewLoggerManager(cfg)
+	service := &whatsmeowService{config: cfg, loggerWrapper: log, webhookProducer: webhook_producer.NewWebhookProducer("", log)}
+	run := &clientRun{ctx: t.Context(), receiptSession: &receiptSession{
+		ready: make(chan struct{}), historyProof: proof, history: devices.HistoryQueue(instanceID, proof), historyWake: make(chan struct{}, 1),
+	}}
+	run.pairedJID.Store(&instance.Jid)
+	close(run.receiptSession.ready)
+	return &MyClient{service: service, run: run, userID: instance.Id, config: cfg, loggerWrapper: log,
+		WAClient: whatsmeow.NewClient(device, nil), instanceRepository: historyFixtureRepository{instance: instance}}
+}
+
+func TestQRHistoryRecoversAfterAcknowledging(t *testing.T) {
+	if dialect := os.Getenv("EVOLUTION_QR_HISTORY_CHILD"); dialect != "" {
+		_, devices, _ := openReceiptFixtureStore(t, dialect, os.Getenv("EVOLUTION_QR_HISTORY_DIR"), os.Getenv("EVOLUTION_QR_HISTORY_SCHEMA"), false)
+		client := historyFixtureClient(t, devices, uuid.MustParse(os.Getenv("EVOLUTION_QR_HISTORY_INSTANCE")), "")
+		for index := range 24 {
+			event := receiptHistoryMessage(t, fmt.Sprintf("history-%02d", index))
+			if !client.handleReceiptEvent(event) {
+				t.Fatalf("the SDK could not acknowledge notification %d on first delivery", index)
+			}
+		}
+		// Nothing has started the download worker. Exit without running
+		// deferred cleanup to simulate the process stopping after ACK.
+		os.Exit(0)
+	}
+	for _, dialect := range []string{"sqlite", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			ctx := t.Context()
+			dir, schema, id := t.TempDir(), "qr_history_"+uuid.NewString()[:8], uuid.New()
+			raw, devices, loseCommit := openReceiptFixtureStore(t, dialect, dir, schema, true)
+			if err := qrauth.Migrate(ctx, raw, dialect); err != nil {
+				t.Fatal(err)
+			}
+			if err := devices.HistoryQueueReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.ExecContext(ctx, "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", uuid.New(), uuid.New()); err != nil {
+				t.Fatal(err)
+			}
+			jid, _ := types.ParseJID(historyFixtureJID)
+			device := devices.NewDevice()
+			device.ID = &jid
+			device.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{1}, AccountSignature: make([]byte, 64),
+				AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
+			if err := device.Save(ctx); err != nil {
+				t.Fatal(err)
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			child := exec.CommandContext(ctx, exe, "-test.run=^TestQRHistoryRecoversAfterAcknowledging$")
+			child.Env = append(os.Environ(), "EVOLUTION_QR_HISTORY_CHILD="+dialect, "EVOLUTION_QR_HISTORY_DIR="+dir,
+				"EVOLUTION_QR_HISTORY_SCHEMA="+schema, "EVOLUTION_QR_HISTORY_INSTANCE="+id.String())
+			if logs, err := child.CombinedOutput(); err != nil {
+				t.Fatalf("history callback subprocess failed: %v\n%s", err, logs)
+			}
+
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var event struct {
+					Event                 string
+					HistoryNotificationID string `json:"historyNotificationId"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&event); err != nil || event.Event != "HistorySync" ||
+					req.Header.Get("Idempotency-Key") != id.String()+":"+event.HistoryNotificationID {
+					t.Error("history dispatch lost its event or stable idempotency key")
+				}
+				if requests.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer server.Close()
+			client := historyFixtureClient(t, devices, id, server.URL)
+			queue := client.run.receiptSession.history
+			event := receiptHistoryMessage(t, "history-00")
+			if !client.handleReceiptEvent(event) {
+				t.Fatal("an exact duplicate could not be acknowledged after the process restarted")
+			}
+			if dialect == "postgres" {
+				loseCommit.Store(true)
+				event := receiptHistoryMessage(t, "history-24")
+				if client.handleReceiptEvent(event) || !client.handleReceiptEvent(event) {
+					t.Fatal("the lost commit response did not require safe replay")
+				}
+			}
+			otherInstance := historyFixtureClient(t, devices, uuid.New(), "")
+			if job, _, err := otherInstance.run.receiptSession.history.Claim(ctx, time.Now(), time.Minute); err != nil || job != nil {
+				t.Fatalf("another instance obtained a history notification: %v", err)
+			}
+			socket := &historyFixtureSocket{Client: client.WAClient, failDownload: true}
+			claim := func() *qrauth.HistoryJob {
+				t.Helper()
+				job, _, err := queue.Claim(ctx, time.Now(), time.Minute)
+				if err != nil || job == nil {
+					t.Fatalf("could not recover a retained notification: %v", err)
+				}
+				return job
+			}
+			job := claim()
+			if err := client.processReceiptHistory(ctx, socket, job); err == nil || requests.Load() != 0 {
+				t.Fatal("history was delivered despite a media download error")
+			}
+			socket.failDownload = false
+			if err := client.processReceiptHistory(ctx, socket, job); err == nil {
+				t.Fatal("history was completed despite the webhook error")
+			}
+			socket.receiptErr = errors.New("fixture history receipt interrupted")
+			if err := client.processReceiptHistory(ctx, socket, job); !errors.Is(err, socket.receiptErr) {
+				t.Fatalf("could not reach the retained history receipt step: %v", err)
+			}
+			if err := queue.Retry(ctx, job, time.UnixMilli(0)); err != nil {
+				t.Fatal(err)
+			}
+			next := claim()
+			if next.MessageID != job.MessageID || next.Payload != nil || next.Failures != 1 {
+				t.Fatal("retry lost the accepted event state")
+			}
+			if err := queue.Complete(ctx, job); !errors.Is(err, qrauth.ErrHistoryClaim) {
+				t.Fatalf("old worker could complete a reclaimed job: %v", err)
+			}
+			socket.receiptErr = nil
+			if err := client.processReceiptHistory(ctx, socket, next); err != nil || requests.Load() != 2 {
+				t.Fatalf("retry re-published an accepted history chunk or failed: %v", err)
+			}
+			total := 24
+			if dialect == "postgres" {
+				total++
+			}
+			for range total - 1 {
+				if err := client.processReceiptHistory(ctx, socket, claim()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if job, due, err := queue.Claim(ctx, time.Now(), time.Minute); err != nil || job != nil || !due.IsZero() {
+				t.Fatalf("finished queue retained an extra job: %v", err)
+			}
+			if !client.handleReceiptEvent(event) || requests.Load() != int32(total+1) {
+				t.Fatal("a completed notification did not remain deduplicated")
+			}
+			t.Logf("recovered %d notifications acknowledged before process exit and handled media, webhook and receipt retries", total)
+		})
+	}
+}

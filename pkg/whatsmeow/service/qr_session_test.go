@@ -1,8 +1,6 @@
 package whatsmeow_service
 
 import (
-	"bytes"
-	"compress/zlib"
 	"context"
 	"errors"
 	"strings"
@@ -17,14 +15,10 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/passkey/ceremony"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	runtime_registry "github.com/evolution-foundation/evolution-go/pkg/runtime"
-	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/waE2E"
-	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
 )
 
@@ -96,64 +90,6 @@ func TestReceiptEventsWaitForSessionOrRetirement(t *testing.T) {
 			}
 		}
 	})
-}
-
-func TestReceiptHistoryUsesOriginalNotificationAfterReadiness(t *testing.T) {
-	cfg := &config.Config{LogDirectory: t.TempDir()}
-	capture := &archiveCaptureService{calls: make(chan archiveWebhookCall, 1)}
-	instance := &instance_model.Instance{Id: "history-receipt", IgnoreStatus: true}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	run := &clientRun{ctx: ctx, receiptSession: &receiptSession{
-		ready: make(chan struct{}), history: make(chan receiptHistory, 1), historyPending: map[types.MessageID]struct{}{},
-	}}
-	close(run.receiptSession.ready)
-	jid := "15551230000:42@s.whatsapp.net"
-	run.pairedJID.Store(&jid)
-	client := &MyClient{
-		service: capture, Instance: instance, userID: instance.Id, config: cfg, run: run,
-		loggerWrapper: logger_wrapper.NewLoggerManager(cfg), WAClient: whatsmeow.NewClient(&store.Device{}, nil),
-		processedMessages: cache.New(time.Minute, 0),
-	}
-	payload, err := proto.Marshal(&waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_INITIAL_BOOTSTRAP.Enum()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var compressed bytes.Buffer
-	zip := zlib.NewWriter(&compressed)
-	if _, err := zip.Write(payload); err != nil {
-		t.Fatal(err)
-	}
-	if err := zip.Close(); err != nil {
-		t.Fatal(err)
-	}
-	event := &events.Message{Info: types.MessageInfo{MessageSource: types.MessageSource{IsFromMe: true}}}
-	event.Info.Chat, _ = types.ParseJID("status@broadcast")
-	event.RawMessage = &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
-		HistorySyncNotification: &waE2E.HistorySyncNotification{InitialHistBootstrapInlinePayload: compressed.Bytes()},
-	}}
-	if client.handleReceiptEvent(event) || len(run.receiptSession.history) != 1 {
-		t.Fatal("the SDK must retain the notification while the worker has it queued")
-	}
-	if client.handleReceiptEvent(event) || len(run.receiptSession.history) != 1 {
-		t.Fatal("redelivery acknowledged or duplicated unfinished history")
-	}
-	go client.runReceiptHistory()
-	select {
-	case call := <-capture.calls:
-		if call.queue != instance.Id+".historysync" {
-			t.Fatalf("unexpected history event path: %s", call.queue)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("history did not reach the application")
-	}
-	deadline := time.Now().Add(time.Second)
-	for !client.handleReceiptEvent(event) {
-		if time.Now().After(deadline) {
-			t.Fatal("a subsequent delivery could not acknowledge processed history")
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 type appStateVersionRecorder struct {

@@ -648,6 +648,15 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 		receiptIdentity = &identity
 	}
+	if receiptIdentity != nil || recoveredProof != nil {
+		checkCtx, cancelCheck := context.WithTimeout(clientCtx, 2*time.Second)
+		err := container.HistoryQueueReady(checkCtx)
+		cancelCheck()
+		if err != nil {
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] QR history queue schema unavailable", cd.Instance.Id)
+			return
+		}
+	}
 
 	var client *whatsmeow.Client
 	var mycli *MyClient
@@ -735,12 +744,14 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 		if receiptIdentity != nil || recoveredProof != nil {
 			run.receiptSession = &receiptSession{
-				ready: make(chan struct{}), history: make(chan receiptHistory, 16),
-				historyPending: make(map[types.MessageID]struct{}),
+				ready: make(chan struct{}), historyWake: make(chan struct{}, 1),
 			}
 			run.receiptAwaiting.Store(true)
 			if recoveredProof != nil {
+				run.receiptSession.authIdentity = recoveredProof.Identity
 				deviceStore.AppState = receiptAppStateStore{AppStateStore: deviceStore.AppState, run: run}
+			} else {
+				run.receiptSession.authIdentity = *receiptIdentity
 			}
 			if recoveredProof != nil && recoveredProof.ID == uuid.Nil {
 				run.receiptSession.restored = recoveredProof
@@ -2531,25 +2542,7 @@ func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueN
 		return
 	}
 
-	eventArray := strings.Split(instance.Events, ",")
-
-	var subscriptions []string
-
-	if len(eventArray) < 1 {
-		subscriptions = append(subscriptions, event_types.MESSAGE)
-		subscriptions = append(subscriptions, event_types.SEND_MESSAGE)
-	} else {
-		for _, arg := range eventArray {
-			if !event_types.IsEventType(arg) {
-				w.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Message type discarded: %s", instance.Id, arg)
-				continue
-			}
-			if !utils.Find(subscriptions, arg) {
-				subscriptions = append(subscriptions, arg)
-			}
-
-		}
-	}
+	subscriptions := w.eventSubscriptions(instance)
 
 	if contains(subscriptions, "ALL") {
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
@@ -2687,6 +2680,20 @@ func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueN
 	}
 }
 
+func (w *whatsmeowService) eventSubscriptions(instance *instance_model.Instance) []string {
+	var subscriptions []string
+	for _, event := range strings.Split(instance.Events, ",") {
+		if !event_types.IsEventType(event) {
+			w.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Message type discarded: %s", instance.Id, event)
+			continue
+		}
+		if !utils.Find(subscriptions, event) {
+			subscriptions = append(subscriptions, event)
+		}
+	}
+	return subscriptions
+}
+
 func contains(subscriptions []string, event string) bool {
 	for _, sub := range subscriptions {
 		if strings.EqualFold(sub, event) {
@@ -2697,11 +2704,17 @@ func contains(subscriptions []string, event string) bool {
 }
 
 func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instance, queueName string, jsonData []byte) {
+	_ = w.publishInstanceEvent(instance, queueName, jsonData, func() error {
+		return w.webhookProducer.Produce(queueName, jsonData, instance.Webhook, instance.Id)
+	})
+}
+
+func (w *whatsmeowService) publishInstanceEvent(instance *instance_model.Instance, queueName string, jsonData []byte, webhook func() error) error {
 	if instance.RabbitmqEnable == "enabled" || instance.RabbitmqEnable == "true" {
 		err := w.rabbitmqProducer.Produce(queueName, jsonData, instance.RabbitmqEnable, instance.Id)
 		if err != nil {
 			w.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to send message to rabbitmq: %s", instance.Id, err)
-			return
+			return err
 		}
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to rabbitmq successfully", instance.Id)
 	}
@@ -2710,7 +2723,7 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 		err := w.natsProducer.Produce(queueName, jsonData, instance.NatsEnable, instance.Id)
 		if err != nil {
 			w.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to send message to nats: %s", instance.Id, err)
-			return
+			return err
 		}
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to nats successfully", instance.Id)
 	}
@@ -2719,19 +2732,20 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 		err := w.websocketProducer.Produce(queueName, jsonData, instance.Id, instance.Token)
 		if err != nil {
 			w.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to send message to websocket: %s", instance.Id, err)
-			return
+			return err
 		}
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to websocket successfully", instance.Id)
 	}
 
 	if instance.Webhook != "" && instance.Webhook != "disabled" {
-		err := w.webhookProducer.Produce(queueName, jsonData, instance.Webhook, instance.Id)
+		err := webhook()
 		if err != nil {
 			w.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to send message to webhook: %s", instance.Id, err)
-			return
+			return err
 		}
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to webhook successfully", instance.Id)
 	}
+	return nil
 }
 
 func (w *whatsmeowService) StartInstance(instanceId string) error {
@@ -2917,6 +2931,11 @@ func getExtensionFromMimeType(mimeType string) string {
 }
 
 func (w *whatsmeowService) SendToGlobalQueues(eventType string, payload []byte, userId string) {
+	_ = w.publishGlobalEvent(eventType, payload, userId)
+}
+
+func (w *whatsmeowService) publishGlobalEvent(eventType string, payload []byte, userId string) error {
+	var publishErr error
 	w.loggerWrapper.GetLogger(userId).LogInfo("[%s] Starting sendToGlobalQueues for event: %s", userId, eventType)
 
 	// AMQP: AMQP_SPECIFIC_EVENTS tem prioridade sobre AMQP_GLOBAL_EVENTS
@@ -2972,7 +2991,7 @@ func (w *whatsmeowService) SendToGlobalQueues(eventType string, payload []byte, 
 				globalEventType = "QRCODE"
 			default:
 				w.loggerWrapper.GetLogger(userId).LogInfo("[%s] Event %s not mapped to global event type", userId, eventType)
-				return
+				return nil
 			}
 
 			// Verifica se o grupo de eventos está na lista
@@ -2988,6 +3007,7 @@ func (w *whatsmeowService) SendToGlobalQueues(eventType string, payload []byte, 
 			w.loggerWrapper.GetLogger(userId).LogInfo("[%s] Sending to AMQP queue: %s", userId, amqpQueueName)
 			err := w.rabbitmqProducer.Produce(amqpQueueName, payload, "global", userId)
 			if err != nil {
+				publishErr = err
 				w.loggerWrapper.GetLogger(userId).LogError("[%s] Failed to send message to RabbitMQ global queue %s: %v", userId, amqpQueueName, err)
 			} else {
 				w.loggerWrapper.GetLogger(userId).LogInfo("[%s] Successfully sent message to RabbitMQ global queue %s", userId, amqpQueueName)
@@ -3039,12 +3059,14 @@ func (w *whatsmeowService) SendToGlobalQueues(eventType string, payload []byte, 
 
 			err := w.natsProducer.Produce(queueName, payload, "global", userId)
 			if err != nil {
+				publishErr = errors.Join(publishErr, err)
 				w.loggerWrapper.GetLogger(userId).LogError("[%s] Failed to send message to NATS global subject %s: %v", userId, queueName, err)
 			} else {
 				w.loggerWrapper.GetLogger(userId).LogInfo("[%s] Successfully sent message to NATS global subject %s", userId, queueName)
 			}
 		}
 	}
+	return publishErr
 }
 
 func (w *whatsmeowService) UpdateInstanceSettings(instanceId string) error {
