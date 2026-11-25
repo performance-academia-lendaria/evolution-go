@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -12,10 +13,28 @@ import (
 	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"gorm.io/gorm"
 )
 
 type qrReceiptReader interface {
 	RecoverPairing(context.Context, qrauth.PairingAttempt) (*store.Device, error)
+	AbandonPairing(context.Context, qrauth.PairingAttempt) error
+}
+
+type savedPairingIdentity struct {
+	store.IdentityStore
+	address string
+	key     [32]byte
+	called  atomic.Bool
+}
+
+func (s *savedPairingIdentity) PutIdentity(ctx context.Context, address string, key [32]byte) error {
+	// The SDK repeats this exact write before sending the pairing response.
+	// SavePairing has already committed it together with the device and receipt.
+	if address == s.address && key == s.key && s.called.CompareAndSwap(false, true) {
+		return nil
+	}
+	return s.IdentityStore.PutIdentity(ctx, address, key)
 }
 
 func pairingAttempt(jid types.JID, checkpoint instance_model.QRPairingCheckpoint) (qrauth.PairingAttempt, error) {
@@ -64,7 +83,7 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 			return w.instanceRepository.ResolveQRPairingReservation(resolveCtx, id, owner, pending.jid, pending.attemptID,
 				func(writeCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
 					expected, err := pairingAttempt(device.GetJID(), current)
-					if err != nil || current.Phase != instance_model.QRPairingWriting || expected != attempt {
+					if err != nil || current.Phase != instance_model.QRPairingWriting || current.RollbackKnown || expected != attempt {
 						return false, instance_repository.ErrQRPairingCredentialUncertain
 					}
 					return write(writeCtx)
@@ -97,19 +116,21 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 			// Let the SDK acknowledge the pair. The event handler verifies
 			// the receipt again before publishing the instance as connected.
 			verified = &attempt
+			address, key, err := qrauth.PairingSignalIdentity(device)
+			if err != nil {
+				return err
+			}
+			device.Identities = &savedPairingIdentity{IdentityStore: device.Identities, address: address, key: key}
 			return nil
 		}
 		if !writeMayHaveCommitted {
-			// The write transaction has ended. Take fresh instance and
-			// authorization locks so cancellation cannot interrupt cleanup.
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancel()
-			cleanupErr := resolve(cleanupCtx, func(writeCtx context.Context) (bool, error) {
-				if err := devices.AbandonPairing(writeCtx, attempt); err != nil {
-					return false, err
-				}
-				return false, instance_repository.ErrQRPairingAbandoned
-			})
+			cleanup := &receiptRollback{id: id, owner: owner, proof: attempt, devices: devices}
+			cleanupErr := w.finishReceiptRollback(cleanupCtx, cleanup)
+			if cleanupErr != nil && !errors.Is(cleanupErr, gorm.ErrRecordNotFound) {
+				w.receiptRollbacks.Store(attempt.ID, cleanup)
+			}
 			err = errors.Join(err, cleanupErr)
 		}
 		if err == nil {

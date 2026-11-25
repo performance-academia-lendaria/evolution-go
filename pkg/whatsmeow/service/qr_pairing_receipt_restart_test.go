@@ -385,6 +385,31 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
 		t.Fatalf("startup did not recover the exact promoted device: %v", err)
 	}
+	if err := repo.UpdateConnected(id, false, "fixture socket disconnected"); err != nil {
+		t.Fatal(err)
+	}
+	restoredRun := &clientRun{ctx: ctx, pairingDevices: devices, receiptSession: &receiptSession{
+		restored: &qrauth.PairingAttempt{Identity: identity, JID: recovered.GetJID(), Fingerprint: cp.CredentialFingerprint},
+	}}
+	restoredSession := MyClient{userID: id, WAClient: client, instanceRepository: repo, config: service.config, run: restoredRun}
+	if err := binding.Update("status", "blocked").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := restoredSession.persistReceiptSession(jid); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
+		t.Fatalf("a restored session ignored the revoked auth authorization: %v", err)
+	}
+	if disconnected, err := repo.GetInstanceByID(id); err != nil || disconnected.Connected {
+		t.Fatalf("a rejected restore became visible: %v", err)
+	}
+	if err := binding.Update("status", "active").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := restoredSession.persistReceiptSession(jid); err != nil {
+		t.Fatalf("the authenticated restore could not record availability: %v", err)
+	}
+	if connected, err := repo.GetInstanceByID(id); err != nil || !connected.Connected || connected.DisconnectReason != "" {
+		t.Fatalf("the restored session stayed disconnected in the database: %v", err)
+	}
 	recovered.Container = confirmedLogoutStore{
 		DeviceContainer: devices, putDevice: service.guardRecoveredDeviceSave(run, devices, *proof),
 	}
@@ -439,6 +464,10 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 			checkReceiptFailureReleasesPairing(t, ctx, raw, devices, repo, identity, dir, `BEFORE UPDATE ON qr_auth_pairing_attempts
 				WHEN NEW.status = 'committed' BEGIN SELECT RAISE(FAIL, 'fixture prohibits the receipt commit'); END`, true)
 		})
+		t.Run("Signal identity rollback", func(t *testing.T) {
+			checkReceiptFailureReleasesPairing(t, ctx, raw, devices, repo, identity, dir, `BEFORE INSERT ON whatsmeow_identity_keys
+				BEGIN SELECT RAISE(FAIL, 'fixture prohibits the initial Signal identity'); END`, true)
+		})
 	}
 	t.Run("SDK saves and interruptions", func(t *testing.T) {
 		one := func() (*whatsmeowService, *clientRun, *store.Device, string) {
@@ -468,6 +497,22 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 		if err := device.Save(ctx); err != nil {
 			t.Fatal(err)
 		}
+		address, key, err := qrauth.PairingSignalIdentity(device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identityWriter, ok := device.Identities.(*savedPairingIdentity)
+		if !ok {
+			t.Fatal("the SDK still has to repeat the initial Signal write")
+		}
+		ackCtx, cancelAck := context.WithCancel(ctx)
+		cancelAck()
+		if err := identityWriter.PutIdentity(ackCtx, address, key); err != nil {
+			t.Fatalf("the duplicate Signal write prevented pairing acknowledgement: %v", err)
+		}
+		if err := identityWriter.PutIdentity(ackCtx, address, key); !errors.Is(err, context.Canceled) {
+			t.Fatalf("the guard also bypassed a later identity write: %v", err)
+		}
 		checkPairedReceiptSave(t, ctx, db, raw, device, identity)
 
 		service, run, device, id = one()
@@ -475,7 +520,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 		defer cancelSave()
 		service.instanceRepository = &beforeReceiptWriteRepository{InstanceRepository: repo, beforeWrite: cancelSave}
 		attemptID := uuid.MustParse(run.pendingPairing.Load().attemptID)
-		err := service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(saveCtx, device)
+		err = service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(saveCtx, device)
 		if !errors.Is(err, context.Canceled) || !errors.Is(err, qrauth.ErrPairingRolledBack) {
 			t.Fatalf("expected cancellation of a write before commit: %v", err)
 		}
@@ -526,6 +571,40 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 			t.Fatalf("a retry discarded the earlier uncertain write: %v", err)
 		}
 		t.Log("released confirmed pre-write failures, accepted independently committed SDK saves, and preserved uncertainty across retries")
+
+		if driver == "sqlite" {
+			for _, restart := range []bool{false, true} {
+				service, run, device, id = one()
+				saveCtx, cancelSave := context.WithCancel(ctx)
+				rollbackRepo := &blockedReceiptRollbackRepository{InstanceRepository: repo}
+				service.instanceRepository = &beforeReceiptWriteRepository{
+					InstanceRepository: rollbackRepo, beforeWrite: cancelSave,
+				}
+				attemptID = uuid.MustParse(run.pendingPairing.Load().attemptID)
+				if err := service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(saveCtx, device); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected the local rollback to exceed its request budget: %v", err)
+				}
+				pending, err := repo.GetInstanceByID(id)
+				if err != nil || pending.PendingPairingCheckpoint == nil || !pending.PendingPairingCheckpoint.RollbackKnown {
+					t.Fatalf("the known outcome was not recorded before cleanup timed out: %v", err)
+				}
+				if _, queued := service.receiptRollbacks.Load(attemptID); !queued {
+					t.Fatal("the unfinished rollback was not queued")
+				}
+				if restart {
+					if device, _, err := loadQRPairingDevice(ctx, repo, pending, receiptTestOwner, devices); device != nil || err != nil {
+						t.Fatalf("the durable rollback could not finish after restart: %v", err)
+					}
+				} else {
+					service.retryReceiptRollbacks(ctx)
+					if _, queued := service.receiptRollbacks.Load(attemptID); queued {
+						t.Fatal("the finished rollback was left queued")
+					}
+				}
+				checkAbandonedReceipt(t, ctx, raw, repo, id, attemptID)
+			}
+			t.Log("finished known rollbacks after their request deadline, in the live worker and from the durable checkpoint")
+		}
 
 		if driver == "postgres" {
 			service, run, device, id = one()
@@ -642,6 +721,25 @@ type receiptBookkeepingRepository struct {
 	instance_repository.InstanceRepository
 	beforeWrite bool
 	failNext    bool
+}
+
+type blockedReceiptRollbackRepository struct {
+	instance_repository.InstanceRepository
+	expired bool
+}
+
+func (r *blockedReceiptRollbackRepository) ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attempt string,
+	check func(context.Context, instance_model.QRPairingCheckpoint) (bool, error),
+) error {
+	return r.InstanceRepository.ResolveQRPairingReservation(ctx, id, owner, jid, attempt,
+		func(txCtx context.Context, checkpoint instance_model.QRPairingCheckpoint) (bool, error) {
+			if checkpoint.RollbackKnown && !r.expired {
+				r.expired = true
+				<-txCtx.Done()
+				return false, txCtx.Err()
+			}
+			return check(txCtx, checkpoint)
+		})
 }
 
 func (r *receiptBookkeepingRepository) ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attempt string,

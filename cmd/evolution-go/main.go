@@ -255,6 +255,7 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 	).AssignRoutes(r)
 
 	go whatsmeowService.ResumeQRUnlinks(ctx, config.ClientName)
+	go whatsmeowService.ResumeQRPairingRollbacks(ctx)
 	if config.ConnectOnStartup {
 		go whatsmeowService.ConnectOnStartup(config.ClientName)
 	}

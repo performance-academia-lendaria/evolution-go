@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
+	"github.com/google/uuid"
 	_ "github.com/lib/pq"
 	"github.com/patrickmn/go-cache"
 	"github.com/skip2/go-qrcode"
@@ -58,9 +59,11 @@ type WhatsmeowService interface {
 	HasQRWorker(instanceID string) bool
 	ConnectOnStartup(clientName string)
 	ResumeQRUnlinks(context.Context, string)
+	ResumeQRPairingRollbacks(context.Context)
 	StartInstance(instanceId string) error
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
+	PairingClient(instanceID string) *whatsmeow.Client
 	ReconnectClient(instanceId string) error
 	LogoutClient(context.Context, string, *whatsmeow.Client) error
 	ClearInstanceCache(instanceId string, token string) error
@@ -84,6 +87,7 @@ type whatsmeowService struct {
 	starts             sync.Map
 	instanceWrites     sync.Map
 	qrRetirements      sync.Map
+	receiptRollbacks   sync.Map
 	lifecycles         exsync.KeyedMutex[string]
 	deviceStore        deviceStoreInitializer
 	instanceRepository instance_repository.InstanceRepository
@@ -158,6 +162,7 @@ type clientRun struct {
 	pairingWrite    sync.Mutex
 	pairingWriteJID string // protected by pairingWrite
 	pairingDevices  *qrauth.DeviceStore
+	receiptSession  *receiptSession
 	socket          atomic.Pointer[whatsmeow.Client]
 	writes          *instanceWrites
 	dataMu          sync.Mutex
@@ -245,6 +250,19 @@ func (w *whatsmeowService) runtimeClient(id string) *MyClient {
 	return w.myClientPointer.Get(id)
 }
 
+func (w *whatsmeowService) PairingClient(id string) *whatsmeow.Client {
+	if value, exists := w.starts.Load(id); exists {
+		run := value.(*clientRun)
+		if run.ctx.Err() != nil {
+			return nil
+		}
+		if socket := run.socket.Load(); socket != nil {
+			return socket
+		}
+	}
+	return w.clientPointer.Get(id)
+}
+
 func (w *whatsmeowService) ReconnectClient(instanceId string) error {
 	return w.reconnectClient(instanceId, nil)
 }
@@ -258,14 +276,14 @@ func (w *whatsmeowService) reconnectClient(instanceId string, expected *whatsmeo
 		value, err, _ := w.reconnects.Do(instanceId, func() (interface{}, error) {
 			unlock := w.lockLifecycle(instanceId)
 			defer unlock()
-			current := w.clientPointer.Get(instanceId)
+			current := w.PairingClient(instanceId)
 			if expected != nil && current != expected {
 				return reconnectResult{}, nil
 			}
 			return reconnectResult{executed: true, retired: current}, w.restartClient(instanceId)
 		})
 		result := value.(reconnectResult)
-		if expected != nil && result.retired != expected && w.clientPointer.Get(instanceId) == expected {
+		if expected != nil && result.retired != expected && w.PairingClient(instanceId) == expected {
 			// Joining another generation's job did not recover this device.
 			continue
 		}
@@ -558,6 +576,14 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	if cd.Instance.PendingPairingJID != nil {
 		deviceStore, recoveredProof, err = loadQRPairingDevice(clientCtx, w.instanceRepository, cd.Instance, w.config.ClientName, container)
 		if err != nil {
+			if checkpoint := cd.Instance.PendingPairingCheckpoint; checkpoint != nil &&
+				checkpoint.RollbackKnown && cd.Instance.ClientName == w.config.ClientName {
+				jid, parseErr := types.ParseJID(*cd.Instance.PendingPairingJID)
+				proof, proofErr := pairingAttempt(jid, *checkpoint)
+				if parseErr == nil && proofErr == nil {
+					w.receiptRollbacks.Store(proof.ID, &receiptRollback{id: cd.Instance.Id, owner: cd.Instance.ClientName, proof: proof, devices: container})
+				}
+			}
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Could not recover pending device pairing: %v", cd.Instance.Id, err)
 			return
 		}
@@ -626,10 +652,12 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	defer func() {
 		run.stopPairingWrites()
 		if client != nil {
-			client.Disconnect()
-			client.RemoveEventHandlers()
+			run.dataMu.Lock()
 			w.clientPointer.DeleteIf(cd.Instance.Id, client)
 			w.killChannel.DeleteIf(cd.Instance.Id, killChan)
+			run.dataMu.Unlock()
+			client.Disconnect()
+			client.RemoveEventHandlers()
 		}
 		if mycli != nil {
 			w.myClientPointer.DeleteIf(cd.Instance.Id, mycli)
@@ -701,7 +729,16 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			return payloadWithDeviceOS(deviceStore.GetClientPayload(), osName)
 		}
 
-		w.clientPointer.Set(cd.Instance.Id, client)
+		if receiptIdentity != nil || recoveredProof != nil {
+			run.receiptSession = &receiptSession{ready: make(chan struct{})}
+			if recoveredProof != nil && recoveredProof.ID == uuid.Nil {
+				run.receiptSession.restored = recoveredProof
+			}
+			client.SynchronousAck = true
+			client.EnableDecryptedEventBuffer = true
+		} else {
+			w.clientPointer.Set(cd.Instance.Id, client)
+		}
 		run.socket.Store(client)
 
 		if cd.IsProxy {
@@ -769,7 +806,11 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			passkeyCeremony:    w.passkeyCeremony,
 		}
 
-		mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
+		if run.receiptSession != nil {
+			mycli.eventHandlerID = client.AddEventHandlerWithSuccessStatus(mycli.handleReceiptEvent)
+		} else {
+			mycli.eventHandlerID = client.AddEventHandler(mycli.myEventHandler)
+		}
 
 		// Armazena o MyClient no map para permitir atualizações posteriores
 		w.myClientPointer.Set(cd.Instance.Id, mycli)
@@ -3149,8 +3190,8 @@ func (w *whatsmeowService) PasskeyCeremonyStore() *ceremony.Store {
 // SubmitPasskeyResponse forwards the browser's WebAuthn assertion to WhatsApp
 // for the given instance. Called by POST /passkey-ceremony/{token}/response.
 func (w *whatsmeowService) SubmitPasskeyResponse(instanceId string, resp *types.WebAuthnResponse) error {
-	client, ok := w.clientPointer.Lookup(instanceId)
-	if !ok || client == nil {
+	client := w.PairingClient(instanceId)
+	if client == nil {
 		return fmt.Errorf("no active client for instance %s", instanceId)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -3168,8 +3209,8 @@ func (w *whatsmeowService) SubmitPasskeyResponse(instanceId string, resp *types.
 // ConfirmPasskey finishes the pairing after the user verified the code.
 // Called by POST /passkey-ceremony/{token}/confirm.
 func (w *whatsmeowService) ConfirmPasskey(instanceId string) error {
-	client, ok := w.clientPointer.Lookup(instanceId)
-	if !ok || client == nil {
+	client := w.PairingClient(instanceId)
+	if client == nil {
 		return fmt.Errorf("no active client for instance %s", instanceId)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)

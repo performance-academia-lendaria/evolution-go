@@ -47,6 +47,7 @@ type QRPairingCheckpoint struct {
 	CredentialFingerprint string         `json:"credential_fingerprint,omitempty"`
 	AuthStoreID           *uuid.UUID     `json:"auth_store_id,omitempty"`
 	AuthGeneration        *uuid.UUID     `json:"auth_generation,omitempty"`
+	RollbackKnown         bool           `json:"rollback_known,omitempty"`
 }
 
 func (m *Instance) HasQRAuthProof() bool {

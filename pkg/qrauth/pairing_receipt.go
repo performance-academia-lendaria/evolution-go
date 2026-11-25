@@ -1,6 +1,7 @@
 package qrauth
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -67,9 +68,10 @@ func (s *DeviceStore) Identity(ctx context.Context) (Identity, error) {
 func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error) {
 	query := "SELECT store_id, generation FROM qr_auth_store_identity WHERE singleton = 1"
 	if s.db.Dialect == dbutil.Postgres {
-		query += ` AND (SELECT count(*) = 3 AND count(DISTINCT relnamespace) = 1
+		query += ` AND (SELECT count(*) = 4 AND count(DISTINCT relnamespace) = 1
 			FROM pg_catalog.pg_class WHERE oid IN (
-				to_regclass('whatsmeow_device'), to_regclass('qr_auth_store_identity'), to_regclass('qr_auth_pairing_attempts')
+				to_regclass('whatsmeow_device'), to_regclass('whatsmeow_identity_keys'),
+				to_regclass('qr_auth_store_identity'), to_regclass('qr_auth_pairing_attempts')
 			))
 			AND (SELECT count(*) FROM pg_catalog.pg_attribute
 				WHERE attrelid = pg_catalog.to_regclass('qr_auth_pairing_attempts')
@@ -137,16 +139,50 @@ func (s *DeviceStore) matchingDevice(ctx context.Context, attempt PairingAttempt
 	return device, nil
 }
 
-// SavePairing commits the first SDK credential and its receipt together.
+// PairingSignalIdentity is the prerequisite written by the SDK immediately
+// after Device.Save, before it sends the pairing confirmation.
+func PairingSignalIdentity(device *store.Device) (string, [32]byte, error) {
+	var key [32]byte
+	if device == nil || device.Account == nil || len(device.Account.AccountSignatureKey) != len(key) {
+		return "", key, ErrPairingProof
+	}
+	main := device.LID
+	main.Device = 0
+	copy(key[:], device.Account.AccountSignatureKey)
+	return main.SignalAddress().String(), key, nil
+}
+
+func (s *DeviceStore) confirmPairingSignalIdentity(ctx context.Context, device *store.Device) error {
+	address, key, err := PairingSignalIdentity(device)
+	if err != nil {
+		return err
+	}
+	var found []byte
+	err = s.db.QueryRow(ctx, "SELECT identity FROM whatsmeow_identity_keys WHERE our_jid = $1 AND their_id = $2",
+		device.GetJID().String(), address).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !bytes.Equal(found, key[:])) {
+		return ErrPairingProof
+	}
+	return err
+}
+
+// SavePairing commits everything needed before the SDK can acknowledge the pair.
 func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, device *store.Device) error {
 	if attempt.ID == uuid.Nil || attempt.JID.Device == 0 || attempt.Fingerprint == "" ||
 		device == nil || device.GetJID() != attempt.JID || Fingerprint(device) != attempt.Fingerprint {
 		return ErrPairingProof
 	}
-	err := s.writeAttempt(ctx, attempt, false, func(txCtx context.Context, status string) error {
+	address, key, err := PairingSignalIdentity(device)
+	if err != nil {
+		return errors.Join(ErrPairingRolledBack, err)
+	}
+	err = s.writeAttempt(ctx, attempt, false, func(txCtx context.Context, status string) error {
 		if status == "committed" {
-			_, err := s.matchingDevice(txCtx, attempt)
-			return err
+			existing, err := s.matchingDevice(txCtx, attempt)
+			if err != nil {
+				return err
+			}
+			return s.confirmPairingSignalIdentity(txCtx, existing)
 		}
 		if status != "reserved" {
 			return ErrPairingProof
@@ -155,6 +191,9 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 			return err
 		}
 		if err := s.Container.PutDevice(txCtx, device); err != nil {
+			return err
+		}
+		if err := device.Identities.PutIdentity(txCtx, address, key); err != nil {
 			return err
 		}
 		if _, err := s.matchingDevice(txCtx, attempt); err != nil {
@@ -417,7 +456,10 @@ func (s *DeviceStore) recoverCredential(ctx context.Context, attempt PairingAtte
 		}
 		var err error
 		device, err = s.matchingDevice(txCtx, attempt)
-		return err
+		if err != nil || !requireReceipt {
+			return err
+		}
+		return s.confirmPairingSignalIdentity(txCtx, device)
 	})
 	if err != nil {
 		return nil, err

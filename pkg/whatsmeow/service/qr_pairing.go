@@ -51,6 +51,9 @@ func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceR
 					if err != nil {
 						return false, err
 					}
+					if current.RollbackKnown {
+						return false, abandonReceipt(checkCtx, reader, attempt)
+					}
 					device, err = reader.RecoverPairing(checkCtx, attempt)
 					if errors.Is(err, qrauth.ErrPairingAbandoned) {
 						return false, instance_repository.ErrQRPairingAbandoned
@@ -219,7 +222,7 @@ func (mycli *MyClient) confirmQRPairing(jid string, event any) bool {
 	if mycli.WAClient.Store.GetJID().String() != jid {
 		return false
 	}
-	err := mycli.persistQRPairing(jid)
+	err := mycli.persistPairingEvent(jid, event)
 	if err == nil {
 		return true
 	}
@@ -234,6 +237,13 @@ func (mycli *MyClient) confirmQRPairing(jid string, event any) bool {
 		}
 	}
 	return false
+}
+
+func (mycli *MyClient) persistPairingEvent(jid string, event any) error {
+	if _, connected := event.(*events.Connected); connected && mycli.run != nil && mycli.run.receiptSession != nil {
+		return mycli.persistReceiptSession(jid)
+	}
+	return mycli.persistQRPairing(jid)
 }
 
 func terminalQRPairingError(err error) bool {
@@ -302,12 +312,20 @@ func (mycli *MyClient) retryQRPairingPersistence(jid string, event any, retrying
 		case <-mycli.run.ctx.Done():
 			return
 		case <-ticker.C:
-			err := mycli.persistQRPairing(jid)
+			connected, isConnectedEvent := event.(*events.Connected)
+			if isConnectedEvent && mycli.run.receiptSession != nil && !mycli.WAClient.IsLoggedIn() {
+				return
+			}
+			err := mycli.persistPairingEvent(jid, event)
 			if err == nil {
-				if _, connected := event.(*events.Connected); connected && !mycli.WAClient.IsLoggedIn() {
+				if isConnectedEvent && !mycli.WAClient.IsLoggedIn() {
 					return
 				}
-				mycli.handleEvent(event, jid)
+				if isConnectedEvent && mycli.run.receiptSession != nil {
+					mycli.openReceiptSession(connected, jid)
+				} else {
+					mycli.handleEvent(event, jid)
+				}
 				return
 			}
 			if terminalQRPairingError(err) {

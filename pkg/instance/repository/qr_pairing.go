@@ -68,6 +68,20 @@ func (i *instanceRepository) WithQRAuthStore(ctx context.Context, storeID, gener
 }
 
 func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func() error) error {
+	return i.withQRPromotedDevice(ctx, expected, func(*gorm.DB) error { return read() })
+}
+
+func (i *instanceRepository) ConfirmQRRestoredSession(ctx context.Context, expected *instance_model.Instance, verify func() error) error {
+	return i.withQRPromotedDevice(ctx, expected, func(tx *gorm.DB) error {
+		if err := verify(); err != nil {
+			return err
+		}
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).Where("id = ?", expected.Id).
+			Updates(map[string]any{"connected": true, "disconnect_reason": "", "qrcode": ""}))
+	})
+}
+
+func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, use func(*gorm.DB) error) error {
 	return i.withQRDeviceAssignment(ctx, expected.Id, expected.Jid, func(tx *gorm.DB) error {
 		if err := checkQRCompanionUnassigned(tx, expected.Id, expected.Jid); err != nil {
 			return err
@@ -84,7 +98,7 @@ func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected 
 		if err := checkQRAuthStore(tx, current.QRAuthStoreID, current.QRAuthGeneration); err != nil {
 			return err
 		}
-		return read()
+		return use(tx)
 	})
 }
 
@@ -169,6 +183,20 @@ func (i *instanceRepository) ReleaseUnwrittenQRPairingCredential(ctx context.Con
 	})
 }
 
+// RememberQRPairingRollback fences a retry of a credential write which its
+// original worker knows rolled back. Absence in the auth store is insufficient.
+func (i *instanceRepository) RememberQRPairingRollback(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint) error {
+	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
+			Where("id = ? AND client_name = ? AND pending_pairing_jid = ?", id, owner, jid).
+			Where("pending_pairing_checkpoint ->> 'attempt_id' = ? AND pending_pairing_checkpoint ->> 'phase' = ?",
+				checkpoint.AttemptID, instance_model.QRPairingWriting).
+			Where("pending_pairing_checkpoint ->> 'auth_store_id' = ? AND pending_pairing_checkpoint ->> 'auth_generation' = ? AND pending_pairing_checkpoint ->> 'credential_fingerprint' = ?",
+				checkpoint.AuthStoreID, checkpoint.AuthGeneration, checkpoint.CredentialFingerprint).
+			Update("pending_pairing_checkpoint", gorm.Expr("jsonb_set(pending_pairing_checkpoint, '{rollback_known}', 'true'::jsonb)")))
+	})
+}
+
 // The first SDK save and recovery both take the instance lock. The durable
 // writing phase remains even if the lock is lost before the auth store settles.
 func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error {
@@ -212,7 +240,7 @@ func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id
 			return err
 		}
 		switch {
-		case checkpoint.Phase == instance_model.QRPairingWriting && saved:
+		case checkpoint.Phase == instance_model.QRPairingWriting && !checkpoint.RollbackKnown && saved:
 			return updateExistingInstance(tx.Model(&instance).
 				Update("pending_pairing_checkpoint", gorm.Expr("jsonb_set(pending_pairing_checkpoint, '{phase}', to_jsonb(?::text))",
 					instance_model.QRPairingCanConfirm)))
@@ -255,8 +283,8 @@ func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid, attempt
 		}
 		checkpoint := instance.PendingPairingCheckpoint
 		if checkpoint != nil {
-			canConfirm := checkpoint.Phase == instance_model.QRPairingCanConfirm ||
-				(checkpoint.Phase == instance_model.QRPairingWriting && checkpoint.HasQRAuthProof())
+			canConfirm := !checkpoint.RollbackKnown && (checkpoint.Phase == instance_model.QRPairingCanConfirm ||
+				(checkpoint.Phase == instance_model.QRPairingWriting && checkpoint.HasQRAuthProof()))
 			if checkpoint.AttemptID != attemptID || !canConfirm {
 				return gorm.ErrRecordNotFound
 			}
