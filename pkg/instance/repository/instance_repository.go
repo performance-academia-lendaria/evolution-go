@@ -90,6 +90,23 @@ func (i *instanceRepository) Create(instance instance_model.Instance) (*instance
 				return ErrQRCommandConflict
 			}
 		}
+		if instance.Jid != "" {
+			if err := lockQRDevice(tx, instance.Jid); err != nil {
+				return err
+			}
+			var guarded bool
+			if err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM instances
+				WHERE (jid = ? AND NOT (`+qrInstanceWithoutPromotedProof+`))
+				OR (pending_pairing_jid = ? AND (
+					pending_pairing_checkpoint ->> 'auth_store_id' IS NOT NULL
+					OR pending_pairing_checkpoint ->> 'auth_generation' IS NOT NULL)))`, instance.Jid, instance.Jid).
+				Scan(&guarded).Error; err != nil {
+				return err
+			}
+			if guarded {
+				return ErrQRCommandConflict
+			}
+		}
 		if err := lockInstanceName(tx, instance.Name); err != nil {
 			return err
 		}

@@ -18,12 +18,8 @@ func (i *instanceRepository) ReserveQRPairing(ctx context.Context, id, owner, ex
 		return ErrQRCommandConflict
 	}
 	return i.withQRDeviceAssignment(ctx, id, jid, func(tx *gorm.DB) error {
-		var assigned bool
-		if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE jid = ? AND id <> ?)", jid, id).Scan(&assigned).Error; err != nil {
+		if err := checkQRCompanionUnassigned(tx, id, jid); err != nil {
 			return err
-		}
-		if assigned {
-			return ErrQRCommandConflict
 		}
 		return updateExistingInstance(tx.Model(&instance_model.Instance{}).
 			Where("id = ? AND COALESCE(client_name, '') IN ('', ?) AND COALESCE(jid, '') = ? AND pending_pairing_jid IS NULL", id, owner, expectedJID).
@@ -33,6 +29,17 @@ func (i *instanceRepository) ReserveQRPairing(ctx context.Context, id, owner, ex
 				"pending_pairing_checkpoint": pairingCheckpoint(attemptID, instance_model.QRPairingReserved),
 			}))
 	})
+}
+
+func checkQRCompanionUnassigned(tx *gorm.DB, id, jid string) error {
+	var assigned bool
+	if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM instances WHERE jid = ? AND id <> ?)", jid, id).Scan(&assigned).Error; err != nil {
+		return err
+	}
+	if assigned {
+		return ErrQRCommandConflict
+	}
+	return nil
 }
 
 func pairingCheckpoint(attemptID string, phase instance_model.QRPairingPhase) clause.Expr {
@@ -94,7 +101,10 @@ func (i *instanceRepository) BeginQRPairingReceipt(ctx context.Context, id, owne
 	if err != nil {
 		return err
 	}
-	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+	return i.withQRDeviceAssignment(ctx, id, jid, func(tx *gorm.DB) error {
+		if err := checkQRCompanionUnassigned(tx, id, jid); err != nil {
+			return err
+		}
 		if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
 			return err
 		}
@@ -205,6 +215,9 @@ func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid, attempt
 			if instance.QRCredentialFingerprint == nil {
 				return ErrQRPairingCredentialUncertain
 			}
+			if err := checkQRCompanionUnassigned(tx, id, jid); err != nil {
+				return err
+			}
 			return verifyQRPairingReceipt(tx, instance_model.QRPairingCheckpoint{
 				AttemptID: attemptID, AuthStoreID: instance.QRAuthStoreID, AuthGeneration: instance.QRAuthGeneration,
 				CredentialFingerprint: *instance.QRCredentialFingerprint,
@@ -228,6 +241,9 @@ func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid, attempt
 			"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil,
 		}
 		if checkpoint.HasQRAuthProof() {
+			if err := checkQRCompanionUnassigned(tx, id, jid); err != nil {
+				return err
+			}
 			if err := verifyQRPairingReceipt(tx, *checkpoint, verifyReceipt); err != nil {
 				return err
 			}

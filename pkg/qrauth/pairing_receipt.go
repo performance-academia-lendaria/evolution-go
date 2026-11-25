@@ -60,6 +60,10 @@ func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error)
 		if lock {
 			query += " FOR SHARE"
 		}
+	} else if s.db.Dialect == dbutil.SQLite {
+		query += ` AND EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'qr_auth_pairing_attempts' AND type = 'table')
+			AND (SELECT count(*) FROM pragma_table_info('qr_auth_pairing_attempts', 'main')
+				WHERE name IN ('attempt_id', 'generation', 'jid', 'credential_fingerprint', 'status')) = 5`
 	}
 	var identity Identity
 	err := s.db.QueryRow(ctx, query).Scan(&identity.StoreID, &identity.Generation)

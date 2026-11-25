@@ -103,6 +103,37 @@ func TestReceiptPostgresCancelsUnansweredBegin(t *testing.T) {
 	}
 }
 
+func TestReceiptIdentityRequiresCompleteSQLiteSchema(t *testing.T) {
+	ctx := t.Context()
+	raw := openTestSQLite(t)
+	devices, err := NewDeviceStore(ctx, raw, "sqlite", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, raw, "sqlite"); err != nil {
+		t.Fatal(err)
+	}
+	identity := Identity{StoreID: uuid.New(), Generation: uuid.New()}
+	if _, err := raw.ExecContext(ctx, "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", identity.StoreID, identity.Generation); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := devices.Identity(ctx); err != nil || found != identity {
+		t.Fatalf("complete auth schema was not authorized: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_pairing_attempts RENAME TO old_pairing_attempts"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devices.Identity(ctx); !errors.Is(err, ErrPairingProof) {
+		t.Fatalf("auth identity accepted a missing receipt table: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, "CREATE TABLE qr_auth_pairing_attempts (attempt_id TEXT PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devices.Identity(ctx); !errors.Is(err, ErrPairingProof) {
+		t.Fatalf("auth identity accepted a partial receipt table: %v", err)
+	}
+}
+
 func TestPairingCommitFailureDiscardsSQLiteConnection(t *testing.T) {
 	ctx := t.Context()
 	dsn := "file:" + filepath.Join(t.TempDir(), "rollback-journal.db") + "?_pragma=foreign_keys(1)"

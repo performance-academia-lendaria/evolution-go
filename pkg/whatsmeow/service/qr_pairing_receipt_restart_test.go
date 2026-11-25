@@ -255,6 +255,21 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	} else if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_pairing_attempts SET status = 'committed' WHERE attempt_id = $1", proof.ID); err != nil {
 		t.Fatal(err)
 	}
+	lateLegacyID := uuid.NewString()
+	legacy := instance_model.Instance{Id: lateLegacyID, Name: lateLegacyID, Token: lateLegacyID, Jid: jid}
+	if _, err := repo.Create(legacy); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
+		t.Fatalf("legacy creation assigned a companion with a receipt pending: %v", err)
+	}
+	// Simulate a row saved by an older producer during a database transition.
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := session.persistQRPairing(jid); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
+		t.Fatalf("the receipt was promoted despite the legacy companion assignment: %v", err)
+	}
+	if err := db.Model(&legacy).Update("jid", "").Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := session.persistQRPairing(jid); err != nil {
 		t.Fatal(err)
 	}
@@ -325,6 +340,10 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	}
 	if err := repo.UpdateJid(alias, jid); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
 		t.Fatalf("legacy assignment reused a JID with promoted proof: %v", err)
+	}
+	staleCreateID := uuid.NewString()
+	if _, err := repo.Create(instance_model.Instance{Id: staleCreateID, Name: staleCreateID, Token: staleCreateID, Jid: jid}); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
+		t.Fatalf("legacy create reused a JID with promoted proof: %v", err)
 	}
 	service.clientPointer = runtime_registry.NewMap(map[string]*whatsmeow.Client{id: client})
 	if err := service.withLegacyQRLogout(ctx, id, client, func(context.Context) error {
