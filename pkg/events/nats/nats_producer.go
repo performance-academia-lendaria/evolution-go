@@ -155,8 +155,31 @@ type natsDialResult struct {
 	index int
 }
 
+func (p *natsProducer) verifiedLogoutRoute(conn *nats.Conn) bool {
+	if p.conn == nil {
+		return true
+	}
+	active := connectedNATSPeer(p.conn)
+	if active.endpoint != "" {
+		return active.sameRoute(conn)
+	}
+	if !p.conn.IsClosed() {
+		// The ordinary producer can still reconnect or switch routes.
+		return false
+	}
+	// Once the ordinary connection closed permanently, a single configured
+	// target still identifies the route even if a broker restart changed its
+	// server ID. A list with multiple possible routes is still ambiguous.
+	seeds := natsFallback(p.url, natsPeer{}, nil)
+	if len(seeds) != 1 {
+		return false
+	}
+	normalized := strings.TrimSuffix(strings.TrimSpace(seeds[0].url), "/")
+	return sameNATSDialTarget(normalized, conn.ConnectedUrl()) && sameNATSCredentials(normalized, conn.ConnectedUrl())
+}
+
 func (p *natsProducer) useLogoutRoute(ctx context.Context, conn *nats.Conn, use func(*nats.Conn) error) error {
-	if p.conn != nil && !connectedNATSPeer(p.conn).sameRoute(conn) {
+	if !p.verifiedLogoutRoute(conn) {
 		return errors.New("NATS logout route is not verified by the active connection")
 	}
 	return useNATSConnection(ctx, conn, use)
@@ -229,16 +252,17 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 		case result := <-results:
 			pending--
 			if result.index == 0 {
-				if result.conn != nil {
+				if result.conn != nil && p.verifiedLogoutRoute(result.conn) {
 					return publish(result)
 				}
+				cancels[result.index]()
 				close(allowConfiguredPlain)
 				if launchAt != nil {
 					launchAt = nil
 					launchSeeds()
 				}
 			} else if result.conn != nil {
-				if p.conn == nil || connectedNATSPeer(p.conn).sameRoute(result.conn) {
+				if p.verifiedLogoutRoute(result.conn) {
 					return publish(result)
 				}
 				// A successful connection to another account cannot claim
@@ -375,6 +399,7 @@ func sameNATSCredentials(first, second string) bool {
 }
 
 func parseNATSEndpoint(endpoint string) (*url.URL, error) {
+	endpoint = strings.TrimSpace(endpoint)
 	if !strings.Contains(endpoint, "://") {
 		endpoint = "nats://" + endpoint
 	}

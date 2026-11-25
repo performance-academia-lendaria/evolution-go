@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
@@ -303,7 +304,8 @@ func recoverCommittedQRLogout(t *testing.T, db *gorm.DB, cfg *config.Config, bas
 	producers := newEventProducers(cfg, nil, true)
 	done := make(chan error, 1)
 	go func() {
-		done <- waitForQRAuth(ctx, db, cfg, basePath, nil, func(recovery context.Context, stopClaims <-chan struct{}) {
+		validate := func(check context.Context) error { return configureQRHost(check, db, cfg, basePath) }
+		done <- waitForQRAuth(ctx, nil, validate, func(recovery context.Context, stopClaims <-chan struct{}) {
 			whatsmeow_service.RecoverQRLogoutNotifications(recovery, stopClaims, cfg, instances,
 				producers.rabbitmq, producers.webhook, producers.websocket, producers.nats, producers.logger)
 		})
@@ -341,4 +343,39 @@ func recoverCommittedQRLogout(t *testing.T, db *gorm.DB, cfg *config.Config, bas
 	if _, err := os.Stat(filepath.Join(basePath, "dbdata")); !os.IsNotExist(err) {
 		t.Fatalf("independent recovery created a replacement authentication store: %v", err)
 	}
+}
+
+func TestQRHostCutoverChecksAgainAfterDraining(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		checks := 0
+		resumed := make(chan struct{}, 2)
+		err := waitForQRAuth(t.Context(), nil, func(context.Context) error {
+			checks++
+			if checks == 2 {
+				return errQRCutoverAuth
+			}
+			return nil
+		}, func(_ context.Context, stopClaims <-chan struct{}) {
+			resumed <- struct{}{}
+			<-stopClaims
+		})
+		if err != nil || checks != 4 || len(resumed) != 2 {
+			t.Fatalf("recovery did not restart after auth became unavailable while draining: checks=%d, recoveries=%d, err=%v", checks, len(resumed), err)
+		}
+	})
+}
+
+func TestQRHostCutoverHonorsShutdownDuringDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, shutdown := context.WithCancel(t.Context())
+		defer shutdown()
+		err := waitForQRAuth(ctx, nil, func(context.Context) error { return nil },
+			func(_ context.Context, stopClaims <-chan struct{}) {
+				<-stopClaims
+				shutdown()
+			})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("shutdown during drain allowed normal startup: %v", err)
+		}
+	})
 }

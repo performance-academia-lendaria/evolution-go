@@ -534,19 +534,9 @@ func configureQRHost(ctx context.Context, db *gorm.DB, cfg *config.Config, exPat
 	return nil
 }
 
-func waitForQRAuth(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath string, initial error, resume func(context.Context, <-chan struct{})) error {
-	stopClaims := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		resume(ctx, stopClaims)
-	}()
-	defer func() {
-		close(stopClaims)
-		<-done
-	}()
-	// Only committed notifications run here. There is no router or auth
-	// initialization until both stores pass the same normal startup check.
+func waitForQRAuth(ctx context.Context, initial error, validate func(context.Context) error, resume func(context.Context, <-chan struct{})) error {
+	// Only committed notices run here. Recheck the original store again
+	// after draining in-flight sends, before starting auth or the router.
 	var lastStage string
 	logStage := func(err error) {
 		var failure qrCutoverAuthError
@@ -556,22 +546,48 @@ func waitForQRAuth(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath 
 		}
 	}
 	logStage(initial)
+	check := func() error {
+		operation, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		return validate(operation)
+	}
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-tick.C:
-			check, stop := context.WithTimeout(ctx, 5*time.Second)
-			err := configureQRHost(check, db, cfg, exPath)
-			stop()
-			if err == nil || !errors.Is(err, errQRCutoverAuth) {
-				return err
+	for ctx.Err() == nil {
+		stopClaims, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			resume(ctx, stopClaims)
+		}()
+		var err error
+	waitingForStore:
+		for {
+			select {
+			case <-ctx.Done():
+				break waitingForStore
+			case <-tick.C:
+				err = check()
+				if !errors.Is(err, errQRCutoverAuth) {
+					break waitingForStore
+				}
+				logStage(err)
 			}
-			logStage(err)
 		}
+		close(stopClaims)
+		<-done
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		err = check()
+		if !errors.Is(err, errQRCutoverAuth) {
+			return err
+		}
+		logStage(err)
 	}
+	return ctx.Err()
 }
 
 func initAuthDB(config *config.Config, exPath string) (*sql.DB, error) {
@@ -729,7 +745,8 @@ func main() {
 	if qrErr != nil {
 		logger.LogWarn("QR authentication is unavailable. Resuming committed logout notices while checking the configured store.")
 		recovery := newEventProducers(cfg, nil, true)
-		if err := waitForQRAuth(processCtx, db, cfg, exPath, qrErr, func(ctx context.Context, stopClaims <-chan struct{}) {
+		validate := func(ctx context.Context) error { return configureQRHost(ctx, db, cfg, exPath) }
+		if err := waitForQRAuth(processCtx, qrErr, validate, func(ctx context.Context, stopClaims <-chan struct{}) {
 			whatsmeow_service.RecoverQRLogoutNotifications(ctx, stopClaims, cfg, instance_repository.NewInstanceRepository(db),
 				recovery.rabbitmq, recovery.webhook, recovery.websocket, recovery.nats, recovery.logger)
 		}); err != nil {
@@ -738,6 +755,9 @@ func main() {
 			}
 			log.Fatal(err)
 		}
+	}
+	if processCtx.Err() != nil {
+		return
 	}
 
 	var conn *amqp.Connection

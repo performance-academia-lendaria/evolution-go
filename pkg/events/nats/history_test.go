@@ -205,6 +205,19 @@ func TestLogoutKeepsDistinctCredentialsOnTheSameEndpoint(t *testing.T) {
 	}
 }
 
+func TestLogoutRecoversClosedOrdinaryConnection(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	legacy := connectLegacyPeerFixture(t, listener)
+	legacy.Close()
+	checkLogoutCorePublish(t, listener, &natsProducer{
+		url: listener.Addr().String() + "/,", conn: legacy,
+	})
+}
+
 func TestLogoutKeepsTheFullDeadlineForOneServer(t *testing.T) {
 	for _, suffix := range []string{"", "/", ","} {
 		t.Run("endpoint"+suffix, func(t *testing.T) {
