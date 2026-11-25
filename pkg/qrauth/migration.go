@@ -23,7 +23,7 @@ func ReceiptSQLiteStoreDSN(basePath string) string {
 	_, legacy := DeviceStoreConnection("", basePath)
 	path, parameters, _ := strings.Cut(legacy, "?")
 	parameters = strings.Replace(parameters, "&cache=shared&", "&cache=private&", 1)
-	return path + "?" + parameters + "&_pragma=busy_timeout(0)"
+	return path + "?" + parameters + "&_pragma=busy_timeout(5000)"
 }
 
 // SQLiteMigrationDSN targets the runtime file without implicitly creating it.

@@ -4,6 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
+	"net/url"
+	"os"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -13,11 +17,18 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
+var errReceiptPostgresConfig = errors.New("invalid PostgreSQL authentication store configuration")
+
 // ReceiptPostgresConnector uses the caller's context during transaction start.
 func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
-	config, err := pgx.ParseConfig(dsn)
+	dsn, err := withLegacyPostgresDefaults(dsn)
 	if err != nil {
 		return nil, err
+	}
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		// pgx may include the supplied URL, including a query-string password.
+		return nil, errReceiptPostgresConfig
 	}
 	if fallback, ok := config.RuntimeParams["fallback_application_name"]; ok {
 		if _, explicit := config.RuntimeParams["application_name"]; !explicit {
@@ -32,6 +43,36 @@ func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
 	// prepared statements to a physical PostgreSQL connection.
 	config.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
 	return stdlib.GetConnector(*config), nil
+}
+
+func withLegacyPostgresDefaults(dsn string) (string, error) {
+	useHost := os.Getenv("PGHOST") == ""
+	useTLS := os.Getenv("PGSSLMODE") == ""
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		address, err := url.Parse(dsn)
+		if err != nil {
+			return "", errReceiptPostgresConfig
+		}
+		params, err := url.ParseQuery(address.RawQuery)
+		if err != nil {
+			return "", errReceiptPostgresConfig
+		}
+		if useHost && address.Hostname() == "" && !params.Has("host") {
+			params.Set("host", "localhost")
+		}
+		if useTLS && !params.Has("sslmode") {
+			params.Set("sslmode", "require")
+		}
+		address.RawQuery = params.Encode()
+		return address.String(), nil
+	}
+	if useHost {
+		dsn = "host=localhost " + dsn
+	}
+	if useTLS {
+		dsn = "sslmode=require " + dsn
+	}
+	return dsn, nil
 }
 
 // DeviceStore shares one transaction context between the SDK and QR receipts.

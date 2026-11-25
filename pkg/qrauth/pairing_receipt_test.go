@@ -13,11 +13,44 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/types"
 )
+
+func TestReceiptPostgresConfigPreservesDefaultsAndRedactsErrors(t *testing.T) {
+	t.Setenv("PGHOST", "")
+	t.Setenv("PGSSLMODE", "")
+	for _, dsn := range []string{"postgresql:///fixture", "dbname=fixture"} {
+		settings, err := withLegacyPostgresDefaults(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config, err := pgx.ParseConfig(settings)
+		if err != nil || config.Host != "localhost" || config.TLSConfig == nil {
+			t.Fatalf("receipt connector lost the legacy host or TLS default: %v", err)
+		}
+		for _, fallback := range config.Fallbacks {
+			if fallback.TLSConfig == nil {
+				t.Fatal("receipt connector can fall back to plaintext")
+			}
+		}
+	}
+	settings, err := withLegacyPostgresDefaults("host=127.0.0.1 sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := pgx.ParseConfig(settings)
+	if err != nil || config.Host != "127.0.0.1" || config.TLSConfig != nil {
+		t.Fatalf("receipt connector overrode an explicit setting: %v", err)
+	}
+	_, err = ReceiptPostgresConnector("postgresql://localhost/fixture?password=synthetic-proof-secret&sslmode=invalid")
+	if !errors.Is(err, errReceiptPostgresConfig) || strings.Contains(err.Error(), "synthetic-proof-secret") {
+		t.Fatal("receipt connector exposed the supplied authentication URL")
+	}
+}
 
 func TestReceiptPostgresCancelsUnansweredBegin(t *testing.T) {
 	peer, err := net.Listen("tcp", "127.0.0.1:0")
@@ -172,9 +205,21 @@ func TestSQLiteReceiptWriteReturnsWhileLegacyWriterHoldsTheLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer receipt.Close()
+	receipt.SetMaxOpenConns(1)
 	devices, err := NewDeviceStore(ctx, receipt, "sqlite", nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	reserved := PairingAttempt{
+		ID: uuid.New(), Identity: identity,
+		JID: types.JID{User: "15551239999", Device: 47, Server: types.DefaultUserServer}, Fingerprint: "fixture",
+	}
+	if err := devices.ReservePairing(ctx, reserved); err != nil {
+		t.Fatal(err)
+	}
+	var busyTimeout int
+	if err := receipt.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil || busyTimeout != 5000 {
+		t.Fatalf("receipt write changed the wait policy for routine SDK writes: %d, %v", busyTimeout, err)
 	}
 	writer, err := legacy.BeginTx(ctx, nil)
 	if err != nil {
@@ -200,6 +245,24 @@ func TestSQLiteReceiptWriteReturnsWhileLegacyWriterHoldsTheLock(t *testing.T) {
 		}
 	case <-time.After(300 * time.Millisecond):
 		t.Fatal("receipt write remained blocked after its deadline")
+	}
+	cleanupCtx, cleanupCancel := context.WithTimeout(ctx, time.Second)
+	defer cleanupCancel()
+	go func() { result <- devices.AbandonPairing(cleanupCtx, reserved) }()
+	select {
+	case err := <-result:
+		t.Fatalf("cleanup gave up before the SQLite writer finished: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("cleanup did not retry after the SQLite writer released its lock: %v", err)
+	}
+	var status string
+	if err := receipt.QueryRowContext(ctx, "SELECT status FROM qr_auth_pairing_attempts WHERE attempt_id = $1", reserved.ID).Scan(&status); err != nil || status != "abandoned" {
+		t.Fatalf("cleanup did not persist its outcome: %q, %v", status, err)
 	}
 }
 

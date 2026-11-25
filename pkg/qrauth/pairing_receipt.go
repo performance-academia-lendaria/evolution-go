@@ -7,7 +7,9 @@ import (
 	"database/sql/driver"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -47,7 +49,13 @@ func Fingerprint(device *store.Device) string {
 }
 
 func (s *DeviceStore) Identity(ctx context.Context) (Identity, error) {
-	return s.identity(ctx, false)
+	var identity Identity
+	err := s.doPairingTxn(ctx, func(txCtx context.Context) error {
+		var err error
+		identity, err = s.identity(txCtx, false)
+		return err
+	})
+	return identity, err
 }
 
 func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error) {
@@ -192,18 +200,30 @@ func (s *DeviceStore) ReservePairing(ctx context.Context, attempt PairingAttempt
 // AbandonPairing records the outcome of a known rollback before the instance
 // can release its checkpoint. An old writer observes the durable tombstone.
 func (s *DeviceStore) AbandonPairing(ctx context.Context, attempt PairingAttempt) error {
-	return s.writeAttempt(ctx, attempt, false, func(txCtx context.Context, status string) error {
-		if status != "reserved" && status != "abandoned" {
-			return ErrPairingProof
-		}
-		if err := s.requireMissingDevice(txCtx, attempt.JID); err != nil {
+	for {
+		err := s.writeAttempt(ctx, attempt, false, func(txCtx context.Context, status string) error {
+			if status != "reserved" && status != "abandoned" {
+				return ErrPairingProof
+			}
+			if err := s.requireMissingDevice(txCtx, attempt.JID); err != nil {
+				return err
+			}
+			if status == "abandoned" {
+				return nil
+			}
+			return s.updateReceipt(txCtx, attempt, "abandoned")
+		})
+		var contention *sqlite.Error
+		if s.db.Dialect != dbutil.SQLite || !errors.As(err, &contention) ||
+			(contention.Code()&0xff != sqlite3.SQLITE_BUSY && contention.Code()&0xff != sqlite3.SQLITE_LOCKED) {
 			return err
 		}
-		if status == "abandoned" {
-			return nil
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(20 * time.Millisecond):
 		}
-		return s.updateReceipt(txCtx, attempt, "abandoned")
-	})
+	}
 }
 
 // UpdatePairedDevice allows SDK metadata updates only while the original
@@ -213,7 +233,7 @@ func (s *DeviceStore) UpdatePairedDevice(ctx context.Context, proof PairingAttem
 		device.GetJID() != proof.JID || Fingerprint(device) != proof.Fingerprint {
 		return ErrPairingProof
 	}
-	return s.doPairingWriteTxn(ctx, func(txCtx context.Context) error {
+	return s.doPairingTxn(ctx, func(txCtx context.Context) error {
 		if s.db.Dialect == dbutil.SQLite {
 			if _, err := s.db.Exec(txCtx, "UPDATE qr_auth_store_identity SET generation = generation WHERE singleton = 1"); err != nil {
 				return err
@@ -249,7 +269,7 @@ func (s *DeviceStore) lockPairingJID(ctx context.Context, jid types.JID) error {
 }
 
 func (s *DeviceStore) writeAttempt(ctx context.Context, attempt PairingAttempt, reserve bool, process func(context.Context, string) error) error {
-	return s.doPairingWriteTxn(ctx, func(txCtx context.Context) error {
+	return s.doPairingTxn(ctx, func(txCtx context.Context) error {
 		if s.db.Dialect == dbutil.Postgres {
 			// Serialize first saves for a companion, including across processes.
 			if err := s.lockPairingJID(txCtx, attempt.JID); err != nil {
@@ -287,7 +307,7 @@ func (s *DeviceStore) writeAttempt(ctx context.Context, attempt PairingAttempt, 
 	})
 }
 
-func (s *DeviceStore) doPairingWriteTxn(ctx context.Context, work func(context.Context) error) error {
+func (s *DeviceStore) doPairingTxn(ctx context.Context, work func(context.Context) error) error {
 	if s.db.Dialect == dbutil.Postgres {
 		return s.db.DoTxn(ctx, &dbutil.TxnOptions{Isolation: sql.LevelReadCommitted}, work)
 	}
@@ -298,13 +318,22 @@ func (s *DeviceStore) doPairingWriteTxn(ctx context.Context, work func(context.C
 	// dbutil wraps the pinned *sql.Conn in LoggingExecable.
 	rawConn := conn.(*dbutil.LoggingExecable).UnderlyingExecable.(*sql.Conn)
 	defer rawConn.Close()
+	var busyTimeout int
+	if err := rawConn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		return err
+	}
+	discard := func() error { return rawConn.Raw(func(any) error { return driver.ErrBadConn }) }
+	if _, err := rawConn.ExecContext(ctx, "PRAGMA busy_timeout = 0"); err != nil {
+		_ = discard()
+		return err
+	}
 	err = s.db.DoTxn(ctx, &dbutil.TxnOptions{Conn: conn}, work)
 	if errors.Is(err, dbutil.ErrTxnCommit) {
 		// SQLite can leave the transaction open on a failed COMMIT. Discard
 		// this connection so database/sql cannot pool its uncommitted rows.
-		discard := rawConn.Raw(func(any) error { return driver.ErrBadConn })
+		discardErr := discard()
 		var sqliteError *sqlite.Error
-		if errors.Is(discard, driver.ErrBadConn) && errors.As(err, &sqliteError) {
+		if errors.Is(discardErr, driver.ErrBadConn) && errors.As(err, &sqliteError) {
 			switch sqliteError.Code() & 0xff {
 			case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_CONSTRAINT:
 				// These rejections leave the transaction open. Once the
@@ -312,6 +341,12 @@ func (s *DeviceStore) doPairingWriteTxn(ctx context.Context, work func(context.C
 				return errors.Join(ErrPairingRolledBack, err)
 			}
 		}
+		return err
+	}
+	resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if _, resetErr := rawConn.ExecContext(resetCtx, fmt.Sprintf("PRAGMA busy_timeout = %d", busyTimeout)); resetErr != nil {
+		_ = discard()
 	}
 	return err
 }
@@ -348,11 +383,7 @@ func (s *DeviceStore) RecoverPromotedDevice(ctx context.Context, identity Identi
 
 func (s *DeviceStore) recoverCredential(ctx context.Context, attempt PairingAttempt, requireReceipt bool) (*store.Device, error) {
 	var device *store.Device
-	var options *dbutil.TxnOptions
-	if s.db.Dialect == dbutil.Postgres {
-		options = &dbutil.TxnOptions{Isolation: sql.LevelReadCommitted}
-	}
-	err := s.db.DoTxn(ctx, options, func(txCtx context.Context) error {
+	err := s.doPairingTxn(ctx, func(txCtx context.Context) error {
 		if requireReceipt && s.db.Dialect == dbutil.Postgres {
 			// An uncertain COMMIT can still be in progress. Read the
 			// receipt only after that writer releases the companion lock.
