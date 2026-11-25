@@ -73,8 +73,11 @@ func checkQRAuthStore(db *gorm.DB, storeID, generation *uuid.UUID) error {
 			WHERE instance_table.oid = pg_catalog.to_regclass('instances')
 			AND binding_table.oid = pg_catalog.to_regclass('qr_auth_store_bindings')
 			AND (SELECT count(*) FROM pg_catalog.pg_attribute
-				WHERE attrelid = instance_table.oid AND attnum > 0 AND NOT attisdropped
-				AND attname IN ('qr_auth_store_id', 'qr_auth_generation', 'qr_credential_fingerprint')) = 3
+				WHERE attrelid = instance_table.oid AND attnum > 0 AND NOT attisdropped AND NOT attnotnull
+				AND (
+					(attname IN ('qr_auth_store_id', 'qr_auth_generation') AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
+					OR (attname = 'qr_credential_fingerprint' AND atttypid = 'pg_catalog.text'::pg_catalog.regtype)
+				)) = 3
 		)`).
 		Take(&binding).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
