@@ -115,6 +115,10 @@ func TestPairingReceiptFailureRollsBackSDKCredential(t *testing.T) {
 	if _, err := raw.ExecContext(ctx, "DROP TRIGGER reject_pairing_receipt"); err != nil {
 		t.Fatal(err)
 	}
+	snapshotPath := filepath.Join(t.TempDir(), "before-commit.db")
+	if _, err := raw.ExecContext(ctx, "VACUUM INTO $1", snapshotPath); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := devices.SavePairing(ctx, attempt, newDevice); err != nil {
 			t.Fatal(err)
@@ -128,4 +132,29 @@ func TestPairingReceiptFailureRollsBackSDKCredential(t *testing.T) {
 	if device, err := devices.RecoverPairing(ctx, attempt); err != nil || Fingerprint(device) != attempt.Fingerprint {
 		t.Fatalf("could not recover the committed SDK credential: %v", err)
 	}
+	t.Run("restored reservation is not proof of absence", func(t *testing.T) {
+		ctx := t.Context()
+		snapshotDB, err := sql.Open("sqlite", "file:"+snapshotPath+"?_pragma=foreign_keys(1)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snapshotDB.Close()
+		snapshot, err := NewDeviceStore(ctx, snapshotDB, "sqlite", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored, err := snapshot.Identity(ctx); err != nil || stored != identity {
+			t.Fatalf("fixture did not preserve the store UUID and generation: %v", err)
+		}
+		if status, err := snapshot.receiptStatus(ctx, attempt); err != nil || status != "reserved" {
+			t.Fatalf("fixture did not preserve the same reserved receipt: %v", err)
+		}
+		if device, err := snapshot.GetDevice(ctx, jid); err != nil || device != nil {
+			t.Fatalf("fixture is not a snapshot taken before the SDK write committed: %v", err)
+		}
+		if device, err := snapshot.RecoverPairing(ctx, attempt); device != nil || !errors.Is(err, ErrPairingProof) {
+			t.Fatalf("recovery treated an old snapshot as a final outcome: %v", err)
+		}
+		t.Log("the original store has the committed device while its snapshot still has the same identity and a reserved receipt")
+	})
 }

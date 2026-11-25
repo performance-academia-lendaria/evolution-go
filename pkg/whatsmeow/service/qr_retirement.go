@@ -94,7 +94,7 @@ func (w *whatsmeowService) withLegacyQRLogout(ctx context.Context, id string, cl
 			instance.Jid == "" || client.Store.GetJID().String() != instance.Jid {
 			return ErrQRPairingPending
 		}
-		return logout(ctx)
+		return logout(context.WithValue(ctx, legacyLogoutCleanupKey{}, true))
 	})
 }
 

@@ -215,6 +215,8 @@ type confirmedLogoutStore struct {
 	putDevice    func(context.Context, *store.Device) error
 }
 
+type legacyLogoutCleanupKey struct{}
+
 func (s confirmedLogoutStore) PutDevice(ctx context.Context, device *store.Device) error {
 	put := s.putDevice
 	if put == nil {
@@ -231,6 +233,13 @@ func (s confirmedLogoutStore) PutDevice(ctx context.Context, device *store.Devic
 func (s confirmedLogoutStore) DeleteDevice(ctx context.Context, device *store.Device) error {
 	if err := s.beforeDelete(ctx, device); err != nil {
 		return err
+	}
+	if ctx.Value(legacyLogoutCleanupKey{}) == true {
+		// An explicit SDK Logout reaches DeleteDevice only after remote
+		// acknowledgement. Give the local deletion its own budget.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		return s.DeviceContainer.DeleteDevice(cleanupCtx, device)
 	}
 	return s.DeviceContainer.DeleteDevice(ctx, device)
 }

@@ -32,6 +32,7 @@ import (
 )
 
 const receiptCommitSignal = "SDK credential and receipt committed"
+const receiptReservedSignal = "auth reservation committed before SDK write"
 const receiptTestOwner = "receipt-fixture-host"
 
 func TestQRReceiptRecoversAcrossProcessDeath(t *testing.T) {
@@ -151,7 +152,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: receiptTestOwner}); err != nil {
 		t.Fatal(err)
 	}
-	runReceiptChild(t, ctx, schema, driver, dir, id)
+	runReceiptChild(t, ctx, schema, driver, dir, id, receiptCommitSignal)
 
 	instance, err := repo.GetInstanceByID(id)
 	if err != nil {
@@ -236,6 +237,22 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	}
 	t.Log("interrupted after the SDK commit, verified generation, reopened the same device, and preserved the promoted proof")
 	if driver == "sqlite" {
+		t.Run("interrupted before credential commit", func(t *testing.T) {
+			pendingID := uuid.NewString()
+			if _, err := repo.Create(instance_model.Instance{Id: pendingID, Name: pendingID, Token: pendingID, ClientName: receiptTestOwner}); err != nil {
+				t.Fatal(err)
+			}
+			runReceiptChild(t, ctx, schema, driver, dir, pendingID, receiptReservedSignal)
+			pending, err := repo.GetInstanceByID(pendingID)
+			if err != nil || pending.PendingPairingJID == nil || pending.PendingPairingCheckpoint == nil ||
+				pending.PendingPairingCheckpoint.Phase != instance_model.QRPairingWriting {
+				t.Fatalf("expected a durable writing checkpoint: %v", err)
+			}
+			if recovered, err := loadQRPairingDevice(ctx, repo, pending, receiptTestOwner, devices); recovered != nil || !errors.Is(err, ErrQRPairingPending) {
+				t.Fatalf("recovery cleared uncertainty without an external store continuity proof: %v", err)
+			}
+			t.Log("preserved the pending instance because the same reserved receipt can be observed after a restore")
+		})
 		t.Run("reservation failed before SDK write", func(t *testing.T) {
 			checkReceiptFailureReleasesPairing(t, ctx, raw, devices, repo, identity, dir, `BEFORE INSERT ON qr_auth_pairing_attempts
 				BEGIN SELECT RAISE(FAIL, 'fixture prohibits the reservation'); END`, false)
@@ -333,7 +350,7 @@ func TestLegacyQRLogoutReleasesLifecycleAfterReadDeadline(t *testing.T) {
 	}
 }
 
-func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id string) {
+func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id, stopAt string) {
 	t.Helper()
 	binary, err := os.Executable()
 	if err != nil {
@@ -341,7 +358,7 @@ func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id 
 	}
 	cmd := exec.CommandContext(ctx, binary, "-test.run=^TestQRReceiptRecoversAcrossProcessDeath$")
 	cmd.Env = append(os.Environ(), "EVOLUTION_QR_RECEIPT_CHILD="+driver, "EVOLUTION_QR_RECEIPT_SCHEMA="+schema,
-		"EVOLUTION_QR_RECEIPT_DIR="+dir, "EVOLUTION_QR_RECEIPT_ID="+id)
+		"EVOLUTION_QR_RECEIPT_DIR="+dir, "EVOLUTION_QR_RECEIPT_ID="+id, "EVOLUTION_QR_RECEIPT_STOP="+stopAt)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -354,7 +371,7 @@ func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id 
 	scanner := bufio.NewScanner(pipe)
 	var output strings.Builder
 	for scanner.Scan() {
-		if scanner.Text() == receiptCommitSignal {
+		if scanner.Text() == stopAt {
 			_ = cmd.Process.Kill()
 			if err := cmd.Wait(); err == nil {
 				t.Fatal("the process survived the forced interruption")
@@ -369,6 +386,7 @@ func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id 
 
 type receiptCrashRepository struct {
 	instance_repository.InstanceRepository
+	stopAt string
 }
 
 func (r receiptCrashRepository) ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attempt string,
@@ -376,6 +394,11 @@ func (r receiptCrashRepository) ResolveQRPairingReservation(ctx context.Context,
 ) error {
 	return r.InstanceRepository.ResolveQRPairingReservation(ctx, id, owner, jid, attempt,
 		func(txCtx context.Context, checkpoint instance_model.QRPairingCheckpoint) (bool, error) {
+			if r.stopAt == receiptReservedSignal {
+				fmt.Println(receiptReservedSignal)
+				<-txCtx.Done()
+				return false, txCtx.Err()
+			}
 			saved, err := check(txCtx, checkpoint)
 			if saved && err == nil {
 				fmt.Println(receiptCommitSignal)
@@ -391,7 +414,8 @@ func stopAfterReceiptCommit(t *testing.T, repo instance_repository.InstanceRepos
 	id, dir := os.Getenv("EVOLUTION_QR_RECEIPT_ID"), os.Getenv("EVOLUTION_QR_RECEIPT_DIR")
 	_, devices := openReceiptFixtureStore(t, driver, dir, schema, false)
 	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: dir, QRPairingReceipts: true}
-	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: receiptCrashRepository{repo}}
+	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		instanceRepository: receiptCrashRepository{InstanceRepository: repo, stopAt: os.Getenv("EVOLUTION_QR_RECEIPT_STOP")}}
 	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
 	identity, err := service.authorizeReceiptStore(ctx, devices)
 	if err != nil {
