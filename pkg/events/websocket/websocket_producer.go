@@ -144,6 +144,10 @@ func (p *websocketProducer) PublishHistory(ctx context.Context, instanceID strin
 	return p.send(ctx, instanceID+".historysync", payload, instanceID, true)
 }
 
+func (p *websocketProducer) PublishLogout(ctx context.Context, instanceID string, payload []byte, _ string) error {
+	return p.send(ctx, instanceID+".loggedout", payload, instanceID, true)
+}
+
 func (p *websocketProducer) send(ctx context.Context, queueName string, payload []byte, instanceID string, history bool) error {
 	message := map[string]string{
 		"queue":   strings.ToLower(queueName),

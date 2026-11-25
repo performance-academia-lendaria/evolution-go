@@ -56,6 +56,15 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 	}
 	repo := instance_repository.NewInstanceRepository(db)
 	if childID != "" {
+		if os.Getenv("EVOLUTION_QR_LOGOUT_CLAIM") == "1" {
+			job, err := repo.ClaimQRLogoutNotification(t.Context(), receiptTestOwner)
+			if err != nil || job == nil || job.InstanceID.String() != childID {
+				t.Fatalf("the child did not reserve the durable logout: %v", err)
+			}
+			fmt.Println(revocationCommitted)
+			time.Sleep(30 * time.Second)
+			return
+		}
 		if dialect := os.Getenv("EVOLUTION_QR_REVOCATION_AUTH_DIALECT"); dialect != "" {
 			if err := connection.Close(); err != nil {
 				t.Fatal(err)
@@ -66,7 +75,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			client.instanceRepository = repo
 			client.run.pairingDevices = devices
 			loseCommit.Store(dialect == "postgres")
-			_, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
+			_, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: dialect == "postgres"})
 			if err == nil || !strings.Contains(err.Error(), "database is closed") {
 				t.Fatalf("the instance database must be unavailable to the callback: %v", err)
 			}
@@ -332,8 +341,22 @@ type revocationLookupFailure struct {
 	instance_repository.InstanceRepository
 }
 
-func (revocationLookupFailure) GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error) {
-	return nil, context.DeadlineExceeded
+func (revocationLookupFailure) WithQRLogoutAssignment(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance) error) error {
+	return context.DeadlineExceeded
+}
+
+type logoutFixtureBroker struct {
+	publish func(context.Context, string, string) error
+}
+
+func (logoutFixtureBroker) Produce(string, []byte, string, string) error {
+	return errors.New("unexpected legacy publisher")
+}
+
+func (logoutFixtureBroker) CreateGlobalQueues() error { return nil }
+
+func (p logoutFixtureBroker) PublishLogout(ctx context.Context, target string, _ []byte, key string) error {
+	return p.publish(ctx, target, key)
 }
 
 func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo instance_repository.InstanceRepository,
@@ -353,6 +376,15 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	}
 	client := historyFixtureClient(t, devices, id, "")
 	client.instanceRepository = repo
+	recovery := client.service.(*whatsmeowService)
+	recovery.instanceRepository = repo
+	// Retire older notifications from the preceding fixture. Neither has
+	// a destination, and one refers to a superseded credential.
+	for range 2 {
+		if err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if !client.handleReceiptEvent(receiptHistoryMessage(t, "outbox-retained")) {
 		t.Fatal("history intake failed before the outage")
 	}
@@ -380,6 +412,11 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		(SELECT count(*) FROM qr_auth_history_notifications WHERE instance_id = $1 AND credential_fingerprint = $2)`,
 		id, fingerprint).Scan(&pending, &retained); err != nil || pending != 1 || retained != 1 {
 		t.Fatalf("interrupted purge did not retain only the pending proof and inaccessible history: pending=%d retained=%d %v", pending, retained, err)
+	}
+	var onConnect *bool
+	if err := raw.QueryRowContext(ctx, "SELECT on_connect FROM qr_auth_history_revocation_outbox WHERE instance_id = $1 AND credential_fingerprint = $2",
+		id, fingerprint).Scan(&onConnect); err != nil || onConnect == nil || *onConnect != (dialect == "postgres") {
+		t.Fatalf("auth outbox lost the original OnConnect flag: %v", err)
 	}
 	saved, err := repo.GetInstanceByID(id.String())
 	if err != nil || !saved.Connected {
@@ -410,8 +447,6 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		}
 	}
 	makeDue()
-	recovery := client.service.(*whatsmeowService)
-	recovery.instanceRepository = repo
 	payloads := make(chan map[string]any, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var data map[string]any
@@ -419,11 +454,12 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		data["key"] = r.Header.Get("Idempotency-Key")
 		payloads <- data
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
-	if err := db.Exec("UPDATE instances SET webhook = ?, events = 'CONNECTION' WHERE id = ?", server.URL, id).Error; err != nil {
+	if err := db.Exec("UPDATE instances SET webhook = ?, events = 'CONNECTION', rabbitmq_enable = 'enabled' WHERE id = ?", server.URL, id).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME TO fixture_history_revocations").Error; err != nil {
@@ -453,22 +489,95 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		t.Fatalf("a second worker could claim an active lease: %v", err)
 	}
 	makeDue()
-	recovery.instanceRepository = revocationLookupFailure{repo}
-	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("the failed notification lookup did not leave the replay pending: %v", err)
-	}
-	recovery.instanceRepository = repo
-	makeDue()
 	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
 		t.Fatal(err)
 	}
+	expireNotificationLease := func() {
+		t.Helper()
+		if err := db.Exec(`UPDATE qr_history_revocations SET notification_due_at = statement_timestamp()
+			WHERE instance_id = ? AND credential_fingerprint = ? AND notification_completed_at IS NULL`, id, fingerprint).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	killAfterQRHistoryRevocation(t, schema, id, "EVOLUTION_QR_LOGOUT_CLAIM=1")
+	if job, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner); err != nil || job != nil {
+		t.Fatalf("a second worker raced the terminated notifier's active lease: %v", err)
+	}
+	expireNotificationLease()
+	recovery.instanceRepository = revocationLookupFailure{repo}
+	if err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the notification worker did not retain its job after a failed lookup: %v", err)
+	}
+	recovery.instanceRepository = repo
+	expireNotificationLease()
+
+	entered, release := make(chan string, 1), make(chan struct{})
+	brokerRejected := errors.New("fixture broker rejected the notification")
+	recovery.rabbitmqProducer = logoutFixtureBroker{publish: func(attempt context.Context, subject, key string) error {
+		if _, bounded := attempt.Deadline(); !bounded || subject != id.String()+".loggedout" {
+			return errors.New("missing deadline or wrong broker route")
+		}
+		entered <- key
+		select {
+		case <-release:
+			return brokerRejected
+		case <-attempt.Done():
+			return attempt.Err()
+		}
+	}}
+	delivery := make(chan error, 1)
+	go func() { delivery <- recovery.deliverNextQRLogout(ctx, receiptTestOwner) }()
+	var eventID string
+	select {
+	case eventID = <-entered:
+	case err := <-delivery:
+		t.Fatalf("notification did not reach the broker: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("notification did not attempt the broker")
+	}
+	if err := recovery.resumeQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+		t.Fatalf("broker activity blocked revocation cleanup: %v", err)
+	}
+	var cleaned int64
+	if err := db.Model(&instance_model.QRHistoryRevocation{}).
+		Where("instance_id = ? AND credential_fingerprint = ? AND completed_at IS NOT NULL", id, fingerprint).
+		Count(&cleaned).Error; err != nil || cleaned != 1 {
+		t.Fatalf("cleanup did not complete while the broker was blocked: %v", err)
+	}
+	close(release)
+	if err := <-delivery; !errors.Is(err, brokerRejected) {
+		t.Fatalf("broker rejection was acknowledged: %v", err)
+	}
 	select {
 	case event := <-payloads:
-		if event["event"] != "LoggedOut" || event["instanceId"] != id.String() {
-			t.Fatalf("unexpected recovered connection event: %+v", event)
+		data, _ := event["data"].(map[string]any)
+		if event["event"] != "LoggedOut" || event["instanceId"] != id.String() ||
+			data["OnConnect"] != (dialect == "postgres") || eventID == "" || event["key"] != eventID {
+			t.Fatalf("unexpected recovered connection event type=%v, OnConnect=%v, matching key=%v",
+				event["event"], data["OnConnect"], event["key"] == eventID)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no LoggedOut notification after the instance database recovered")
+	}
+	expireNotificationLease()
+	recovery.rabbitmqProducer = logoutFixtureBroker{publish: func(_ context.Context, _, key string) error {
+		if key != eventID {
+			return errors.New("notification retry changed the event identity")
+		}
+		return nil
+	}}
+	if err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
+	var notified bool
+	if err := db.Raw(`SELECT notification_completed_at IS NOT NULL FROM qr_history_revocations
+		WHERE instance_id = ? AND credential_fingerprint = ?`, id, fingerprint).Scan(&notified).Error; err != nil || !notified {
+		t.Fatalf("confirmed destinations did not complete the notification: %v", err)
+	}
+	select {
+	case event := <-payloads:
+		t.Fatalf("the retry resent a confirmed webhook: %+v", event)
+	default:
 	}
 	if err := devices.DeleteDevice(ctx, device); err != nil {
 		t.Fatal(err)
@@ -532,7 +641,7 @@ func checkAuthDeliveryFence(t *testing.T, queue *qrauth.HistoryQueue, job *qraut
 		t.Fatalf("could not start a fenced history delivery: %v", err)
 	}
 	probe, stop := context.WithTimeout(ctx, 120*time.Millisecond)
-	err := other.HistoryQueue(id, proof).RecordRevocation(probe, receiptTestOwner)
+	err := other.HistoryQueue(id, proof).RecordRevocation(probe, receiptTestOwner, nil)
 	stop()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("another authentication pool committed a revocation during a delivery: %v", err)

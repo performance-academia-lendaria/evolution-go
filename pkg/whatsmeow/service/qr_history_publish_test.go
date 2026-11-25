@@ -298,8 +298,8 @@ func TestQRHistoryBrokerConfirmation(t *testing.T) {
 	payload := []byte(`{"event":"HistorySync"}`)
 	const eventID = "history-confirmed"
 
-	rabbit := rabbitmq_producer.NewRabbitMQProducer(nil, false, nil, nil, amqpURL, log).(historyPublisher)
-	if err := rabbit.PublishHistory(ctx, queue, payload, eventID); err != nil {
+	rabbit := rabbitmq_producer.NewRabbitMQProducer(nil, false, nil, nil, amqpURL, log)
+	if err := rabbit.(historyPublisher).PublishHistory(ctx, queue, payload, eventID); err != nil {
 		t.Fatalf("RabbitMQ did not confirm the publication: %v", err)
 	}
 	connection, err := amqp.Dial(amqpURL)
@@ -394,5 +394,23 @@ func TestQRHistoryBrokerConfirmation(t *testing.T) {
 	unavailable := nats_producer.NewNatsProducer("nats://127.0.0.1:0", false, nil, log).(historyPublisher)
 	if err := unavailable.PublishHistory(ctx, queue, payload, eventID); err == nil {
 		t.Fatal("an unavailable NATS publisher acknowledged history")
+	}
+
+	logoutQueue := queue + ".loggedout"
+	logout := []byte(`{"event":"LoggedOut","data":{"OnConnect":true}}`)
+	const logoutID = "stable-logout-id"
+	if err := rabbit.(logoutPublisher).PublishLogout(ctx, logoutQueue, logout, logoutID); err != nil {
+		t.Fatalf("RabbitMQ did not confirm the logout: %v", err)
+	}
+	message, found, err = channel.Get(logoutQueue, true)
+	if err != nil || !found || string(message.Body) != string(logout) || message.MessageId != logoutID {
+		t.Fatalf("RabbitMQ did not retain the logout on the expected route: %v", err)
+	}
+	if err := producer.(logoutPublisher).PublishLogout(ctx, unregistered, logout, logoutID); err != nil {
+		t.Fatalf("Core NATS rejected the existing logout route: %v", err)
+	}
+	coreMessage, err := core.NextMsg(time.Second)
+	if err != nil || string(coreMessage.Data) != string(logout) || coreMessage.Header.Get("Nats-Msg-Id") != logoutID {
+		t.Fatalf("Core NATS did not receive the logout on the expected route: %v", err)
 	}
 }

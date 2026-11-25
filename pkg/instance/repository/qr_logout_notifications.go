@@ -1,0 +1,118 @@
+package instance_repository
+
+import (
+	"context"
+	"errors"
+
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+var ErrQRLogoutNotificationSchema = errors.New("QR logout notification schema is unavailable")
+var ErrQRLogoutAssignmentChanged = errors.New("QR logout credential is no longer assigned")
+
+func qrLogoutSchemaPresent(tx *gorm.DB) (bool, error) {
+	var present bool
+	err := tx.Raw(`SELECT count(*) = 5 FROM pg_catalog.pg_attribute
+		WHERE attrelid = pg_catalog.to_regclass('qr_history_revocations') AND attnum > 0 AND NOT attisdropped
+		AND attname IN ('on_connect', 'notification_due_at', 'notification_claim_id',
+			'notification_completed_at', 'notification_confirmed_destinations')`).Scan(&present).Error
+	return present, err
+}
+
+func qrRevokedAssignment(tx *gorm.DB, proof instance_model.QRHistoryRevocation) *gorm.DB {
+	return tx.Model(&instance_model.Instance{}).
+		Where("id = ? AND client_name = ? AND jid = ? AND pending_pairing_jid IS NULL", proof.InstanceID, proof.ClientName, proof.JID).
+		Where("qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?",
+			proof.AuthStoreID, proof.AuthGeneration, proof.CredentialFingerprint)
+}
+
+func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	query := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).Where("client_name = ?", proof.ClientName)
+	updates := map[string]any{
+		"on_connect": gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect),
+	}
+	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
+	updates["notification_due_at"] = gorm.Expr(`CASE WHEN notification_completed_at IS NULL AND EXISTS (?)
+			THEN COALESCE(notification_due_at, statement_timestamp()) ELSE notification_due_at END`, current)
+	return query.Updates(updates).Error
+}
+
+func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owner string) (*instance_model.QRLogoutNotification, error) {
+	var job instance_model.QRLogoutNotification
+	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
+	err := db.Transaction(func(tx *gorm.DB) error {
+		colocated, err := qrHistoryRevocationTable(tx)
+		if err != nil || !colocated {
+			return err
+		}
+		available, err := qrLogoutSchemaPresent(tx)
+		if err != nil || !available {
+			return err
+		}
+		if err := tx.Table("qr_history_revocations").Select(`instance_id, auth_store_id, auth_generation, jid,
+			credential_fingerprint, client_name, on_connect,
+			COALESCE(notification_confirmed_destinations, '{}'::jsonb) AS notification_confirmed_destinations`).
+			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("client_name = ? AND notification_completed_at IS NULL AND notification_due_at <= statement_timestamp()", owner).
+			Order("notification_due_at, instance_id").Take(&job).Error; err != nil {
+			return err
+		}
+		job.NotificationClaimID = uuid.New()
+		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job.QRHistoryRevocation).
+			Updates(map[string]any{
+				"notification_claim_id": job.NotificationClaimID,
+				"notification_due_at":   gorm.Expr("statement_timestamp() + interval '45 seconds'"),
+			}).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && job.NotificationClaimID == uuid.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
+func qrLogoutClaim(tx *gorm.DB, job *instance_model.QRLogoutNotification) *gorm.DB {
+	return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job.QRHistoryRevocation).
+		Where("client_name = ? AND notification_claim_id = ? AND notification_completed_at IS NULL AND notification_due_at > statement_timestamp()",
+			job.ClientName, job.NotificationClaimID)
+}
+
+func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance) error) error {
+	return i.withQRInstanceLock(ctx, job.InstanceID.String(), true, func(tx *gorm.DB) error {
+		var claimed int64
+		if err := qrLogoutClaim(tx, job).Count(&claimed).Error; err != nil {
+			return err
+		}
+		if claimed != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		var current instance_model.Instance
+		err := qrRevokedAssignment(tx, job.QRHistoryRevocation).Where("connected = false").Take(&current).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrQRLogoutAssignmentChanged
+		}
+		if err != nil {
+			return err
+		}
+		return use(&current)
+	})
+}
+
+func (i *instanceRepository) SaveQRLogoutProgress(ctx context.Context, job *instance_model.QRLogoutNotification, confirmed string) error {
+	return updateExistingInstance(qrLogoutClaim(i.db.WithContext(ctx), job).
+		Update("notification_confirmed_destinations", gorm.Expr("?::jsonb", confirmed)))
+}
+
+func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification) error {
+	return updateExistingInstance(qrLogoutClaim(i.db.WithContext(ctx), job).Updates(map[string]any{
+		"notification_completed_at":           gorm.Expr("statement_timestamp()"),
+		"notification_due_at":                 nil,
+		"notification_claim_id":               nil,
+		"notification_confirmed_destinations": nil,
+	}))
+}

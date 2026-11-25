@@ -39,6 +39,13 @@ func (i *instanceRepository) CheckQRHistoryRevocations(ctx context.Context) erro
 	if err == nil && !allowed {
 		return ErrQRHistoryRevocationSchema
 	}
+	if err != nil {
+		return err
+	}
+	available, err = qrLogoutSchemaPresent(db)
+	if err == nil && !available {
+		return ErrQRLogoutNotificationSchema
+	}
 	return err
 }
 
@@ -74,6 +81,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	// assignment changed. Retain its exact cleanup without updating the
 	// status of a replacement connection.
 	var updated bool
+	var notificationUnavailable bool
 	err := i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
 		available, err := qrHistoryRevocationTable(tx)
 		if err != nil {
@@ -82,20 +90,31 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if !available {
 			return ErrQRHistoryRevocationSchema
 		}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error; err != nil {
+		if err := tx.Omit("OnConnect").Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error; err != nil {
 			return err
 		}
 		updated, err = markQRHistoryRevocationOffline(tx, job, reason)
-		return err
+		if err != nil || !job.NotifyLogout {
+			return err
+		}
+		available, err = qrLogoutSchemaPresent(tx)
+		if err != nil {
+			return err
+		}
+		if !available {
+			notificationUnavailable = true
+			return nil
+		}
+		return scheduleQRLogoutNotification(tx, job)
 	})
+	if err == nil && notificationUnavailable {
+		return updated, ErrQRLogoutNotificationSchema
+	}
 	return updated && err == nil, err
 }
 
 func markQRHistoryRevocationOffline(tx *gorm.DB, job instance_model.QRHistoryRevocation, reason string) (bool, error) {
-	result := tx.Model(&instance_model.Instance{}).
-		Where("id = ? AND client_name = ? AND jid = ? AND pending_pairing_jid IS NULL", job.InstanceID, job.ClientName, job.JID).
-		Where("qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?",
-			job.AuthStoreID, job.AuthGeneration, job.CredentialFingerprint).
+	result := qrRevokedAssignment(tx, job).
 		Where("connected IS DISTINCT FROM false OR disconnect_reason IS DISTINCT FROM ?", reason).
 		Updates(map[string]any{"connected": false, "disconnect_reason": reason})
 	return result.RowsAffected == 1, result.Error

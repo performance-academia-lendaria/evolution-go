@@ -110,6 +110,9 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 			mycli.handleEvent(event, "")
 		}
 		if run.receiptSession.historyRevoked.Load() {
+			if mycli.userInfoCache != nil && mycli.Instance != nil {
+				mycli.userInfoCache.Delete(mycli.Instance.Token)
+			}
 			run.cancel()
 		}
 		return true

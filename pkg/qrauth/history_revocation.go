@@ -18,6 +18,7 @@ var ErrHistoryRevoked = errors.New("QR history credential was revoked in the dev
 type HistoryRevocation struct {
 	InstanceID uuid.UUID
 	Proof      PairingAttempt
+	OnConnect  *bool
 	claimID    uuid.UUID
 }
 
@@ -49,6 +50,19 @@ func (s *DeviceStore) historyRevocationTablePresent(ctx context.Context) (bool, 
 	return present, err
 }
 
+func (s *DeviceStore) authLogoutStatePresent(ctx context.Context) (bool, error) {
+	query := `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+		WHERE attrelid = pg_catalog.to_regclass('qr_auth_history_revocation_outbox')
+		AND attname = 'on_connect' AND attnum > 0 AND NOT attisdropped)`
+	if s.db.Dialect == dbutil.SQLite {
+		query = `SELECT EXISTS (SELECT 1 FROM pragma_table_info('qr_auth_history_revocation_outbox', 'main')
+			WHERE name = 'on_connect')`
+	}
+	var present bool
+	err := s.db.QueryRow(ctx, query).Scan(&present)
+	return present, err
+}
+
 func (s *DeviceStore) checkHistoryRevocationOutbox(ctx context.Context) error {
 	present, err := s.historyRevocationTablePresent(ctx)
 	if err != nil {
@@ -58,7 +72,7 @@ func (s *DeviceStore) checkHistoryRevocationOutbox(ctx context.Context) error {
 		return ErrPairingProof
 	}
 	table := s.historyRevocationTable()
-	rows, err := s.db.Query(ctx, "SELECT "+authRevocationKey+", client_name, confirmed_at, retry_at, claim_id, reconciled_at FROM "+table+" LIMIT 0")
+	rows, err := s.db.Query(ctx, "SELECT "+authRevocationKey+", client_name, confirmed_at, retry_at, claim_id, reconciled_at, on_connect FROM "+table+" LIMIT 0")
 	if err != nil {
 		return err
 	}
@@ -66,8 +80,8 @@ func (s *DeviceStore) checkHistoryRevocationOutbox(ctx context.Context) error {
 		return err
 	}
 	for _, query := range []string{
-		"INSERT INTO " + table + " (" + authRevocationKey + ", client_name, confirmed_at, retry_at)" +
-			" SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 1 = 0 ON CONFLICT (" + authRevocationKey + ") DO NOTHING",
+		"INSERT INTO " + table + " (" + authRevocationKey + ", client_name, confirmed_at, retry_at, on_connect)" +
+			" SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 1 = 0 ON CONFLICT (" + authRevocationKey + ") DO NOTHING",
 		"UPDATE " + table + " SET reconciled_at = NULL, retry_at = 0, claim_id = NULL WHERE 1 = 0",
 	} {
 		if _, err := s.db.Exec(ctx, query); err != nil {
@@ -98,16 +112,16 @@ func (q *HistoryQueue) checkNotRevoked(ctx context.Context, required bool) error
 
 // RecordRevocation persists the fence independently of cleanup. A failed
 // purge must not undo the proof needed to retry it after a restart.
-func (q *HistoryQueue) RecordRevocation(ctx context.Context, owner string) error {
+func (q *HistoryQueue) RecordRevocation(ctx context.Context, owner string, onConnect *bool) error {
 	now := time.Now()
 	return q.devices.retryAuthWrite(ctx, func() error {
 		return q.withHistoryDeliveryLock(ctx, func(fence context.Context) error {
-			return q.recordRevocation(fence, owner, now)
+			return q.recordRevocation(fence, owner, onConnect, now)
 		})
 	})
 }
 
-func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, now time.Time) error {
+func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, onConnect *bool, now time.Time) error {
 	return q.withProofStore(ctx, func(tx context.Context) error {
 		s := q.devices
 		present, err := s.historyRevocationTablePresent(tx)
@@ -117,9 +131,23 @@ func (q *HistoryQueue) recordRevocation(ctx context.Context, owner string, now t
 		if !present {
 			return ErrPairingProof
 		}
-		_, err = s.db.Exec(tx, "INSERT INTO "+s.historyRevocationTable()+" ("+authRevocationKey+", client_name, confirmed_at, retry_at)"+
-			" VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT ("+authRevocationKey+") DO NOTHING",
-			q.args(owner, now.UnixMilli(), now.UnixMilli())...)
+		available, err := s.authLogoutStatePresent(tx)
+		if err != nil {
+			return err
+		}
+		table := s.historyRevocationTable()
+		columns := authRevocationKey + ", client_name, confirmed_at, retry_at"
+		values := "$1, $2, $3, $4, $5, $6, $7, $8"
+		args := q.args(owner, now.UnixMilli(), now.UnixMilli())
+		conflict := "DO NOTHING"
+		if available {
+			columns += ", on_connect"
+			values += ", $9"
+			args = append(args, onConnect)
+			conflict = "DO UPDATE SET on_connect = excluded.on_connect WHERE " + authRevocationTable +
+				".on_connect IS NULL AND excluded.on_connect IS NOT NULL"
+		}
+		_, err = s.db.Exec(tx, "INSERT INTO "+table+" ("+columns+") VALUES ("+values+") ON CONFLICT ("+authRevocationKey+") "+conflict, args...)
 		return err
 	})
 }
@@ -148,14 +176,23 @@ func (s *DeviceStore) ClaimHistoryRevocation(ctx context.Context, owner string, 
 			claimID := uuid.New()
 			var instanceID uuid.UUID
 			var jid, fingerprint string
+			var onConnect *bool
+			source := "NULL"
+			available, err := s.authLogoutStatePresent(tx)
+			if err != nil {
+				return err
+			}
+			if available {
+				source = "on_connect"
+			}
 			err = s.db.QueryRow(tx, "UPDATE "+table+` SET claim_id = $5, retry_at = $6
 				WHERE (`+authRevocationKey+`) = (SELECT `+authRevocationKey+` FROM `+table+`
 					WHERE client_name = $1 AND store_id = $2 AND generation = $3 AND reconciled_at IS NULL AND retry_at <= $4
 					ORDER BY retry_at, instance_id LIMIT 1`+lock+`)
 					AND client_name = $1 AND reconciled_at IS NULL AND retry_at <= $4
-				RETURNING instance_id, jid, credential_fingerprint`,
+				RETURNING instance_id, jid, credential_fingerprint, `+source,
 				owner, identity.StoreID, identity.Generation, now.UnixMilli(), claimID, now.Add(lease).UnixMilli()).
-				Scan(&instanceID, &jid, &fingerprint)
+				Scan(&instanceID, &jid, &fingerprint, &onConnect)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -168,7 +205,7 @@ func (s *DeviceStore) ClaimHistoryRevocation(ctx context.Context, owner string, 
 			}
 			job = &HistoryRevocation{InstanceID: instanceID, Proof: PairingAttempt{
 				Identity: identity, JID: companion, Fingerprint: fingerprint,
-			}, claimID: claimID}
+			}, OnConnect: onConnect, claimID: claimID}
 			return nil
 		})
 	})

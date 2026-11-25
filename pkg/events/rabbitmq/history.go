@@ -12,6 +12,14 @@ import (
 // connection. Cancelling the job can interrupt an AMQP RPC without closing
 // the connection that serves ordinary events.
 func (p *rabbitMQProducer) PublishHistory(ctx context.Context, queue string, payload []byte, eventID string) error {
+	return p.publishConfirmed(ctx, queue, payload, eventID)
+}
+
+func (p *rabbitMQProducer) PublishLogout(ctx context.Context, queue string, payload []byte, eventID string) error {
+	return p.publishConfirmed(ctx, queue, payload, eventID)
+}
+
+func (p *rabbitMQProducer) publishConfirmed(ctx context.Context, queue string, payload []byte, eventID string) error {
 	if p.connStr == "" {
 		return errors.New("RabbitMQ history publisher is unconfigured")
 	}

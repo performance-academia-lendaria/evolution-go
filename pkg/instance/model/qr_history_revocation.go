@@ -17,6 +17,8 @@ type QRHistoryRevocation struct {
 	RetryAt               time.Time `gorm:"default:statement_timestamp()"`
 	ClaimID               *uuid.UUID
 	CompletedAt           *time.Time
+	OnConnect             *bool
+	NotifyLogout          bool `gorm:"-"`
 }
 
 func (QRHistoryRevocation) TableName() string { return "qr_history_revocations" }

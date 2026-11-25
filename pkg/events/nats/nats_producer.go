@@ -47,6 +47,40 @@ func (p *natsProducer) ValidateHistory(ctx context.Context, subject string) erro
 }
 
 func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, use func(nats.JetStreamContext, string) error) error {
+	return p.withBoundedConnection(ctx, func(conn *nats.Conn) error {
+		js, err := conn.JetStream()
+		if err != nil {
+			return err
+		}
+		stream, err := js.StreamNameBySubject(subject, nats.Context(ctx))
+		if err != nil {
+			return fmt.Errorf("NATS history subject has no verified stream: %w", err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return use(js, stream)
+	})
+}
+
+// PublishLogout preserves Core NATS routing. Flush confirms that the server
+// processed the publish, with no reconnect buffer or subscriber ack.
+func (p *natsProducer) PublishLogout(ctx context.Context, subject string, payload []byte, eventID string) error {
+	return p.withBoundedConnection(ctx, func(conn *nats.Conn) error {
+		message := nats.NewMsg(subject)
+		message.Data = payload
+		message.Header.Set("Nats-Msg-Id", eventID)
+		if err := conn.PublishMsg(message); err != nil {
+			return err
+		}
+		if err := conn.FlushWithContext(ctx); err != nil {
+			return err
+		}
+		return conn.LastError()
+	})
+}
+
+func (p *natsProducer) withBoundedConnection(ctx context.Context, use func(*nats.Conn) error) error {
 	if p.url == "" {
 		return errors.New("NATS history publisher is unconfigured")
 	}
@@ -67,18 +101,10 @@ func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, us
 		return errors.New("NATS history connection failed")
 	}
 	defer conn.Close()
-	js, err := conn.JetStream()
-	if err != nil {
-		return err
-	}
-	stream, err := js.StreamNameBySubject(subject, nats.Context(ctx))
-	if err != nil {
-		return fmt.Errorf("NATS history subject has no verified stream: %w", err)
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return use(js, stream)
+	return use(conn)
 }
 
 type historyNATSDialer struct {

@@ -1,0 +1,209 @@
+package whatsmeow_service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"github.com/evolution-foundation/evolution-go/pkg/utils"
+)
+
+type logoutPublisher interface {
+	PublishLogout(context.Context, string, []byte, string) error
+}
+
+type logoutDestination struct {
+	key  string
+	send func(context.Context, []byte, string) error
+}
+
+func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owner string) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := w.deliverNextQRLogout(ctx, owner); err != nil && ctx.Err() == nil {
+			w.loggerWrapper.GetLogger(owner).LogWarn("QR logout notification remains pending")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string) error {
+	claim, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+	job, err := w.instanceRepository.ClaimQRLogoutNotification(claim, owner)
+	stop()
+	if err != nil || job == nil {
+		return err
+	}
+
+	work, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err = w.deliverQRLogout(work, job)
+	if err != nil && !errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
+		return err
+	}
+	ack, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+	defer stop()
+	return w.instanceRepository.CompleteQRLogoutNotification(ack, job)
+}
+
+func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_model.QRLogoutNotification) error {
+	var instance *instance_model.Instance
+	read, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+	err := w.instanceRepository.WithQRLogoutAssignment(read, job, func(current *instance_model.Instance) error {
+		instance = current
+		return nil
+	})
+	stop()
+	if err != nil {
+		return err
+	}
+	if w.userInfoCache != nil {
+		w.userInfoCache.Delete(instance.Token)
+	}
+
+	payload, err := logoutPayload(instance, job.OnConnect)
+	if err != nil {
+		return err
+	}
+	proof := job.QRHistoryRevocation
+	eventID := fmt.Sprintf("%x", sha256.Sum256([]byte(proof.InstanceID.String()+"\x00"+proof.AuthStoreID.String()+
+		"\x00"+proof.AuthGeneration.String()+"\x00"+proof.JID+"\x00"+proof.CredentialFingerprint)))
+	confirmed := make(map[string]bool)
+	if err := json.Unmarshal([]byte(job.NotificationConfirmedDestinations), &confirmed); err != nil {
+		return err
+	}
+	if confirmed == nil {
+		confirmed = make(map[string]bool)
+	}
+
+	checkRoute := func(current *instance_model.Instance) error {
+		if current.Token != instance.Token || current.Name != instance.Name || current.Events != instance.Events ||
+			current.Webhook != instance.Webhook || current.RabbitmqEnable != instance.RabbitmqEnable ||
+			current.NatsEnable != instance.NatsEnable || current.WebSocketEnable != instance.WebSocketEnable {
+			return ErrQRPairingPending
+		}
+		return nil
+	}
+	var deliveryErr error
+	for _, destination := range w.logoutDestinations(instance) {
+		if confirmed[destination.key] {
+			continue
+		}
+		hold, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
+		deadline, _ := hold.Deadline()
+		send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
+		accepted := false
+		err := w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance) error {
+			if err := checkRoute(current); err != nil {
+				return err
+			}
+			err := destination.send(send, payload, eventID)
+			accepted = err == nil
+			return err
+		})
+		stop()
+		cancel()
+		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
+			return err
+		}
+		if !accepted {
+			deliveryErr = errors.Join(deliveryErr, err)
+			continue
+		}
+
+		// An accepted send stays accepted even if closing the read fence
+		// failed. Persist it before trying a different destination.
+		confirmed[destination.key] = true
+		progress, err := json.Marshal(confirmed)
+		if err != nil {
+			return err
+		}
+		save, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+		err = w.instanceRepository.SaveQRLogoutProgress(save, job, string(progress))
+		stop()
+		if err != nil {
+			return err
+		}
+	}
+	if deliveryErr != nil {
+		return deliveryErr
+	}
+	check, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+	defer cancel()
+	return w.instanceRepository.WithQRLogoutAssignment(check, job, checkRoute)
+}
+
+func logoutPayload(instance *instance_model.Instance, onConnect *bool) ([]byte, error) {
+	data := map[string]any{"Reason": historyRevocationReason, "reason": historyRevocationReason.String()}
+	if onConnect != nil {
+		data["OnConnect"] = *onConnect
+	}
+	return json.Marshal(map[string]any{
+		"event": "LoggedOut", "instanceToken": instance.Token, "instanceId": instance.Id, "instanceName": instance.Name,
+		"data": data,
+	})
+}
+
+func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance) []logoutDestination {
+	var destinations []logoutDestination
+	add := func(kind, endpoint, address string, send func(context.Context, []byte, string) error) {
+		key := fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+endpoint+"\x00"+address)))
+		destinations = append(destinations, logoutDestination{key: key, send: send})
+	}
+	publish := func(producer producer_interfaces.Producer, kind, endpoint, address string) {
+		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string) error {
+			target, ok := producer.(logoutPublisher)
+			if !ok {
+				return errors.New("configured producer cannot confirm a logout")
+			}
+			return target.PublishLogout(ctx, address, payload, eventID)
+		})
+	}
+
+	subscriptions := w.eventSubscriptions(instance)
+	if contains(subscriptions, "ALL") || contains(subscriptions, "CONNECTION") {
+		subject := instance.Id + ".loggedout"
+		if instance.RabbitmqEnable == "enabled" {
+			publish(w.rabbitmqProducer, "rabbitmq", w.config.AmqpUrl, subject)
+		}
+		if instance.NatsEnable == "enabled" {
+			publish(w.natsProducer, "nats", w.config.NatsUrl, subject)
+		}
+		if historyDestinationEnabled(instance.WebSocketEnable) {
+			publish(w.websocketProducer, "websocket", "", instance.Id)
+		}
+		if instance.Webhook != "" && instance.Webhook != "disabled" {
+			webhook, ok := w.webhookProducer.(confirmedWebhook)
+			if !ok {
+				add("webhook", instance.Webhook, "", func(context.Context, []byte, string) error {
+					return errors.New("configured webhook cannot confirm a logout")
+				})
+			} else {
+				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
+					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string) error {
+						return webhook.DeliverHistory(ctx, payload, endpoint, eventID)
+					})
+				}
+			}
+		}
+	}
+	if w.config.AmqpGlobalEnabled && (utils.Find(w.config.AmqpSpecificEvents, "LoggedOut") ||
+		len(w.config.AmqpSpecificEvents) == 0 && utils.Find(w.config.AmqpGlobalEvents, "CONNECTION")) {
+		publish(w.rabbitmqProducer, "rabbitmq", w.config.AmqpUrl, "loggedout")
+	}
+	if w.config.NatsGlobalEnabled && utils.Find(w.config.NatsGlobalEvents, "CONNECTION") {
+		publish(w.natsProducer, "nats", w.config.NatsUrl, "loggedout")
+	}
+	return destinations
+}

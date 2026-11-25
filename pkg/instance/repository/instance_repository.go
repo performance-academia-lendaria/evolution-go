@@ -28,6 +28,10 @@ type InstanceRepository interface {
 	MarkQRHistoryRevocationOffline(context.Context, instance_model.QRHistoryRevocation, string) (bool, error)
 	ClaimQRHistoryRevocation(context.Context, string) (*instance_model.QRHistoryRevocation, error)
 	CompleteQRHistoryRevocation(context.Context, *instance_model.QRHistoryRevocation) error
+	ClaimQRLogoutNotification(context.Context, string) (*instance_model.QRLogoutNotification, error)
+	WithQRLogoutAssignment(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance) error) error
+	SaveQRLogoutProgress(context.Context, *instance_model.QRLogoutNotification, string) error
+	CompleteQRLogoutNotification(context.Context, *instance_model.QRLogoutNotification) error
 	ClaimQRUnlink(context.Context, string, time.Time) (*instance_model.QRCommand, error)
 	AcknowledgeQRUnlink(context.Context, *instance_model.QRCommand) error
 	CompleteQRUnlink(context.Context, *instance_model.QRCommand) error
