@@ -299,6 +299,10 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_history_revocation_outbox RENAME TO fixture_revocation_outbox"); err != nil {
 				t.Fatal(err)
 			}
+			liveContext := newClient.run.ctx
+			stopped, stop := context.WithCancel(liveContext)
+			stop()
+			newClient.run.ctx = stopped
 			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); dispatch || !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 				t.Fatalf("missing migration did not defer the exact verified revocation: %v", err)
 			}
@@ -307,6 +311,13 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			}
 			if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
 				t.Fatalf("fallback left the exact revoked credential marked online: %v", err)
+			}
+			newClient.run.ctx = liveContext
+			if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut}); !dispatch || !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
+				t.Fatalf("the live socket lost logout delivery before both ledgers were installed: %v", err)
 			}
 			if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
 				t.Fatal(err)
@@ -415,7 +426,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	// Retire older notifications from the preceding fixture. Neither has
 	// a destination, and one refers to a superseded credential.
 	for range 2 {
-		if err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); err != nil {
+		if _, err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -551,7 +562,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	}
 	expireNotificationLease()
 	recovery.instanceRepository = revocationLookupFailure{repo}
-	if err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("the notification worker did not retain its job after a failed lookup: %v", err)
 	}
 	recovery.instanceRepository = repo
@@ -572,7 +583,10 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		}
 	}}
 	delivery := make(chan error, 1)
-	go func() { delivery <- recovery.deliverNextQRLogout(ctx, receiptTestOwner) }()
+	go func() {
+		_, err := recovery.deliverNextQRLogout(ctx, receiptTestOwner)
+		delivery <- err
+	}()
 	var eventID string
 	select {
 	case eventID = <-entered:
@@ -621,7 +635,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	recovery.instanceRepository = logoutRouteChangeBeforeCompletion{InstanceRepository: repo, change: func() error {
 		return db.Exec("UPDATE instances SET events = 'ALL' WHERE id = ?", id).Error
 	}}
-	if err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); !errors.Is(err, ErrQRPairingPending) {
+	if _, err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); !errors.Is(err, ErrQRPairingPending) {
 		t.Fatalf("completion ignored a route changed before the acknowledgement: %v", err)
 	}
 	recovery.instanceRepository = repo
@@ -630,7 +644,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		t.Fatal("completion retry resent an already confirmed broker notification")
 		return nil
 	}}
-	if err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); err != nil {
+	if _, err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); err != nil {
 		t.Fatal(err)
 	}
 	var notified bool

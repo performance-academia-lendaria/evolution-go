@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
+	"gorm.io/gorm"
 )
 
 type logoutPublisher interface {
@@ -31,15 +33,28 @@ type logoutDestination struct {
 // There are three instance transports, two webhook endpoints and two
 // global broker routes. Every route gets its own send and commit budget.
 const maxLogoutDestinations = 7
-const logoutWorkTimeout = maxLogoutDestinations*(historyDeliveryTimeout+time.Second+historyDatabaseTimeout) + 2*historyDatabaseTimeout
+const logoutWorkTimeout = maxLogoutDestinations*(historyDeliveryTimeout+time.Second+historyDatabaseTimeout) + 3*historyDatabaseTimeout
 const logoutClaimLease = logoutWorkTimeout + 15*time.Second
+const logoutWorkerLimit = 4
 
 func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owner string) {
+	var workers sync.WaitGroup
+	for range logoutWorkerLimit {
+		workers.Go(func() { w.drainQRLogoutNotifications(ctx, owner) })
+	}
+	workers.Wait()
+}
+
+func (w *whatsmeowService) drainQRLogoutNotifications(ctx context.Context, owner string) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		if err := w.deliverNextQRLogout(ctx, owner); err != nil && ctx.Err() == nil {
+		claimed, err := w.deliverNextQRLogout(ctx, owner)
+		if err != nil && ctx.Err() == nil {
 			w.loggerWrapper.GetLogger(owner).LogWarn("QR logout notification remains pending")
+		}
+		if claimed {
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -49,23 +64,23 @@ func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owne
 	}
 }
 
-func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string) error {
+func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string) (bool, error) {
 	claim, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 	job, err := w.instanceRepository.ClaimQRLogoutNotification(claim, owner, logoutClaimLease)
 	stop()
 	if err != nil || job == nil {
-		return err
+		return false, err
 	}
 
 	work, cancel := context.WithTimeout(ctx, logoutWorkTimeout)
 	defer cancel()
 	err = w.deliverQRLogout(work, job)
 	if !errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
-		return err
+		return true, err
 	}
 	ack, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 	defer stop()
-	return w.instanceRepository.CompleteQRLogoutNotification(ack, job, func(*instance_model.Instance) error {
+	return true, w.instanceRepository.CompleteQRLogoutNotification(ack, job, func(*instance_model.Instance) error {
 		// If the exact assignment reappeared, retry against its routes.
 		return ErrQRPairingPending
 	})
@@ -110,6 +125,16 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		return nil
 	}
 	var deliveryErr error
+	var progressErr error
+	saveProgress := func() error {
+		progress, err := json.Marshal(confirmed)
+		if err != nil {
+			return err
+		}
+		save, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+		defer stop()
+		return w.instanceRepository.SaveQRLogoutProgress(save, job, string(progress))
+	}
 	for _, destination := range w.logoutDestinations(instance) {
 		if confirmed[destination.key] {
 			continue
@@ -138,19 +163,16 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		// An accepted send stays accepted even if closing the read fence
 		// failed. Persist it before trying a different destination.
 		confirmed[destination.key] = true
-		progress, err := json.Marshal(confirmed)
-		if err != nil {
-			return err
-		}
-		save, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
-		err = w.instanceRepository.SaveQRLogoutProgress(save, job, string(progress))
-		stop()
-		if err != nil {
-			return err
+		progressErr = saveProgress()
+		if errors.Is(progressErr, gorm.ErrRecordNotFound) {
+			return progressErr
 		}
 	}
-	if deliveryErr != nil {
-		return deliveryErr
+	if progressErr != nil {
+		progressErr = saveProgress()
+	}
+	if err := errors.Join(deliveryErr, progressErr); err != nil {
+		return err
 	}
 	check, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 	defer cancel()

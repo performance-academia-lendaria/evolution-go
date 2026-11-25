@@ -91,6 +91,7 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 	save, cancel := context.WithTimeout(ctx, instanceTimeout)
 	current, err := repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
 	cancel()
+	authMayReconcile := proofSaved || (errors.Is(authErr, dbutil.ErrTxnCommit) && !errors.Is(authErr, qrauth.ErrPairingRolledBack))
 	if err == nil {
 		return true, false, nil
 	}
@@ -98,7 +99,6 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 		// The instance proof is already committed. If neither store can
 		// persist the notice, the matching live socket can still notify.
 		// A prior auth layout can queue a notice with unknown OnConnect.
-		authMayReconcile := proofSaved || (errors.Is(authErr, dbutil.ErrTxnCommit) && !errors.Is(authErr, qrauth.ErrPairingRolledBack))
 		return metadataSaved, current && !authMayReconcile, err
 	}
 	if job.queue != nil && errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
@@ -114,8 +114,8 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 		}
 		status, finish := context.WithTimeout(ctx, historyDatabaseTimeout)
 		defer finish()
-		_, statusErr := repo.MarkQRHistoryRevocationOffline(status, job.QRHistoryRevocation, reason)
-		return metadataSaved, false, errors.Join(err, authErr, statusErr)
+		current, statusErr := repo.MarkQRHistoryRevocationOffline(status, job.QRHistoryRevocation, reason)
+		return metadataSaved, statusErr == nil && current && !authMayReconcile, errors.Join(err, authErr, statusErr)
 	}
 	return metadataSaved, false, errors.Join(err, authErr)
 }

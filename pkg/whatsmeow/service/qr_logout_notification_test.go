@@ -2,6 +2,7 @@ package whatsmeow_service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -19,6 +20,8 @@ type logoutRetryRepository struct {
 	instance_repository.InstanceRepository
 	job      *instance_model.QRLogoutNotification
 	instance *instance_model.Instance
+	save     func(string) error
+	complete func()
 }
 
 func (r logoutRetryRepository) ClaimQRLogoutNotification(_ context.Context, _ string, _ time.Duration) (*instance_model.QRLogoutNotification, error) {
@@ -32,7 +35,18 @@ func (r logoutRetryRepository) WithQRLogoutAssignment(ctx context.Context, _ *in
 	return use(r.instance)
 }
 
-func (logoutRetryRepository) SaveQRLogoutProgress(context.Context, *instance_model.QRLogoutNotification, string) error {
+func (r logoutRetryRepository) SaveQRLogoutProgress(_ context.Context, _ *instance_model.QRLogoutNotification, progress string) error {
+	if r.save == nil {
+		return nil
+	}
+	return r.save(progress)
+}
+
+func (r logoutRetryRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
+	if err := r.WithQRLogoutAssignment(ctx, job, check); err != nil {
+		return err
+	}
+	r.complete()
 	return nil
 }
 
@@ -83,11 +97,142 @@ func TestLogoutReachesLastDestinationAfterEarlierTimeouts(t *testing.T) {
 				return nil
 			}},
 		}
-		if err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); !errors.Is(err, context.DeadlineExceeded) {
+		if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("the timed-out destinations were treated as confirmed: %v", err)
 		}
 		if !delivered {
 			t.Fatal("the healthy last destination was starved by earlier timeouts")
 		}
 	})
+}
+
+type logoutDrainRepository struct {
+	instance_repository.InstanceRepository
+	jobs      chan *instance_model.QRLogoutNotification
+	completed chan uuid.UUID
+	slow      uuid.UUID
+}
+
+func (r logoutDrainRepository) ClaimQRLogoutNotification(context.Context, string, time.Duration) (*instance_model.QRLogoutNotification, error) {
+	select {
+	case job := <-r.jobs:
+		return job, nil
+	default:
+		return nil, nil
+	}
+}
+
+func (r logoutDrainRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	instance := &instance_model.Instance{Id: job.InstanceID.String(), Events: "MESSAGE"}
+	if job.InstanceID == r.slow {
+		instance.Events = "CONNECTION"
+		instance.RabbitmqEnable = "enabled"
+	}
+	return use(instance)
+}
+
+func (r logoutDrainRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
+	if err := r.WithQRLogoutAssignment(ctx, job, check); err != nil {
+		return err
+	}
+	r.completed <- job.InstanceID
+	return nil
+}
+
+func TestLogoutWorkersDrainWithoutWaitingForSlowJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		const total = 8
+		repo := logoutDrainRepository{
+			jobs:      make(chan *instance_model.QRLogoutNotification, total),
+			completed: make(chan uuid.UUID, total),
+			slow:      uuid.New(),
+		}
+		for n := range total {
+			id := uuid.New()
+			if n == 0 {
+				id = repo.slow
+			}
+			repo.jobs <- &instance_model.QRLogoutNotification{
+				QRHistoryRevocation:               instance_model.QRHistoryRevocation{InstanceID: id},
+				NotificationConfirmedDestinations: "{}",
+			}
+		}
+		cfg := &config.Config{LogDirectory: t.TempDir()}
+		entered := make(chan struct{})
+		w := &whatsmeowService{
+			instanceRepository: repo, config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+			rabbitmqProducer: logoutFixtureBroker{publish: func(ctx context.Context, _, _ string) error {
+				close(entered)
+				<-ctx.Done()
+				return ctx.Err()
+			}},
+		}
+		go w.resumeQRLogoutNotifications(ctx, receiptTestOwner)
+		<-entered
+		synctest.Wait()
+		if got := len(repo.completed); got != total-1 {
+			t.Fatalf("completed %d healthy jobs before the first poll, want %d", got, total-1)
+		}
+	})
+}
+
+func TestLogoutContinuesAfterProgressWriteFailure(t *testing.T) {
+	for _, persistentlyUnavailable := range []bool{false, true} {
+		testCase := "transient"
+		if persistentlyUnavailable {
+			testCase = "persistent"
+		}
+		t.Run(testCase, func(t *testing.T) {
+			instanceID := uuid.New()
+			failure := errors.New("fixture progress database unavailable")
+			saves, confirmed, deliveries := 0, 0, 0
+			completed := false
+			repo := logoutRetryRepository{
+				instance: &instance_model.Instance{
+					Id: instanceID.String(), Events: "CONNECTION", RabbitmqEnable: "enabled", NatsEnable: "enabled",
+				},
+				job: &instance_model.QRLogoutNotification{
+					QRHistoryRevocation:               instance_model.QRHistoryRevocation{InstanceID: instanceID},
+					NotificationConfirmedDestinations: "{}",
+				},
+				save: func(progress string) error {
+					saves++
+					if saves == 1 || persistentlyUnavailable {
+						return failure
+					}
+					var values map[string]bool
+					if err := json.Unmarshal([]byte(progress), &values); err != nil {
+						return err
+					}
+					confirmed = len(values)
+					return nil
+				},
+				complete: func() { completed = true },
+			}
+			cfg := &config.Config{LogDirectory: t.TempDir()}
+			publish := logoutFixtureBroker{publish: func(context.Context, string, string) error {
+				deliveries++
+				return nil
+			}}
+			w := &whatsmeowService{instanceRepository: repo, config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+				rabbitmqProducer: publish, natsProducer: publish,
+			}
+			_, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner)
+			if deliveries != 2 {
+				t.Fatalf("the progress database prevented the second delivery: %v", err)
+			}
+			if persistentlyUnavailable {
+				if !errors.Is(err, failure) || completed || saves != 3 {
+					t.Fatalf("an unsaved notification was acknowledged or not retried: %v", err)
+				}
+			} else if err != nil || !completed || confirmed != 2 {
+				t.Fatalf("progress retry did not retain both confirmations: %v", err)
+			}
+		})
+	}
 }

@@ -69,7 +69,11 @@ func (p *natsProducer) PublishLogout(ctx context.Context, subject string, payloa
 		message := nats.NewMsg(subject)
 		message.Data = payload
 		message.Header.Set("Nats-Msg-Id", eventIDForSubject(subject, eventID))
-		if err := conn.PublishMsg(message); err != nil {
+		err := conn.PublishMsg(message)
+		if errors.Is(err, nats.ErrHeadersNotSupported) {
+			err = conn.Publish(subject, payload)
+		}
+		if err != nil {
 			return err
 		}
 		if err := conn.FlushWithContext(ctx); err != nil {

@@ -1,16 +1,63 @@
 package nats_producer
 
 import (
+	"bufio"
 	"context"
+	"io"
 	"net"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 )
+
+func TestLogoutPublishesToCoreServerWithoutHeaders(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	published := make(chan bool, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = io.WriteString(conn, "INFO {\"server_id\":\"fixture\",\"version\":\"2.1.9\",\"proto\":1,\"headers\":false,\"max_payload\":1048576}\r\n")
+		lines := bufio.NewScanner(conn)
+		for lines.Scan() {
+			command := lines.Text()
+			switch {
+			case command == "PING":
+				if _, err := io.WriteString(conn, "PONG\r\n"); err != nil {
+					return
+				}
+			case strings.HasPrefix(command, "PUB "):
+				published <- command == "PUB fixture.loggedout 7" && lines.Scan() && lines.Text() == "fixture"
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	producer := &natsProducer{url: "nats://" + listener.Addr().String()}
+	if err := producer.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "event"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case accepted := <-published:
+		if !accepted {
+			t.Fatal("logout did not use the expected headerless PUB")
+		}
+	default:
+		t.Fatal("logout was confirmed before receiving PUB")
+	}
+}
 
 func TestHistoryConnectionCancellationInterruptsHandshake(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
