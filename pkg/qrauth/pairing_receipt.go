@@ -63,14 +63,24 @@ func (s *DeviceStore) identity(ctx context.Context, lock bool) (Identity, error)
 				AND (
 					(attname IN ('attempt_id', 'generation') AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
 					OR (attname IN ('jid', 'credential_fingerprint', 'status') AND atttypid = 'pg_catalog.text'::pg_catalog.regtype)
-				)) = 5`
+				)) = 5
+			AND EXISTS (
+				SELECT 1 FROM pg_catalog.pg_index AS key
+				JOIN pg_catalog.pg_attribute AS column_info
+					ON column_info.attrelid = key.indrelid AND column_info.attnum = key.indkey[0]
+				WHERE key.indrelid = pg_catalog.to_regclass('qr_auth_pairing_attempts')
+				AND key.indisprimary AND key.indisvalid AND key.indimmediate AND key.indnkeyatts = 1
+				AND column_info.attname = 'attempt_id'
+			)`
 		if lock {
 			query += " FOR SHARE"
 		}
 	} else if s.db.Dialect == dbutil.SQLite {
 		query += ` AND EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'qr_auth_pairing_attempts' AND type = 'table')
 			AND (SELECT count(*) FROM pragma_table_info('qr_auth_pairing_attempts', 'main')
-				WHERE name IN ('attempt_id', 'generation', 'jid', 'credential_fingerprint', 'status')) = 5`
+				WHERE name IN ('attempt_id', 'generation', 'jid', 'credential_fingerprint', 'status')) = 5
+			AND EXISTS (SELECT 1 FROM pragma_table_info('qr_auth_pairing_attempts', 'main') WHERE name = 'attempt_id' AND pk = 1)
+			AND (SELECT count(*) FROM pragma_table_info('qr_auth_pairing_attempts', 'main') WHERE pk > 0) = 1`
 	}
 	var identity Identity
 	err := s.db.QueryRow(ctx, query).Scan(&identity.StoreID, &identity.Generation)

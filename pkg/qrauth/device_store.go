@@ -19,6 +19,12 @@ func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
 	if err != nil {
 		return nil, err
 	}
+	if fallback, ok := config.RuntimeParams["fallback_application_name"]; ok {
+		if _, explicit := config.RuntimeParams["application_name"]; !explicit {
+			config.RuntimeParams["application_name"] = fallback
+		}
+		delete(config.RuntimeParams, "fallback_application_name")
+	}
 	// Keep parameter types discovered by the server without pinning named
 	// prepared statements to a physical PostgreSQL connection.
 	config.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe

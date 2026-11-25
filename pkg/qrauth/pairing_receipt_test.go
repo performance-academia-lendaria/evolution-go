@@ -132,6 +132,17 @@ func TestReceiptIdentityRequiresCompleteSQLiteSchema(t *testing.T) {
 	if _, err := devices.Identity(ctx); !errors.Is(err, ErrPairingProof) {
 		t.Fatalf("auth identity accepted a partial receipt table: %v", err)
 	}
+	if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_pairing_attempts RENAME TO partial_pairing_attempts"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `CREATE TABLE qr_auth_pairing_attempts (
+		attempt_id TEXT, generation TEXT, jid TEXT, credential_fingerprint TEXT, status TEXT
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devices.Identity(ctx); !errors.Is(err, ErrPairingProof) {
+		t.Fatalf("auth identity accepted a receipt table without unique attempts: %v", err)
+	}
 }
 
 func TestPairingCommitFailureDiscardsSQLiteConnection(t *testing.T) {

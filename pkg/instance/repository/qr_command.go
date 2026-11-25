@@ -2,6 +2,7 @@ package instance_repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log"
 	"os"
@@ -62,7 +63,7 @@ func (i *instanceRepository) withQRInstance(ctx context.Context, id string, run 
 			return err
 		}
 		return run(tx)
-	})
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 }
 
 func lockInstanceName(tx *gorm.DB, name string) error {

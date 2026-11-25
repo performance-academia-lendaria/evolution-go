@@ -86,7 +86,6 @@ type whatsmeowService struct {
 	qrRetirements      sync.Map
 	lifecycles         exsync.KeyedMutex[string]
 	deviceStore        deviceStoreInitializer
-	receiptDeviceStore deviceStoreInitializer
 	instanceRepository instance_repository.InstanceRepository
 	authDB             *sql.DB
 	messageRepository  message_repository.MessageRepository

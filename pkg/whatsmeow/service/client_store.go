@@ -7,19 +7,24 @@ import (
 )
 
 type deviceStoreInitializer struct {
-	mu    sync.Mutex
-	store *qrauth.DeviceStore
+	mu      sync.Mutex
+	store   *qrauth.DeviceStore
+	receipt *qrauth.DeviceStore
 }
 
-func (s *deviceStoreInitializer) get(open func() (*qrauth.DeviceStore, error)) (*qrauth.DeviceStore, error) {
+func (s *deviceStoreInitializer) get(receipts bool, open func() (*qrauth.DeviceStore, error)) (*qrauth.DeviceStore, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.store == nil {
+	slot := &s.store
+	if receipts {
+		slot = &s.receipt
+	}
+	if *slot == nil {
 		container, err := open()
 		if err != nil {
 			return nil, err
 		}
-		s.store = container
+		*slot = container
 	}
-	return s.store, nil
+	return *slot, nil
 }

@@ -16,6 +16,29 @@ func credentialSaved(context.Context, instance_model.QRPairingCheckpoint) (bool,
 	return true, nil
 }
 
+func TestQRAdvisoryTransactionsReadAfterAcquiringTheLock(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	if err := db.Connection(func(conn *gorm.DB) error {
+		if err := conn.Exec("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ").Error; err != nil {
+			return err
+		}
+		defer conn.Exec("RESET default_transaction_isolation")
+		repo := &instanceRepository{db: conn}
+		return repo.withQRInstance(t.Context(), uuid.NewString(), func(tx *gorm.DB) error {
+			var isolation string
+			if err := tx.Raw("SHOW transaction_isolation").Scan(&isolation).Error; err != nil {
+				return err
+			}
+			if isolation != "read committed" {
+				t.Errorf("a lock-based transaction can keep an old snapshot: %q", isolation)
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestQRReceiptRequiresProofColumnsAndBindingInTheInstanceSchema(t *testing.T) {
 	db := newQRPostgresTestDB(t)
 	ctx := t.Context()

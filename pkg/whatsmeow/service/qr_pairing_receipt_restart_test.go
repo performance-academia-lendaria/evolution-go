@@ -99,7 +99,7 @@ func openReceiptFixtureStore(t *testing.T, dialect, dir, schema string, initiali
 		target, err := pgx.ParseConfig(source)
 		checkReceiptTestTarget(t, target, err, "evolution_qr_auth_test")
 		values := url.Values{"sslmode": {"disable"}, "search_path": {pgx.Identifier{schema}.Sanitize()},
-			"default_transaction_isolation": {"repeatable read"}}
+			"default_transaction_isolation": {"repeatable read"}, "fallback_application_name": {"qr-receipt-fixture"}}
 		address := url.URL{Scheme: "postgresql", Host: fmt.Sprintf("127.0.0.1:%d", target.Port),
 			User: url.UserPassword(target.User, target.Password), Path: "/evolution_qr_auth_test", RawQuery: values.Encode()}
 		connector, err := qrauth.ReceiptPostgresConnector(address.String())
@@ -107,6 +107,19 @@ func openReceiptFixtureStore(t *testing.T, dialect, dir, schema string, initiali
 			t.Fatal(err)
 		}
 		raw = sql.OpenDB(receiptCommitConnector{Connector: connector, loseCommit: &loseCommit})
+		if initialize {
+			legacy, err := sql.Open("postgres", address.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer legacy.Close()
+			for _, connection := range []*sql.DB{legacy, raw} {
+				var name string
+				if err := connection.QueryRowContext(t.Context(), "SHOW application_name").Scan(&name); err != nil || name != "qr-receipt-fixture" {
+					t.Fatalf("the DSN fallback application name was not preserved: %q, %v", name, err)
+				}
+			}
+		}
 	} else {
 		var err error
 		raw, err = sql.Open(dialect, dsn)
@@ -202,6 +215,15 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 			t.Fatalf("PostgreSQL authorized an incomplete receipt table: %v", err)
 		}
 		if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_pairing_attempts RENAME COLUMN retired_status TO status"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_pairing_attempts DROP CONSTRAINT qr_auth_pairing_attempts_pkey"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := devices.Identity(ctx); !errors.Is(err, qrauth.ErrPairingProof) {
+			t.Fatalf("PostgreSQL authorized a receipt table without unique attempts: %v", err)
+		}
+		if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_pairing_attempts ADD PRIMARY KEY (attempt_id)"); err != nil {
 			t.Fatal(err)
 		}
 	}
