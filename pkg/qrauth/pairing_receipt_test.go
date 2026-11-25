@@ -163,6 +163,23 @@ func TestPairingCommitFailureDiscardsSQLiteConnection(t *testing.T) {
 	if err := raw.QueryRowContext(ctx, "SELECT status FROM qr_auth_pairing_attempts WHERE attempt_id = $1", attempt.ID).Scan(&status); err != nil || status != "reserved" {
 		t.Fatalf("the pool returned an uncommitted receipt: status=%q, err=%v", status, err)
 	}
+	for _, statement := range []string{
+		"CREATE TABLE fixture_parent (id integer PRIMARY KEY)",
+		"CREATE TABLE fixture_child (id integer REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+		`CREATE TRIGGER reject_receipt_commit AFTER UPDATE ON qr_auth_pairing_attempts
+			WHEN NEW.status = 'committed' BEGIN INSERT INTO fixture_child VALUES (1); END`,
+	} {
+		if _, err := raw.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := devices.SavePairing(ctx, attempt, device); !errors.Is(err, dbutil.ErrTxnCommit) ||
+		!errors.Is(err, ErrPairingRolledBack) || errors.Is(err, ErrPairingCommitUncertain) {
+		t.Fatalf("expected definitive rejection by the deferred constraint: %v", err)
+	}
+	if err := devices.AbandonPairing(ctx, attempt); err != nil {
+		t.Fatalf("could not abandon the definitively rolled-back attempt: %v", err)
+	}
 }
 
 func TestPairingReceiptFailureRollsBackSDKCredential(t *testing.T) {

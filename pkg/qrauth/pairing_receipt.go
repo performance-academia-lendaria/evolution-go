@@ -7,8 +7,11 @@ import (
 	"database/sql/driver"
 	"encoding/hex"
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
@@ -128,10 +131,29 @@ func (s *DeviceStore) SavePairing(ctx context.Context, attempt PairingAttempt, d
 	case err == nil, errors.Is(err, ErrPairingProof), errors.Is(err, ErrPairingRolledBack):
 		return err
 	case errors.Is(err, dbutil.ErrTxnCommit):
+		if s.db.Dialect == dbutil.Postgres && postgresCommitRejected(err) {
+			return errors.Join(ErrPairingRolledBack, err)
+		}
 		return errors.Join(ErrPairingCommitUncertain, err)
 	default:
 		// DoTxn only sends COMMIT when the transaction body succeeds.
 		return errors.Join(ErrPairingRolledBack, err)
+	}
+}
+
+func postgresCommitRejected(err error) bool {
+	if errors.Is(err, pgx.ErrTxCommitRollback) {
+		return true
+	}
+	var rejection *pgconn.PgError
+	if !errors.As(err, &rejection) {
+		return false
+	}
+	switch rejection.Code {
+	case "40001", "40002", "40P01":
+		return true
+	default:
+		return strings.HasPrefix(rejection.Code, "23")
 	}
 }
 
@@ -261,11 +283,13 @@ func (s *DeviceStore) doPairingWriteTxn(ctx context.Context, work func(context.C
 		// this connection so database/sql cannot pool its uncommitted rows.
 		discard := rawConn.Raw(func(any) error { return driver.ErrBadConn })
 		var sqliteError *sqlite.Error
-		if errors.Is(discard, driver.ErrBadConn) && errors.As(err, &sqliteError) &&
-			sqliteError.Code()&0xff == sqlite3.SQLITE_BUSY {
-			// A busy SQLite COMMIT leaves the transaction open. With the
-			// connection discarded, that transaction cannot later commit.
-			return errors.Join(ErrPairingRolledBack, err)
+		if errors.Is(discard, driver.ErrBadConn) && errors.As(err, &sqliteError) {
+			switch sqliteError.Code() & 0xff {
+			case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_CONSTRAINT:
+				// These rejections leave the transaction open. Once the
+				// connection is discarded it cannot later commit.
+				return errors.Join(ErrPairingRolledBack, err)
+			}
 		}
 	}
 	return err
@@ -303,7 +327,18 @@ func (s *DeviceStore) RecoverPromotedDevice(ctx context.Context, identity Identi
 
 func (s *DeviceStore) recoverCredential(ctx context.Context, attempt PairingAttempt, requireReceipt bool) (*store.Device, error) {
 	var device *store.Device
-	err := s.db.DoTxn(ctx, nil, func(txCtx context.Context) error {
+	var options *dbutil.TxnOptions
+	if s.db.Dialect == dbutil.Postgres {
+		options = &dbutil.TxnOptions{Isolation: sql.LevelReadCommitted}
+	}
+	err := s.db.DoTxn(ctx, options, func(txCtx context.Context) error {
+		if requireReceipt && s.db.Dialect == dbutil.Postgres {
+			// An uncertain COMMIT can still be in progress. Read the
+			// receipt only after that writer releases the companion lock.
+			if err := s.lockPairingJID(txCtx, attempt.JID); err != nil {
+				return err
+			}
+		}
 		if err := s.verifyIdentity(txCtx, attempt.Identity); err != nil {
 			return err
 		}

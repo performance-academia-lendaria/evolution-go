@@ -67,6 +67,15 @@ func checkQRAuthStore(db *gorm.DB, storeID, generation *uuid.UUID) error {
 	var binding instance_model.QRAuthStoreBinding
 	err := db.Clauses(clause.Locking{Strength: "SHARE"}).
 		Where("store_id = ? AND generation = ? AND status = 'active' AND verified_at IS NOT NULL", *storeID, *generation).
+		Where(`EXISTS (
+			SELECT 1 FROM pg_catalog.pg_class AS instance_table
+			JOIN pg_catalog.pg_class AS binding_table ON binding_table.relnamespace = instance_table.relnamespace
+			WHERE instance_table.oid = pg_catalog.to_regclass('instances')
+			AND binding_table.oid = pg_catalog.to_regclass('qr_auth_store_bindings')
+			AND (SELECT count(*) FROM pg_catalog.pg_attribute
+				WHERE attrelid = instance_table.oid AND attnum > 0 AND NOT attisdropped
+				AND attname IN ('qr_auth_store_id', 'qr_auth_generation', 'qr_credential_fingerprint')) = 3
+		)`).
 		Take(&binding).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrQRPairingCredentialUncertain

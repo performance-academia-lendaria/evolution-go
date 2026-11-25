@@ -98,7 +98,8 @@ func openReceiptFixtureStore(t *testing.T, dialect, dir, schema string, initiali
 		}
 		target, err := pgx.ParseConfig(source)
 		checkReceiptTestTarget(t, target, err, "evolution_qr_auth_test")
-		values := url.Values{"sslmode": {"disable"}, "search_path": {pgx.Identifier{schema}.Sanitize()}}
+		values := url.Values{"sslmode": {"disable"}, "search_path": {pgx.Identifier{schema}.Sanitize()},
+			"default_transaction_isolation": {"repeatable read"}}
 		address := url.URL{Scheme: "postgresql", Host: fmt.Sprintf("127.0.0.1:%d", target.Port),
 			User: url.UserPassword(target.User, target.Password), Path: "/evolution_qr_auth_test", RawQuery: values.Encode()}
 		connector, err := qrauth.ReceiptPostgresConnector(address.String())
@@ -249,7 +250,9 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if unpromoted, err := repo.GetInstanceByID(id); err != nil || unpromoted.Connected || unpromoted.PendingPairingCheckpoint == nil {
 		t.Fatalf("the confirmation changed the pending instance without auth proof: %v", err)
 	}
-	if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_pairing_attempts SET status = 'committed' WHERE attempt_id = $1", proof.ID); err != nil {
+	if driver == "postgres" {
+		checkReceiptWaitsForPostgresWriter(t, ctx, raw, devices, *proof)
+	} else if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_pairing_attempts SET status = 'committed' WHERE attempt_id = $1", proof.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := session.persistQRPairing(jid); err != nil {
@@ -455,6 +458,39 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 			t.Log("recovered the exact SDK credential after the PostgreSQL driver lost the successful COMMIT response")
 		}
 	})
+}
+
+func checkReceiptWaitsForPostgresWriter(t *testing.T, ctx context.Context, raw *sql.DB, devices *qrauth.DeviceStore, proof qrauth.PairingAttempt) {
+	t.Helper()
+	writer, err := raw.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 1852031))", proof.JID.String()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.ExecContext(ctx, "UPDATE qr_auth_pairing_attempts SET status = 'committed' WHERE attempt_id = $1", proof.ID); err != nil {
+		t.Fatal(err)
+	}
+	outcome := make(chan error, 1)
+	recoveryCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	go func() {
+		_, err := devices.RecoverPairing(recoveryCtx, proof)
+		outcome <- err
+	}()
+	select {
+	case err := <-outcome:
+		t.Fatalf("recovery returned before the companion writer finished: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-outcome; err != nil {
+		t.Fatalf("recovery did not see the writer's committed receipt: %v", err)
+	}
 }
 
 func checkAbandonedReceipt(t *testing.T, ctx context.Context, raw *sql.DB, repo instance_repository.InstanceRepository, id string, attemptID uuid.UUID) {

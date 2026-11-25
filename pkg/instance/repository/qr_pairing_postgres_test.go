@@ -8,11 +8,64 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"gorm.io/gorm"
 )
 
 func credentialSaved(context.Context, instance_model.QRPairingCheckpoint) (bool, error) {
 	return true, nil
+}
+
+func TestQRReceiptRequiresProofColumnsAndBindingInTheInstanceSchema(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	ctx := t.Context()
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var primary string
+		if err := tx.Raw("SELECT current_schema()").Scan(&primary).Error; err != nil {
+			return err
+		}
+		primary = pgx.Identifier{primary}.Sanitize()
+		fallback := pgx.Identifier{"qr_binding_" + uuid.NewString()[:8]}.Sanitize()
+		if err := tx.Exec("CREATE SCHEMA " + fallback).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("SET LOCAL search_path TO " + fallback).Error; err != nil {
+			return err
+		}
+		if err := tx.AutoMigrate(&instance_model.QRAuthStoreBinding{}); err != nil {
+			return err
+		}
+		verified := time.Now().UTC()
+		binding := instance_model.QRAuthStoreBinding{
+			StoreID: uuid.New(), Generation: uuid.New(), Status: "active", VerifiedAt: &verified,
+		}
+		if err := tx.Create(&binding).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("SET LOCAL search_path TO " + primary + ", " + fallback).Error; err != nil {
+			return err
+		}
+		repo := NewInstanceRepository(tx)
+		if err := repo.CheckQRAuthStore(ctx, binding.StoreID, binding.Generation); !errors.Is(err, ErrQRPairingCredentialUncertain) {
+			t.Errorf("authorization fell back to another schema: %v", err)
+		}
+		if err := tx.Exec("ALTER TABLE " + fallback + ".qr_auth_store_bindings SET SCHEMA " + primary).Error; err != nil {
+			return err
+		}
+		if err := repo.CheckQRAuthStore(ctx, binding.StoreID, binding.Generation); !errors.Is(err, ErrQRPairingCredentialUncertain) {
+			t.Errorf("authorization accepted a schema without promoted proof columns: %v", err)
+		}
+		if err := tx.AutoMigrate(&instance_model.QRInstanceState{}); err != nil {
+			return err
+		}
+		if err := repo.CheckQRAuthStore(ctx, binding.StoreID, binding.Generation); err != nil {
+			t.Errorf("authorization rejected the complete instance schema: %v", err)
+		}
+		return tx.Exec("DROP SCHEMA " + fallback).Error
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
