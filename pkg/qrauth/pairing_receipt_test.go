@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/proto/waAdv"
@@ -23,12 +22,8 @@ import (
 func TestReceiptPostgresConfigPreservesDefaultsAndRedactsErrors(t *testing.T) {
 	t.Setenv("PGHOST", "")
 	t.Setenv("PGSSLMODE", "")
-	for _, dsn := range []string{"postgresql:///fixture", "dbname=fixture"} {
-		settings, err := withLegacyPostgresDefaults(dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		config, err := pgx.ParseConfig(settings)
+	for _, dsn := range []string{"postgresql:///fixture", "dbname=fixture", "postgresql:///fixture?sslmode=", "dbname=fixture sslmode=''"} {
+		config, err := receiptPostgresConfig(dsn)
 		if err != nil || config.Host != "localhost" || config.TLSConfig == nil {
 			t.Fatalf("receipt connector lost the legacy host or TLS default: %v", err)
 		}
@@ -38,11 +33,7 @@ func TestReceiptPostgresConfigPreservesDefaultsAndRedactsErrors(t *testing.T) {
 			}
 		}
 	}
-	settings, err := withLegacyPostgresDefaults("host=127.0.0.1 sslmode=disable")
-	if err != nil {
-		t.Fatal(err)
-	}
-	config, err := pgx.ParseConfig(settings)
+	config, err := receiptPostgresConfig("host=127.0.0.1 sslmode=disable")
 	if err != nil || config.Host != "127.0.0.1" || config.TLSConfig != nil {
 		t.Fatalf("receipt connector overrode an explicit setting: %v", err)
 	}
@@ -152,6 +143,15 @@ func TestReceiptIdentityRequiresCompleteSQLiteSchema(t *testing.T) {
 	}
 	if found, err := devices.Identity(ctx); err != nil || found != identity {
 		t.Fatalf("complete auth schema was not authorized: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, "ALTER TABLE whatsmeow_device RENAME TO old_sdk_device"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devices.Identity(ctx); !errors.Is(err, ErrPairingProof) {
+		t.Fatalf("auth identity accepted a missing SDK device table: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, "ALTER TABLE old_sdk_device RENAME TO whatsmeow_device"); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_pairing_attempts RENAME TO old_pairing_attempts"); err != nil {
 		t.Fatal(err)

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -21,6 +23,14 @@ var errReceiptPostgresConfig = errors.New("invalid PostgreSQL authentication sto
 
 // ReceiptPostgresConnector uses the caller's context during transaction start.
 func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
+	config, err := receiptPostgresConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return stdlib.GetConnector(*config), nil
+}
+
+func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 	dsn, err := withLegacyPostgresDefaults(dsn)
 	if err != nil {
 		return nil, err
@@ -29,6 +39,21 @@ func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
 	if err != nil {
 		// pgx may include the supplied URL, including a query-string password.
 		return nil, errReceiptPostgresConfig
+	}
+	// lib/pq accepts required TLS and explicit plaintext, but its TLS
+	// modes never fall back to a plaintext TCP connection.
+	hasTLS := config.TLSConfig != nil || slices.ContainsFunc(config.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {
+		return fallback.TLSConfig != nil
+	})
+	if hasTLS {
+		network, _ := pgconn.NetworkAddress(config.Host, config.Port)
+		if config.TLSConfig == nil && network == "tcp" {
+			return nil, errReceiptPostgresConfig
+		}
+		config.Fallbacks = slices.DeleteFunc(config.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {
+			network, _ := pgconn.NetworkAddress(fallback.Host, fallback.Port)
+			return network == "tcp" && fallback.TLSConfig == nil
+		})
 	}
 	if fallback, ok := config.RuntimeParams["fallback_application_name"]; ok {
 		if _, explicit := config.RuntimeParams["application_name"]; !explicit {
@@ -42,7 +67,7 @@ func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
 	// Keep parameter types discovered by the server without pinning named
 	// prepared statements to a physical PostgreSQL connection.
 	config.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
-	return stdlib.GetConnector(*config), nil
+	return config, nil
 }
 
 func withLegacyPostgresDefaults(dsn string) (string, error) {
