@@ -173,6 +173,49 @@ func TestLogoutRebuildsThePayloadWhenMetadataArrivesBeforeSend(t *testing.T) {
 	}
 }
 
+func TestLogoutSavesAcceptedDestinationsBeforeRetryingMetadata(t *testing.T) {
+	known := true
+	reads, saves := 0, 0
+	first, second := 0, 0
+	job := &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}"}
+	repo := logoutRetryRepository{
+		instance: &instance_model.Instance{Events: "CONNECTION", RabbitmqEnable: "enabled", NatsEnable: "enabled"},
+		metadata: func() *bool {
+			reads++
+			if reads <= 2 {
+				return nil
+			}
+			return &known
+		},
+		save: func(progress string) error {
+			saves++
+			if saves == 1 {
+				return errors.New("temporary progress write failure")
+			}
+			job.NotificationConfirmedDestinations = progress
+			return nil
+		},
+		complete: func() {},
+	}
+	worker := &whatsmeowService{
+		instanceRepository: repo, config: &config.Config{},
+		rabbitmqProducer: logoutFixtureBroker{publish: func(context.Context, string, string) error {
+			first++
+			return nil
+		}},
+		natsProducer: logoutFixtureBroker{publish: func(context.Context, string, string) error {
+			second++
+			return nil
+		}},
+	}
+	if err := worker.deliverQRLogout(t.Context(), job); !errors.Is(err, errQRLogoutMetadataChanged) || first != 1 || second != 0 || saves != 2 {
+		t.Fatalf("accepted delivery was not persisted before retry: first=%d second=%d saves=%d err=%v", first, second, saves, err)
+	}
+	if err := worker.deliverQRLogout(t.Context(), job); err != nil || first != 1 || second != 1 {
+		t.Fatalf("retry did not resume with the remaining destination: first=%d second=%d err=%v", first, second, err)
+	}
+}
+
 func (timeoutLogoutWebhook) HistoryDestinations(local string) []string {
 	return []string{"https://global.fixture.invalid", local}
 }

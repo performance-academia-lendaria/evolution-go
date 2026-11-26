@@ -195,11 +195,14 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		})
 		stop()
 		cancel()
-		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) || errors.Is(err, errQRLogoutMetadataChanged) {
+		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 			return err
 		}
 		if err != nil {
 			deliveryErr = errors.Join(deliveryErr, err)
+			if errors.Is(err, errQRLogoutMetadataChanged) {
+				break
+			}
 			continue
 		}
 
