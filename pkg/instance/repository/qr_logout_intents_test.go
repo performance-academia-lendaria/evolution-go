@@ -248,3 +248,28 @@ func TestQRLogoutIntentSkipsAnItemThatCannotBePostponed(t *testing.T) {
 		t.Fatalf("the worker did not skip the intent with a failed retry write: %v", err)
 	}
 }
+
+func TestQRLogoutIntentRejectsUnloggedStorage(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	if err := db.Exec("ALTER TABLE qr_logout_intents SET UNLOGGED").Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("ALTER TABLE qr_logout_intents SET LOGGED").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+
+	if err := checkQRLogoutIntents(db); !errors.Is(err, ErrQRLogoutIntentSchema) {
+		t.Errorf("cutover accepted storage without crash durability: %v", err)
+	}
+	if err := db.Exec(logoutIntentSchema).Error; err == nil {
+		t.Error("the migration accepted a pre-existing unlogged table")
+	}
+	if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err == nil {
+		t.Fatalf("revocation acknowledged an intent in storage without crash durability: %v", err)
+	}
+}

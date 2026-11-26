@@ -6,6 +6,13 @@ BEGIN
     IF to_regclass(format('%I.qr_history_revocations', target_schema)) IS NULL THEN
         RAISE EXCEPTION 'initialize the QR revocation queue in % before creating logout intents', target_schema;
     END IF;
+    IF EXISTS (
+        SELECT FROM pg_catalog.pg_class
+        WHERE oid = to_regclass(format('%I.qr_logout_intents', target_schema))
+          AND (relkind <> 'r' OR relpersistence <> 'p')
+    ) THEN
+        RAISE EXCEPTION 'QR logout intents in % must use a permanent logged table', target_schema;
+    END IF;
     PERFORM set_config('search_path', quote_ident(target_schema), true);
 
     CREATE TABLE IF NOT EXISTS qr_logout_intents (

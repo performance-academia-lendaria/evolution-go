@@ -22,7 +22,7 @@ func qrLogoutIntentTable(db *gorm.DB) (bool, error) {
 	err := db.Raw(`SELECT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_class AS intent
 		JOIN pg_catalog.pg_class AS revocation ON revocation.relnamespace = intent.relnamespace
-		WHERE intent.oid = pg_catalog.to_regclass('qr_logout_intents') AND intent.relkind = 'r'
+		WHERE intent.oid = pg_catalog.to_regclass('qr_logout_intents') AND intent.relkind = 'r' AND intent.relpersistence = 'p'
 		AND revocation.oid = pg_catalog.to_regclass('qr_history_revocations'))`).Scan(&present).Error
 	return present, err
 }
