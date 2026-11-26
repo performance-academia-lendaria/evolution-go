@@ -1063,6 +1063,42 @@ func TestQRLogoutIntentExistingProofSchedulesWhileTableLocked(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentReplayPreservesMetadataSavedDuringTableLock(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	repo := NewInstanceRepository(db)
+	unknown := proof
+	unknown.OnConnect = nil
+	rejectQRLogoutIntentSchedule(t, db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), unknown, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DROP TRIGGER reject_test_intent_schedule ON qr_history_revocations").Error; err != nil {
+		t.Fatal(err)
+	}
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	original := false
+	earliest := proof
+	earliest.OnConnect = &original
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), earliest, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || *notice.OnConnect {
+		t.Fatalf("a later replay replaced the metadata persisted during the lock: %v", err)
+	}
+}
+
 func TestQRLogoutIntentDirectRetryAllowsSlowScheduling(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
@@ -1269,6 +1305,10 @@ func TestQRLogoutIntentResumesAfterABoundedScan(t *testing.T) {
 	}
 	if err := db.Exec(`UPDATE qr_logout_intents SET retry_at = statement_timestamp() - interval '1 minute'
 		WHERE instance_id IN ?`, blocked).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE qr_logout_intents SET created_at = statement_timestamp() - interval '2 minutes'
+		WHERE client_name = ?`, owner).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("DROP TRIGGER reject_test_intent_schedule ON qr_history_revocations").Error; err != nil {

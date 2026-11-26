@@ -120,13 +120,17 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 	if proof.OnConnect != nil {
 		saved = saved.Where("on_connect IS NOT NULL")
 	}
+	// A direct fallback may have recorded the first known value while the
+	// intent was locked. Read it without waiting for the delivery row lock.
+	priorMetadata := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
+		Where("client_name = ?", proof.ClientName).Select("(to_jsonb(qr_history_revocations)->>'on_connect')::boolean")
 	var state struct {
 		Current  bool
 		Retained bool
 	}
 	err = tx.Raw(`WITH written AS (
 		INSERT INTO qr_logout_intents (`+qrLogoutIntentColumns+`, created_at, retry_at)
-		SELECT ?, ?, ?, ?, ?, ?, ?, statement_timestamp(), statement_timestamp() WHERE EXISTS (?)
+		SELECT ?, ?, ?, ?, ?, ?, COALESCE((?), ?), statement_timestamp(), statement_timestamp() WHERE EXISTS (?)
 		ON CONFLICT (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)
 		DO UPDATE SET on_connect = excluded.on_connect
 		WHERE qr_logout_intents.client_name = excluded.client_name AND qr_logout_intents.on_connect IS NULL
@@ -136,7 +140,7 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 		SELECT FROM written WHERE client_name = ? AND isfinite(created_at) AND isfinite(retry_at)
 			AND (NOT ? OR on_connect IS NOT NULL)
 	) OR EXISTS (?)) AS retained`, proof.InstanceID, proof.AuthStoreID, proof.AuthGeneration, proof.JID,
-		proof.CredentialFingerprint, proof.ClientName, proof.OnConnect, assignment().Where("connected = false"),
+		proof.CredentialFingerprint, proof.ClientName, priorMetadata, proof.OnConnect, assignment().Where("connected = false"),
 		assignment(), proof.ClientName, proof.OnConnect != nil, saved).Scan(&state).Error
 	if err == nil && state.Current && !state.Retained {
 		return false, errors.New("QR logout intent was not persisted")
@@ -334,6 +338,9 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		if intent.Retrying {
 			// Age also allows a longer handoff when a prior backoff could not be saved.
 			statementLimit, deadlineDivisor, commitReserve = qrLogoutRelayRetryStatementLimit, 1, time.Second
+			if deadline, bounded := tx.Statement.Context.Deadline(); bounded {
+				commitReserve = min(commitReserve, max(0, time.Until(deadline)/4))
+			}
 		}
 		scheduleErr = withQRLogoutSavepoint(tx, statementLimit, deadlineDivisor, commitReserve, func(schedule *gorm.DB) error {
 			if hasAssignment {
