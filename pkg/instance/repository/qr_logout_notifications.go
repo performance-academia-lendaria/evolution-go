@@ -238,6 +238,15 @@ func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *in
 	})
 }
 
+func (i *instanceRepository) WithQRLogoutRoute(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance) error) error {
+	return i.withQRLogoutNotification(ctx, job, func(_ *gorm.DB, current *instance_model.Instance) error {
+		if current == nil {
+			return ErrQRLogoutAssignmentChanged
+		}
+		return use(current)
+	})
+}
+
 func (i *instanceRepository) withQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*gorm.DB, *instance_model.Instance, *bool) error) error {
 	return i.withQRLogoutNotification(ctx, job, func(tx *gorm.DB, current *instance_model.Instance) error {
 		if current == nil {

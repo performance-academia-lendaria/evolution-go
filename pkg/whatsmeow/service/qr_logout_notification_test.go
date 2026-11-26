@@ -138,6 +138,13 @@ func (r logoutRetryRepository) WithQRLogoutAssignment(ctx context.Context, job *
 	return use(r.instance, job.OnConnect)
 }
 
+func (r logoutRetryRepository) WithQRLogoutRoute(ctx context.Context, _ *instance_model.QRLogoutNotification, use func(*instance_model.Instance) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return use(r.instance)
+}
+
 func (r logoutRetryRepository) SaveQRLogoutProgress(_ context.Context, _ *instance_model.QRLogoutNotification, progress string) error {
 	if r.save == nil {
 		return nil
@@ -160,7 +167,7 @@ func (r logoutRetryRepository) PinQRLogoutWebhookPayload(_ context.Context, job 
 }
 
 func (r logoutRetryRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
-	if err := r.WithQRLogoutAssignment(ctx, job, func(instance *instance_model.Instance, _ *bool) error { return check(instance) }); err != nil {
+	if err := r.WithQRLogoutRoute(ctx, job, check); err != nil {
 		return err
 	}
 	r.complete()
@@ -293,6 +300,7 @@ func TestLogoutWebhookRetriesReusePersistedBody(t *testing.T) {
 				instance: &instance_model.Instance{Events: "CONNECTION", Webhook: "https://example.invalid/logout"},
 				metadata: func() *bool {
 					if firstKey != "" {
+						t.Error("retry with a pinned body consulted intent metadata")
 						return &known
 					}
 					return nil
@@ -331,6 +339,7 @@ func TestLogoutWebhookRetriesReusePersistedBody(t *testing.T) {
 				t.Fatal(err)
 			}
 			repo.job.WebhookPayloads = string(saved)
+			repo.instance.Webhook = "https://example.invalid:443/logout"
 			if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
 				t.Fatalf("next claim: %v", err)
 			}
@@ -408,8 +417,8 @@ func TestLogoutRebuildsThePayloadWhenMetadataArrivesBeforeSend(t *testing.T) {
 			return nil
 		}},
 	}
-	if err := worker.deliverQRLogout(t.Context(), job); err != nil || delivered != 1 || reads != 4 {
-		t.Fatalf("the corrected payload was not dispatched: %v", err)
+	if err := worker.deliverQRLogout(t.Context(), job); err != nil || delivered != 1 || reads != 3 {
+		t.Fatalf("the corrected payload was not dispatched: delivered=%d, metadata reads=%d, err=%v", delivered, reads, err)
 	}
 }
 
