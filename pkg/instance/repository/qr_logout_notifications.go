@@ -95,27 +95,23 @@ func tryScheduleNewQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHist
 	})
 }
 
-func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, mayHaveIntent bool) error {
+func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
 	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
 		completed, err := lockQRLogoutNotificationProof(schedule, proof)
 		if err != nil || completed {
 			return err
 		}
-		var metadataPending bool
-		var savedIntentOnConnect *bool
-		if mayHaveIntent {
-			intent := proof
-			intent.OnConnect = nil
-			metadataPending, err = tryRestoreQRLogoutIntentMetadata(schedule, &intent)
-			if err != nil {
-				return err
-			}
-			savedIntentOnConnect = intent.OnConnect
-			if savedIntentOnConnect != nil {
-				proof.OnConnect = savedIntentOnConnect
-			}
+		// A replay may have recorded an intent after the proof transaction committed.
+		intent := proof
+		intent.OnConnect = nil
+		metadataPending, err := tryRestoreQRLogoutIntentMetadata(schedule, &intent)
+		if err != nil {
+			return err
 		}
-		if err := scheduleQRLogoutNotification(schedule, proof, savedIntentOnConnect, metadataPending); err != nil {
+		if intent.OnConnect != nil {
+			proof.OnConnect = intent.OnConnect
+		}
+		if err := scheduleQRLogoutNotification(schedule, proof, intent.OnConnect, metadataPending); err != nil {
 			return err
 		}
 		return verifyQRLogoutNotification(schedule, proof)

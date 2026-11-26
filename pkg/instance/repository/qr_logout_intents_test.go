@@ -1148,6 +1148,63 @@ func TestQRLogoutIntentDirectRetryAllowsSlowScheduling(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentDirectRetryReadsIntentCommittedAfterProof(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION reject_test_combined_logout_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'fixture rejects the combined insert'; END $$;
+		CREATE TRIGGER reject_test_combined_logout_insert BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_test_combined_logout_insert()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER reject_test_combined_logout_insert ON qr_history_revocations; DROP FUNCTION reject_test_combined_logout_insert()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	if err := db.Callback().Raw().Before("gorm:raw").Register("test:commit_intervening_intent", func(tx *gorm.DB) {
+		if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT pg_advisory_xact_lock(") {
+			return
+		}
+		attempts++
+		if attempts != 2 {
+			return
+		}
+		if err := lock.Commit().Error; err != nil {
+			tx.AddError(err)
+			return
+		}
+		earlier := false
+		intent := proof
+		intent.OnConnect = &earlier
+		err := db.Transaction(func(writer *gorm.DB) error {
+			_, err := recordQRLogoutIntent(writer, intent)
+			return err
+		})
+		if err != nil {
+			tx.AddError(err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || *notice.OnConnect {
+		t.Fatalf("direct scheduling ignored the intent committed after the proof: %v", err)
+	}
+}
+
 func TestQRLogoutIntentSlowCaptureLeavesTimeForTheProof(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())

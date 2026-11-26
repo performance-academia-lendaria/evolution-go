@@ -170,7 +170,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	// The intent store could not accept the notice. Direct scheduling in a
 	// separate transaction preserves the proof even if that attempt also fails.
 	err = i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
-		return tryScheduleQRLogoutNotification(tx, job, existing)
+		return tryScheduleQRLogoutNotification(tx, job)
 	})
 	if err == nil {
 		return updated, nil
