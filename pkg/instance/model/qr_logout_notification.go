@@ -6,8 +6,7 @@ import "github.com/google/uuid"
 type QRLogoutNotification struct {
 	QRHistoryRevocation
 	IntentMetadataPending             bool
-	UseDestinationWebhookKeys         bool
-	WebhookPayloads                   string
+	WebhookPayload                    string
 	NotificationClaimID               uuid.UUID
 	NotificationConfirmedDestinations string
 }

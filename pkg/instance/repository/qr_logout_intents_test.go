@@ -370,8 +370,11 @@ func TestQRLogoutIntentLookupFailureDoesNotBlockOtherClaims(t *testing.T) {
 		return errors.New("the notice was authorized with unresolved metadata")
 	})
 	stop()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("the test did not block the metadata read: %v", err)
+	if !errors.Is(err, ErrQRLogoutMetadataBusy) {
+		t.Fatalf("the metadata lookup did not report the table lock: %v", err)
+	}
+	if err := repo.RetryQRLogoutNotification(ctx, first); err != nil {
+		t.Fatal(err)
 	}
 	next, err := repo.ClaimQRLogoutNotification(ctx, owner, time.Minute)
 	if err != nil || next == nil || next.InstanceID != known.InstanceID {
@@ -1047,7 +1050,7 @@ func TestQRLogoutIntentExistingProofSchedulesWhileTableLocked(t *testing.T) {
 		t.Fatalf("the existing proof could not schedule while the intent table was locked: %v", err)
 	}
 	notice, err := repo.ClaimQRLogoutNotification(ctx, proof.ClientName, time.Minute)
-	if err != nil || notice == nil || !notice.IntentMetadataPending || !notice.UseDestinationWebhookKeys || notice.NotificationConfirmedDestinations != "{}" {
+	if err != nil || notice == nil || !notice.IntentMetadataPending || notice.NotificationConfirmedDestinations != "{}" {
 		t.Fatalf("the direct notice was not persisted: %v", err)
 	}
 	if err := repo.SaveQRLogoutProgress(ctx, notice, `{"synthetic_destination":true}`); err != nil {
@@ -1087,7 +1090,7 @@ func TestQRLogoutIntentClaimsLegacyJSONNull(t *testing.T) {
 		t.Fatal(err)
 	}
 	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
-	if err != nil || notice == nil || notice.UseDestinationWebhookKeys || notice.NotificationConfirmedDestinations != "{}" {
+	if err != nil || notice == nil || notice.NotificationConfirmedDestinations != "{}" {
 		t.Fatalf("legacy JSON null blocked the notice: %v", err)
 	}
 }
@@ -1161,11 +1164,8 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	}
 	pinContext, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, notice, "key", body, validate); err != nil || !created || saved != body {
+	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, notice, body, validate); err != nil || !created || saved != body {
 		t.Fatalf("pin: %v", err)
-	}
-	if err := repo.SaveQRLogoutWebhookAlias(t.Context(), notice, "redirect:fixture", "key"); err != nil {
-		t.Fatal(err)
 	}
 	if err := repo.SaveQRLogoutProgress(t.Context(), notice, `{"one":true}`); err != nil {
 		t.Fatal(err)
@@ -1187,20 +1187,19 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	if err != nil || reclaimed == nil || reclaimed.NotificationConfirmedDestinations != `{"one": true}` {
 		t.Fatalf("reclaim: %v", err)
 	}
-	var payloads map[string]string
-	if err := json.Unmarshal([]byte(reclaimed.WebhookPayloads), &payloads); err != nil || payloads["key"] != body || payloads["redirect:fixture"] != "key" {
-		t.Fatalf("saved body did not survive reclaim: %v", err)
+	if reclaimed.WebhookPayload != body {
+		t.Fatal("saved body did not survive reclaim")
 	}
-	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "key", "{}", validate); err != nil || created || saved != body {
+	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "{}", validate); err != nil || created || saved != body {
 		t.Fatalf("retry replaced the pinned body: %v", err)
 	}
-	if err := repo.DiscardUnsentQRLogoutWebhookPayload(pinContext, reclaimed, "key", "wrong body"); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repo.DiscardUnsentQRLogoutWebhookPayload(pinContext, reclaimed, "wrong body"); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("a mismatched body discarded the snapshot: %v", err)
 	}
-	if err := repo.DiscardUnsentQRLogoutWebhookPayload(pinContext, reclaimed, "key", body); err != nil {
+	if err := repo.DiscardUnsentQRLogoutWebhookPayload(pinContext, reclaimed, body); err != nil {
 		t.Fatalf("could not discard the known-unsent snapshot: %v", err)
 	}
-	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "key", "{}", validate); err != nil || !created || saved != "{}" {
+	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "{}", validate); err != nil || !created || saved != "{}" {
 		t.Fatalf("discard did not allow a fresh snapshot: %v", err)
 	}
 }

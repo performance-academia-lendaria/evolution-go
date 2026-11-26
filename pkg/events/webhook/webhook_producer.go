@@ -74,7 +74,7 @@ func (p *webhookProducer) DeliverLogout(ctx context.Context, payload []byte, end
 	})
 }
 
-func (p *webhookProducer) DeliverLogoutWithRequestFence(ctx context.Context, payload []byte, endpoint, key string, authorize func(bool, func() error) error, redirects ...func(string) error) error {
+func (p *webhookProducer) DeliverLogoutWithRequestFence(ctx context.Context, payload []byte, endpoint, key string, authorize func(bool, func() error) error) error {
 	var requestReady atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
@@ -91,27 +91,24 @@ func (p *webhookProducer) DeliverLogoutWithRequestFence(ctx context.Context, pay
 		return authorize(requestReady.Load(), send)
 	})
 	defer transport.CloseIdleConnections()
-	return deliverConfirmedWebhook(ctx, payload, endpoint, key, transport, true, redirects...)
+	return deliverConfirmedWebhook(ctx, payload, endpoint, key, transport, true)
 }
 
-func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper, allowHTTPSUpgrade bool, redirects ...func(string) error) error {
+func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper, allowHTTPSUpgrade bool) error {
 	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || req.Method != http.MethodPost || req.Response == nil ||
 			(req.Response.StatusCode != http.StatusTemporaryRedirect && req.Response.StatusCode != http.StatusPermanentRedirect) {
 			return http.ErrUseLastResponse
 		}
 		previous := via[len(via)-1].URL
-		sameOrigin := req.URL.Scheme == previous.Scheme && strings.EqualFold(req.URL.Hostname(), previous.Hostname()) &&
-			effectivePort(req.URL) == effectivePort(previous)
-		if !sameOrigin && !(allowHTTPSUpgrade && sameHostHTTPSUpgrade(previous, req.URL)) {
-			return http.ErrUseLastResponse
+		if req.URL.Scheme == previous.Scheme && strings.EqualFold(req.URL.Hostname(), previous.Hostname()) &&
+			effectivePort(req.URL) == effectivePort(previous) {
+			return nil
 		}
-		for _, follow := range redirects {
-			if err := follow(req.URL.String()); err != nil {
-				return &webhookFenceError{cause: err}
-			}
+		if allowHTTPSUpgrade && sameHostHTTPSUpgrade(previous, req.URL) {
+			return nil
 		}
-		return nil
+		return http.ErrUseLastResponse
 	}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {

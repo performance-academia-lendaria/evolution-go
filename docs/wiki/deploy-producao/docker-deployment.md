@@ -469,8 +469,8 @@ WHERE client_name = :'client_name'
 Execute as consultas no `psql` com `-v client_name=VALOR`. Com ambas as filas
 zeradas, pare a versão atual, confirme as contagens novamente e inicie a versão
 anterior. Se restar trabalho, retome a versão atual para concluir a entrega.
-A versão anterior só conhece a fila de avisos agendados e usa o formato original
-de chave de idempotência.
+A versão anterior só lê a fila de avisos agendados e não reaproveita o corpo
+salvo para retentativas de webhook.
 
 ---
 
