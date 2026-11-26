@@ -136,7 +136,17 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			pending, notificationErr = tryRecordQRLogoutIntent(tx, job)
 		}
 		if !existing {
-			return retainQRHistoryRevocation(tx, job, notificationFields)
+			if notificationFields && notificationErr != nil {
+				// Without an intent, a fresh proof can still carry the scheduled
+				// notice in the same commit. Keep time for a proof-only fallback.
+				if err := tryScheduleNewQRLogoutNotification(tx, job); err == nil {
+					notificationErr = nil
+					return nil
+				} else {
+					notificationErr = errors.Join(notificationErr, err)
+				}
+			}
+			return insertQRHistoryRevocation(tx, job, notificationFields, false)
 		}
 		return nil
 	})
@@ -176,7 +186,7 @@ func qrHistoryRevocationExists(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 	return retained, err
 }
 
-func retainQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevocation, notificationFields bool) error {
+func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevocation, notificationFields, schedule bool) error {
 	values := map[string]any{
 		"instance_id": proof.InstanceID, "auth_store_id": proof.AuthStoreID, "auth_generation": proof.AuthGeneration,
 		"jid": proof.JID, "credential_fingerprint": proof.CredentialFingerprint, "client_name": proof.ClientName,
@@ -196,9 +206,17 @@ func retainQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		values["notification_claim_id"] = nil
 		values["notification_confirmed_destinations"] = nil
 	}
+	if schedule {
+		assignment := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
+		values["on_connect"] = proof.OnConnect
+		values["notification_due_at"] = gorm.Expr("CASE WHEN EXISTS (?) THEN statement_timestamp() END", assignment)
+	}
 	insert := tx.Table("qr_history_revocations").Clauses(clause.OnConflict{DoNothing: true}).Create(values)
 	if insert.Error != nil {
 		return insert.Error
+	}
+	if schedule {
+		return verifyQRLogoutNotification(tx, proof)
 	}
 	retained, err := qrHistoryRevocationExists(tx, proof)
 	if err != nil {

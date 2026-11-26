@@ -91,11 +91,14 @@ func rejectQRLogoutIntentSchedule(t *testing.T, db *gorm.DB) {
 		END $$;
 		CREATE TRIGGER reject_test_intent_schedule BEFORE UPDATE OF notification_due_at ON qr_history_revocations
 		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL AND NEW.notification_claim_id IS NOT DISTINCT FROM OLD.notification_claim_id)
-		EXECUTE FUNCTION reject_test_intent_schedule()`).Error; err != nil {
+		EXECUTE FUNCTION reject_test_intent_schedule();
+		CREATE TRIGGER reject_test_initial_schedule BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_test_intent_schedule()`).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := db.Exec("DROP TRIGGER IF EXISTS reject_test_intent_schedule ON qr_history_revocations; DROP FUNCTION reject_test_intent_schedule()").Error; err != nil {
+		if err := db.Exec(`DROP TRIGGER IF EXISTS reject_test_intent_schedule ON qr_history_revocations;
+			DROP TRIGGER reject_test_initial_schedule ON qr_history_revocations; DROP FUNCTION reject_test_intent_schedule()`).Error; err != nil {
 			t.Error(err)
 		}
 	})
@@ -999,6 +1002,37 @@ func TestQRLogoutIntentTableLockStillAllowsFreshDirectScheduling(t *testing.T) {
 	notice, err := repo.ClaimQRLogoutNotification(ctx, proof.ClientName, time.Minute)
 	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
 		t.Fatalf("the direct path did not keep the known metadata: %v", err)
+	}
+}
+
+func TestQRLogoutIntentDirectFallbackSurvivesInterruptionAfterProofCommit(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	if err := db.Callback().Raw().Before("gorm:raw").Register("test:stop_after_first_commit", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT pg_advisory_xact_lock(") {
+			attempts++
+			if attempts == 2 {
+				<-tx.Statement.Context.Done()
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err != nil {
+		t.Fatalf("the fallback depended on another transaction after recording the proof: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("the direct fallback did not commit a deliverable notice with the proof: %v", err)
 	}
 }
 
