@@ -137,6 +137,74 @@ func TestQRLogoutIntentFallsBackToAProofNoticeWhenBothWritesAreSuppressed(t *tes
 	}
 }
 
+func TestQRLogoutIntentPreservesProofWhenPendingNoticeIsRejected(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	if err := db.Exec(`ALTER TABLE qr_history_revocations ADD CONSTRAINT reject_test_pending_notice
+		CHECK (notification_pending_at IS NULL) NOT VALID`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("ALTER TABLE qr_history_revocations DROP CONSTRAINT reject_test_pending_notice").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	// The combined schedule rejects a notice without an intent, and the
+	// locked intent table cannot accept a write or satisfy that check.
+	block := db.Begin()
+	defer block.Rollback()
+	if err := block.Exec("LOCK TABLE qr_logout_intents IN SHARE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	if current, err := NewInstanceRepository(db).RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err == nil {
+		t.Fatalf("pending notice rejection prevented a proof-only commit: %v", err)
+	}
+	var retained int64
+	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("the rejected notice discarded its revocation proof: %v", err)
+	}
+}
+
+func TestQRLogoutNotificationSkipsPendingNoticeWhenLeaseIsSuppressed(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	owner := "intent-test-" + uuid.NewString()
+	pending := insertQRLogoutIntentFixture(t, db, owner)
+	pending.NotifyLogout = false
+	healthy := insertQRLogoutIntentFixture(t, db, owner)
+	repo := NewInstanceRepository(db)
+	for _, proof := range []instance_model.QRHistoryRevocation{pending, healthy} {
+		if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec(`UPDATE qr_history_revocations SET notification_pending_at = statement_timestamp() - interval '1 minute'
+		WHERE instance_id = ?`, pending.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION suppress_test_pending_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RETURN NULL; END $$;
+		CREATE TRIGGER suppress_test_pending_lease BEFORE UPDATE OF notification_due_at ON qr_history_revocations
+		FOR EACH ROW WHEN (OLD.notification_pending_at IS NOT NULL AND NEW.notification_due_at IS NOT NULL)
+		EXECUTE FUNCTION suppress_test_pending_lease()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER suppress_test_pending_lease ON qr_history_revocations; DROP FUNCTION suppress_test_pending_lease()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
+	if err != nil || notice == nil || notice.InstanceID != healthy.InstanceID {
+		t.Fatalf("the unleaseable notice blocked a healthy notice: %v", err)
+	}
+	var postponed bool
+	if err := db.Raw(`SELECT notification_pending_at > statement_timestamp() AND notification_claim_id IS NULL
+		FROM qr_history_revocations WHERE instance_id = ?`, pending.InstanceID).Scan(&postponed).Error; err != nil || !postponed {
+		t.Fatalf("the unleaseable notice was not deferred: %v", err)
+	}
+}
+
 func TestQRLogoutIntentSkipsLockedInstance(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	for name, lock := range map[string]string{
@@ -305,8 +373,12 @@ func TestQRLogoutIntentRejectsUnloggedStorage(t *testing.T) {
 	if err := db.Exec(logoutIntentSchema).Error; err == nil {
 		t.Error("the migration accepted a pre-existing unlogged table")
 	}
-	if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err == nil {
-		t.Fatalf("revocation acknowledged an intent in storage without crash durability: %v", err)
+	if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err != nil {
+		t.Fatalf("revocation did not use the durable proof when intent storage was unlogged: %v", err)
+	}
+	notice, err := NewInstanceRepository(db).ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("the notice was lost when the intent table was unlogged: %v", err)
 	}
 }
 
@@ -854,7 +926,7 @@ func TestQRLogoutIntentPreservesRevocationWhenFallbackStalls(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	repo := NewInstanceRepository(db)
-	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err == nil || ctx.Err() != nil {
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err != nil || ctx.Err() != nil {
 		t.Fatalf("the stalled fallback consumed the revocation transaction: %v", err)
 	}
 	instance, err := repo.GetInstanceByID(proof.InstanceID.String())
@@ -864,6 +936,10 @@ func TestQRLogoutIntentPreservesRevocationWhenFallbackStalls(t *testing.T) {
 	var saved int64
 	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&saved).Error; err != nil || saved != 1 {
 		t.Fatalf("the fallback timeout did not preserve the revocation proof: %v", err)
+	}
+	notice, err := NewInstanceRepository(db).ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil {
+		t.Fatalf("the fallback timeout did not preserve the pending notice: %v", err)
 	}
 }
 

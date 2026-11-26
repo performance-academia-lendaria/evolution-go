@@ -18,12 +18,12 @@ var ErrQRLogoutMetadataBusy = errors.New("QR logout metadata is temporarily lock
 
 func qrLogoutSchemaPresent(tx *gorm.DB) (bool, error) {
 	var present bool
-	err := tx.Raw(`SELECT count(*) = 7 FROM pg_catalog.pg_attribute
+	err := tx.Raw(`SELECT count(*) = 8 FROM pg_catalog.pg_attribute
 		WHERE attrelid = pg_catalog.to_regclass('qr_history_revocations')
 			AND attnum > 0 AND NOT attisdropped AND NOT attnotnull
 			AND (
 				(attname IN ('on_connect', 'notification_webhook_payload_finalized') AND atttypid = 'pg_catalog.bool'::pg_catalog.regtype)
-				OR (attname IN ('notification_due_at', 'notification_completed_at') AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
+				OR (attname IN ('notification_due_at', 'notification_pending_at', 'notification_completed_at') AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
 				OR (attname = 'notification_claim_id' AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
 				OR (attname = 'notification_confirmed_destinations' AND atttypid = 'pg_catalog.jsonb'::pg_catalog.regtype)
 				OR (attname = 'notification_webhook_payload' AND atttypid = 'pg_catalog.text'::pg_catalog.regtype)
@@ -48,11 +48,10 @@ const qrLogoutFallbackBudgetDivisor = 5
 const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 const qrLogoutProofWriteReserve = 8 * time.Second
 const qrLogoutIntentMetadataKey = "intent_metadata_pending"
-const qrLogoutPendingProofNoticeKey = "pending_proof_notice"
 const qrLogoutConfirmedDestinations = `COALESCE(NULLIF(notification_confirmed_destinations, 'null'::jsonb), '{}'::jsonb)`
 const qrLogoutProgressWithoutMarker = `CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
 	THEN notification_confirmed_destinations - ?::text ELSE ` + qrLogoutConfirmedDestinations + ` END`
-const qrLogoutResolvedOnConnect = `CASE WHEN jsonb_exists(notification_confirmed_destinations, ?)
+const qrLogoutResolvedOnConnect = `CASE WHEN notification_pending_at IS NOT NULL OR jsonb_exists(notification_confirmed_destinations, ?)
 	THEN COALESCE(?, on_connect) ELSE COALESCE(on_connect, ?) END`
 
 func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitReserve time.Duration, work func(*gorm.DB) error) error {
@@ -175,13 +174,14 @@ func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRev
 	updates := map[string]any{
 		"on_connect":                          gorm.Expr(qrLogoutResolvedOnConnect, qrLogoutIntentMetadataKey, savedIntentOnConnect, proof.OnConnect),
 		"notification_confirmed_destinations": gorm.Expr(qrLogoutProgressWithoutMarker, qrLogoutIntentMetadataKey),
+		"notification_pending_at":             nil,
 	}
 	if savedIntentOnConnect == nil {
 		updates["on_connect"] = gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect)
 	}
 	if metadataPending {
 		updates["on_connect"] = gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect)
-		updates["notification_confirmed_destinations"] = gorm.Expr(`CASE WHEN on_connect IS NULL THEN
+		updates["notification_confirmed_destinations"] = gorm.Expr(`CASE WHEN on_connect IS NULL OR notification_pending_at IS NOT NULL THEN
 			(CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
 				THEN notification_confirmed_destinations ELSE '{}'::jsonb END) || jsonb_build_object(?::text, true)
 			ELSE `+qrLogoutConfirmedDestinations+` END`, qrLogoutIntentMetadataKey)
@@ -204,27 +204,54 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 		if err != nil || !available {
 			return err
 		}
-		if err := tx.Table("qr_history_revocations").Select(`instance_id, auth_store_id, auth_generation, jid,
-			credential_fingerprint, client_name, on_connect,
-			CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
-				THEN notification_confirmed_destinations - ARRAY[?::text, ?::text]
-				ELSE `+qrLogoutConfirmedDestinations+` END AS notification_confirmed_destinations,
-			COALESCE(jsonb_exists(notification_confirmed_destinations, ?), false) AS intent_metadata_pending,
-			CASE WHEN notification_webhook_payload_finalized THEN notification_webhook_payload ELSE '' END AS webhook_payload`,
-			qrLogoutIntentMetadataKey, qrLogoutPendingProofNoticeKey, qrLogoutIntentMetadataKey).
-			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where(`client_name = ? AND notification_completed_at IS NULL AND (notification_due_at <= statement_timestamp() OR
-				(notification_due_at IS NULL AND jsonb_exists(notification_confirmed_destinations, 'pending_proof_notice')))`, owner).
-			Order("COALESCE(notification_due_at, confirmed_at), instance_id").Take(&job).Error; err != nil {
-			return err
+		var skipped [][]any
+		for range 8 {
+			query := tx.Table("qr_history_revocations").Select(`instance_id, auth_store_id, auth_generation, jid,
+				credential_fingerprint, client_name, on_connect,
+				`+qrLogoutProgressWithoutMarker+` AS notification_confirmed_destinations,
+				notification_pending_at IS NOT NULL OR COALESCE(jsonb_exists(notification_confirmed_destinations, ?), false) AS intent_metadata_pending,
+				CASE WHEN notification_webhook_payload_finalized THEN notification_webhook_payload ELSE '' END AS webhook_payload`,
+				qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey).
+				Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+				Where(`client_name = ? AND notification_completed_at IS NULL
+					AND (notification_due_at IS NOT NULL OR notification_pending_at IS NOT NULL)
+					AND COALESCE(notification_due_at, notification_pending_at) <= statement_timestamp()`, owner).
+				Order("COALESCE(notification_due_at, notification_pending_at), instance_id")
+			if len(skipped) != 0 {
+				query = query.Where("(instance_id, auth_store_id, auth_generation, jid, credential_fingerprint) NOT IN ?", skipped)
+			}
+			job = instance_model.QRLogoutNotification{}
+			switch err := query.Take(&job).Error; {
+			case errors.Is(err, gorm.ErrRecordNotFound):
+				return nil
+			case err != nil:
+				return err
+			}
+			token := uuid.New()
+			scope := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job.QRHistoryRevocation)
+			result := scope.Updates(map[string]any{
+				"notification_claim_id":   token,
+				"notification_due_at":     gorm.Expr("statement_timestamp() + ? * interval '1 millisecond'", lease.Milliseconds()),
+				"notification_pending_at": nil,
+				"notification_confirmed_destinations": gorm.Expr(`CASE WHEN notification_pending_at IS NOT NULL THEN
+					`+qrLogoutConfirmedDestinations+` || jsonb_build_object(?::text, true)
+					ELSE notification_confirmed_destinations END`, qrLogoutIntentMetadataKey),
+			})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 0 {
+				job.NotificationClaimID = token
+				return nil
+			}
+			if err := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job.QRHistoryRevocation).
+				Where("notification_due_at IS NULL AND notification_pending_at IS NOT NULL").
+				Update("notification_pending_at", gorm.Expr("statement_timestamp() + interval '1 second'")).Error; err != nil {
+				return err
+			}
+			skipped = append(skipped, []any{job.InstanceID, job.AuthStoreID, job.AuthGeneration, job.JID, job.CredentialFingerprint})
 		}
-		job.NotificationClaimID = uuid.New()
-		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job.QRHistoryRevocation).
-			Updates(map[string]any{
-				"notification_claim_id":               job.NotificationClaimID,
-				"notification_due_at":                 gorm.Expr("statement_timestamp() + ? * interval '1 millisecond'", lease.Milliseconds()),
-				"notification_confirmed_destinations": gorm.Expr(qrLogoutProgressWithoutMarker, qrLogoutPendingProofNoticeKey),
-			}).Error
+		return nil
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && job.NotificationClaimID == uuid.Nil) {
 		return nil, nil
@@ -376,6 +403,7 @@ func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, j
 		return updateExistingInstance(qrLogoutClaim(tx, job).Updates(map[string]any{
 			"notification_completed_at":              gorm.Expr("statement_timestamp()"),
 			"notification_due_at":                    nil,
+			"notification_pending_at":                nil,
 			"notification_claim_id":                  nil,
 			"notification_confirmed_destinations":    nil,
 			"notification_webhook_payload":           nil,

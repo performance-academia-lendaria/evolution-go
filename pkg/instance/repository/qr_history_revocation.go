@@ -147,8 +147,17 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 					notificationErr = errors.Join(notificationErr, err)
 				}
 			}
-			proofNotice = notificationFields && notificationErr != nil
-			return insertQRHistoryRevocation(tx, job, notificationFields, false, proofNotice)
+			if notificationFields && notificationErr != nil {
+				err := tx.Transaction(func(fallback *gorm.DB) error {
+					return insertQRHistoryRevocation(fallback, job, true, false, true)
+				})
+				if err == nil {
+					proofNotice = true
+					return nil
+				}
+				notificationErr = errors.Join(notificationErr, err)
+			}
+			return insertQRHistoryRevocation(tx, job, notificationFields, false, false)
 		}
 		if notificationFields && notificationErr != nil {
 			// Try to make the notice durable with the offline change while the
@@ -213,6 +222,7 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		// Notification state starts empty even if the database has legacy defaults.
 		values["on_connect"] = nil
 		values["notification_due_at"] = nil
+		values["notification_pending_at"] = nil
 		values["notification_completed_at"] = nil
 		values["notification_claim_id"] = nil
 		values["notification_confirmed_destinations"] = nil
@@ -226,8 +236,7 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 	}
 	if pendingNotice {
 		values["on_connect"] = proof.OnConnect
-		values["notification_confirmed_destinations"] = gorm.Expr("jsonb_build_object(?::text, true, ?::text, true)",
-			qrLogoutPendingProofNoticeKey, qrLogoutIntentMetadataKey)
+		values["notification_pending_at"] = gorm.Expr("statement_timestamp()")
 	}
 	insert := tx.Table("qr_history_revocations").Clauses(clause.OnConflict{DoNothing: true}).Create(values)
 	if insert.Error != nil {
@@ -239,7 +248,7 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 	if pendingNotice {
 		var retained instance_model.QRHistoryRevocation
 		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
-			Where("jsonb_exists(notification_confirmed_destinations, ?)", qrLogoutPendingProofNoticeKey).
+			Where("isfinite(notification_pending_at)").
 			Select("instance_id").Take(&retained).Error
 	}
 	retained, err := qrHistoryRevocationExists(tx, proof)

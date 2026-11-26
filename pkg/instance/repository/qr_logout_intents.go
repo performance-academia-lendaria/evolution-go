@@ -410,6 +410,7 @@ func transferQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocati
 		UPDATE qr_history_revocations
 		SET on_connect = `+qrLogoutResolvedOnConnect+`,
 			notification_confirmed_destinations = `+qrLogoutProgressWithoutMarker+`,
+			notification_pending_at = NULL,
 			notification_due_at = CASE WHEN isfinite(notification_due_at) THEN notification_due_at ELSE statement_timestamp() END
 		WHERE (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name) = (?, ?, ?, ?, ?, ?)
 			AND notification_completed_at IS NULL
