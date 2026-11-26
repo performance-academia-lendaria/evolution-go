@@ -896,11 +896,14 @@ func rejectQRHistoryNotificationScheduling(t *testing.T, db *gorm.DB) func() {
 			BEGIN RAISE EXCEPTION 'fixture notification update rejected'; END;
 		$$;
 		CREATE TRIGGER reject_fixture_notification BEFORE UPDATE OF notification_due_at ON qr_history_revocations
-		FOR EACH ROW EXECUTE FUNCTION reject_fixture_notification();`).Error; err != nil {
+		FOR EACH ROW EXECUTE FUNCTION reject_fixture_notification();
+		CREATE TRIGGER reject_fixture_notification_insert BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_fixture_notification()`).Error; err != nil {
 		t.Fatal(err)
 	}
 	return func() {
-		if err := db.Exec("DROP TRIGGER reject_fixture_notification ON qr_history_revocations; DROP FUNCTION reject_fixture_notification()").Error; err != nil {
+		if err := db.Exec(`DROP TRIGGER reject_fixture_notification ON qr_history_revocations;
+			DROP TRIGGER reject_fixture_notification_insert ON qr_history_revocations; DROP FUNCTION reject_fixture_notification()`).Error; err != nil {
 			t.Fatal(err)
 		}
 	}

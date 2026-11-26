@@ -227,7 +227,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 				Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&row).Error
 		}
 		postpone := func() error {
-			return withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, qrLogoutWriteBudgetDivisor, 0, func(retry *gorm.DB) error {
+			return withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, qrLogoutWriteBudgetDivisor, 0, true, func(retry *gorm.DB) error {
 				if err := lockIntent(retry); err != nil {
 					return err
 				}
@@ -269,9 +269,10 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 			// A durably postponed handoff can use the full former callback budget.
 			statementLimit, deadlineDivisor, commitReserve = qrLogoutRelayRetryStatementLimit, 1, time.Second
 		}
-		scheduleErr = withQRLogoutSavepoint(tx, statementLimit, deadlineDivisor, commitReserve, func(schedule *gorm.DB) error {
+		scheduleErr = withQRLogoutSavepoint(tx, statementLimit, deadlineDivisor, commitReserve, true, func(schedule *gorm.DB) error {
 			if hasAssignment {
-				if err := handoffQRLogoutIntent(schedule, intent.QRHistoryRevocation); err != nil {
+				removed, err := handoffQRLogoutIntent(schedule, intent.QRHistoryRevocation, lockIntent)
+				if removed || err != nil {
 					return err
 				}
 			}
@@ -292,20 +293,33 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 	return processed && err == nil, errors.Join(err, scheduleErr)
 }
 
-func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocation) error {
+func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocation, lockIntent func(*gorm.DB) error) (bool, error) {
 	available, err := qrLogoutSchemaPresent(tx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !available {
-		return ErrQRLogoutNotificationSchema
+		return false, ErrQRLogoutNotificationSchema
 	}
 	completed, err := lockQRLogoutNotificationProof(tx, intent)
 	if err != nil || completed {
-		return err
+		return false, err
 	}
-	if err := scheduleQRLogoutNotification(tx, intent); err != nil {
-		return err
+	if err := lockIntent(tx); err != nil {
+		return false, err
 	}
-	return verifyQRLogoutNotification(tx, intent)
+	// Share one statement deadline across scheduling and removing the intent.
+	result := tx.Exec(`WITH scheduled AS (
+		UPDATE qr_history_revocations
+		SET on_connect = COALESCE(on_connect, ?),
+			notification_due_at = CASE WHEN isfinite(notification_due_at) THEN notification_due_at ELSE statement_timestamp() END
+		WHERE (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name) = (?, ?, ?, ?, ?, ?)
+			AND notification_completed_at IS NULL
+		RETURNING on_connect, notification_due_at
+	) DELETE FROM qr_logout_intents
+	WHERE (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name) = (?, ?, ?, ?, ?, ?)
+		AND EXISTS (SELECT FROM scheduled WHERE isfinite(notification_due_at) AND (NOT ? OR on_connect IS NOT NULL))`,
+		intent.OnConnect, intent.InstanceID, intent.AuthStoreID, intent.AuthGeneration, intent.JID, intent.CredentialFingerprint, intent.ClientName,
+		intent.InstanceID, intent.AuthStoreID, intent.AuthGeneration, intent.JID, intent.CredentialFingerprint, intent.ClientName, intent.OnConnect != nil)
+	return true, updateExistingInstance(result)
 }
