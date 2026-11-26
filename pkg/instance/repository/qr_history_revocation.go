@@ -148,6 +148,15 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			}
 			return insertQRHistoryRevocation(tx, job, notificationFields, false)
 		}
+		if notificationFields && notificationErr != nil {
+			// Try to make the notice durable with the offline change while the
+			// instance is still locked. A failed attempt rolls back to its savepoint.
+			if err := tryScheduleQRLogoutNotification(tx, job); err == nil {
+				notificationErr = nil
+			} else {
+				notificationErr = errors.Join(notificationErr, err)
+			}
+		}
 		return nil
 	})
 	if err != nil {

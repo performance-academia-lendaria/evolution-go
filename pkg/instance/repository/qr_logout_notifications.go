@@ -45,6 +45,7 @@ const qrLogoutFallbackBudgetDivisor = 5
 const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 const qrLogoutProofWriteReserve = 8 * time.Second
 const qrLogoutIntentMetadataKey = "intent_metadata_pending"
+const qrLogoutConfirmedDestinations = `COALESCE(NULLIF(notification_confirmed_destinations, 'null'::jsonb), '{}'::jsonb)`
 const qrLogoutResolvedOnConnect = `CASE WHEN jsonb_exists(notification_confirmed_destinations, ?)
 	THEN COALESCE(?, on_connect) ELSE COALESCE(on_connect, ?) END`
 
@@ -146,7 +147,7 @@ func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRev
 	query := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).Where("client_name = ?", proof.ClientName)
 	updates := map[string]any{
 		"on_connect":                          gorm.Expr(qrLogoutResolvedOnConnect, qrLogoutIntentMetadataKey, savedIntentOnConnect, proof.OnConnect),
-		"notification_confirmed_destinations": gorm.Expr("notification_confirmed_destinations - ?::text", qrLogoutIntentMetadataKey),
+		"notification_confirmed_destinations": gorm.Expr(qrLogoutConfirmedDestinations+" - ?::text", qrLogoutIntentMetadataKey),
 	}
 	if savedIntentOnConnect == nil {
 		updates["on_connect"] = gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect)
@@ -154,7 +155,7 @@ func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRev
 	if metadataPending {
 		updates["on_connect"] = gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect)
 		updates["notification_confirmed_destinations"] = gorm.Expr(`CASE WHEN on_connect IS NULL THEN
-			COALESCE(notification_confirmed_destinations, '{}'::jsonb) || jsonb_build_object(?::text, true)
+			`+qrLogoutConfirmedDestinations+` || jsonb_build_object(?::text, true)
 			ELSE notification_confirmed_destinations END`, qrLogoutIntentMetadataKey)
 	}
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
@@ -177,7 +178,7 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 		}
 		if err := tx.Table("qr_history_revocations").Select(`instance_id, auth_store_id, auth_generation, jid,
 			credential_fingerprint, client_name, on_connect,
-			COALESCE(notification_confirmed_destinations, '{}'::jsonb) - ?::text AS notification_confirmed_destinations,
+			`+qrLogoutConfirmedDestinations+` - ?::text AS notification_confirmed_destinations,
 			COALESCE(jsonb_exists(notification_confirmed_destinations, ?), false) AS intent_metadata_pending`,
 			qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey).
 			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).

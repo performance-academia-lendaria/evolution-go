@@ -1031,6 +1031,17 @@ func TestQRLogoutIntentExistingProofSchedulesWhileTableLocked(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
+	attempts := 0
+	if err := db.Callback().Raw().Before("gorm:raw").Register("test:stop_before_second_transaction", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT pg_advisory_xact_lock(") {
+			attempts++
+			if attempts == 2 {
+				tx.AddError(errors.New("fixture stops after the offline commit"))
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
 		t.Fatalf("the existing proof could not schedule while the intent table was locked: %v", err)
 	}
@@ -1060,6 +1071,23 @@ func TestQRLogoutIntentExistingProofSchedulesWhileTableLocked(t *testing.T) {
 		AND jsonb_exists(notification_confirmed_destinations, 'synthetic_destination')
 		FROM qr_history_revocations WHERE instance_id = ?`, qrLogoutIntentMetadataKey, proof.InstanceID).Scan(&resolved).Error; err != nil || !resolved {
 		t.Fatalf("the relay did not preserve the earlier metadata and delivery progress: %v", err)
+	}
+}
+
+func TestQRLogoutIntentClaimsLegacyJSONNull(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE qr_history_revocations SET notification_confirmed_destinations = 'null'::jsonb
+		WHERE instance_id = ?`, proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.NotificationConfirmedDestinations != "{}" {
+		t.Fatalf("legacy JSON null blocked the notice: %v", err)
 	}
 }
 
