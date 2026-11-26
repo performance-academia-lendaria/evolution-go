@@ -184,20 +184,20 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		if confirmed[destination.key] {
 			continue
 		}
-		sendDestination := func() error {
+		sendDestination := func(attemptPayload []byte, attemptOnConnect *bool) error {
 			hold, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
 			defer cancel()
 			deadline, _ := hold.Deadline()
 			send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
 			defer stop()
 			var dispatched atomic.Bool
-			return destination.send(send, payload, eventID, func(requestWrite bool, dispatch func() error) error {
+			return destination.send(send, attemptPayload, eventID, func(requestWrite bool, dispatch func() error) error {
 				return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
 					if err := checkRoute(current); err != nil {
 						return err
 					}
 					if requestWrite {
-						if !dispatched.Load() && metadata != nil && (onConnect == nil || *metadata != *onConnect) {
+						if !dispatched.Load() && metadata != nil && (attemptOnConnect == nil || *metadata != *attemptOnConnect) {
 							return qrLogoutMetadataChanged{onConnect: *metadata}
 						}
 						// Redirects recheck the route but keep the original body and key.
@@ -207,7 +207,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				})
 			})
 		}
-		err := sendDestination()
+		err := sendDestination(payload, onConnect)
 		var changed qrLogoutMetadataChanged
 		if errors.As(err, &changed) {
 			// Rebuild once for the current destination. Earlier timeouts must
@@ -220,7 +220,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 			if err != nil {
 				return err
 			}
-			err = sendDestination()
+			err = sendDestination(payload, onConnect)
 		}
 		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 			return err
