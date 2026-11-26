@@ -284,6 +284,23 @@ func TestLogoutWebhookDestinationsUseDistinctStableKeys(t *testing.T) {
 	t.Run("legacy shared key", func(t *testing.T) { checkLogoutWebhookKeys(t, false) })
 }
 
+func TestLogoutWebhookEndpointUsesTheRequestTarget(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://example.invalid", "https://example.invalid/", "https://EXAMPLE.invalid:443/#local-fragment",
+	} {
+		if got := logoutWebhookEndpoint(endpoint); got != "https://example.invalid/" {
+			t.Errorf("endpoint %q normalized to %q", endpoint, got)
+		}
+	}
+	for _, endpoint := range []string{
+		"https://example.invalid:8443/", "https://example.invalid/another-route", "https://example.invalid/?route=x",
+	} {
+		if got := logoutWebhookEndpoint(endpoint); got != endpoint {
+			t.Errorf("distinct endpoint %q normalized to %q", endpoint, got)
+		}
+	}
+}
+
 func TestLogoutWebhookRetriesReusePersistedBody(t *testing.T) {
 	for _, mode := range []struct {
 		name            string

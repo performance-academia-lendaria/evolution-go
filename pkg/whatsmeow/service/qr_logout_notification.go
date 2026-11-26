@@ -411,12 +411,19 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 
 func logoutWebhookEndpoint(endpoint string) string {
 	target, err := url.Parse(endpoint)
-	if err != nil {
+	if err != nil || target.Host == "" || target.Opaque != "" {
 		return endpoint
+	}
+	if !strings.Contains(target.Hostname(), ":") {
+		target.Host = strings.ToLower(target.Host)
 	}
 	port := target.Port()
 	if (target.Scheme == "http" && port == "80") || (target.Scheme == "https" && port == "443") {
 		target.Host = strings.TrimSuffix(target.Host, ":"+port)
 	}
+	if target.Path == "" {
+		target.Path = "/"
+	}
+	target.Fragment, target.RawFragment = "", ""
 	return target.String()
 }
