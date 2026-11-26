@@ -750,11 +750,15 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	}
 	var handedOff bool
 	if err := raw.QueryRowContext(ctx, "SELECT reconciled_at IS NOT NULL FROM qr_auth_history_revocation_outbox WHERE instance_id = $1 AND credential_fingerprint = $2",
-		id, fingerprint).Scan(&handedOff); err != nil || !handedOff {
-		t.Fatalf("the auth outbox did not acknowledge the durable intent: %v", err)
+		id, fingerprint).Scan(&handedOff); err != nil || handedOff {
+		t.Fatalf("the auth outbox stopped replaying before the intent was promoted: %v", err)
 	}
 	if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner, &instance_repository.QRLogoutIntentCursor{}); err != nil || !promoted {
 		t.Fatalf("the relay did not hand off the rejected notification: %v", err)
+	}
+	makeDue()
+	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+		t.Fatalf("the promoted notification could not be reconciled: %v", err)
 	}
 	expireNotificationLease := func() {
 		t.Helper()

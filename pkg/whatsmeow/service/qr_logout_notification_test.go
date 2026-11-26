@@ -116,6 +116,7 @@ type logoutRetryRepository struct {
 	metadata func() *bool
 	save     func(string) error
 	pin      func(string, string) string
+	fences   *atomic.Int32
 	complete func()
 }
 
@@ -126,6 +127,10 @@ func (r logoutRetryRepository) ClaimQRLogoutNotification(_ context.Context, _ st
 func (r logoutRetryRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance, *bool) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r.fences != nil {
+		r.fences.Add(1)
+		defer r.fences.Add(-1)
 	}
 	if r.metadata != nil {
 		return use(r.instance, r.metadata())
@@ -274,6 +279,7 @@ func TestLogoutWebhookRetriesReusePersistedBody(t *testing.T) {
 			known := true
 			lostResponse := errors.New("receiver accepted the request but the response was lost")
 			var firstKey, firstBody string
+			var fences atomic.Int32
 			stored := map[string]string{}
 			repo := logoutRetryRepository{
 				job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}", UseDestinationWebhookKeys: mode.destinationKeys},
@@ -285,11 +291,15 @@ func TestLogoutWebhookRetriesReusePersistedBody(t *testing.T) {
 					return nil
 				},
 				pin: func(key, payload string) string {
+					if fences.Load() != 0 {
+						t.Error("payload pinning requires a second connection while the route fence is held")
+					}
 					if stored[key] == "" {
 						stored[key] = payload
 					}
 					return stored[key]
 				},
+				fences:   &fences,
 				complete: func() {},
 			}
 			w := &whatsmeowService{config: &config.Config{}, instanceRepository: repo,

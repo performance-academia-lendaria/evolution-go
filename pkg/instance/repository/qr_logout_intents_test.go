@@ -1110,6 +1110,15 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	if err := repo.SaveQRLogoutProgress(t.Context(), notice, `{"one":true}`); err != nil {
 		t.Fatal(err)
 	}
+	var legacyProgress string
+	if err := db.Raw("SELECT notification_confirmed_destinations FROM qr_history_revocations WHERE instance_id = ?",
+		proof.InstanceID).Scan(&legacyProgress).Error; err != nil {
+		t.Fatal(err)
+	}
+	var legacyConfirmed map[string]bool
+	if err := json.Unmarshal([]byte(legacyProgress), &legacyConfirmed); err != nil || !legacyConfirmed["one"] {
+		t.Fatalf("the previous worker cannot decode the progress after pinning a payload: %v", err)
+	}
 	if err := db.Exec(`UPDATE qr_history_revocations SET notification_due_at = statement_timestamp()
 		WHERE instance_id = ?`, proof.InstanceID).Error; err != nil {
 		t.Fatal(err)

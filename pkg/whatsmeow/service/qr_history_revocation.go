@@ -221,6 +221,14 @@ func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, aut
 		// Keep the auth entry available for delivery after the cutover.
 		return purgeErr
 	}
+	check, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+	scheduled, err := w.instanceRepository.HasScheduledQRLogoutNotification(check, revocation)
+	cancel()
+	if err != nil || !scheduled {
+		// A rollback worker can replay the auth copy while the instance intent
+		// is still waiting to become a scheduled notification.
+		return errors.Join(err, purgeErr)
+	}
 	// The instance ledger now owns cleanup and notification independently.
 	ack, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 	defer cancel()

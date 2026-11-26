@@ -214,30 +214,46 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 			send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
 			defer stop()
 			var dispatched atomic.Bool
+			checkPayload := func(metadata *bool) error {
+				if metadata != nil && (attempt.onConnect == nil || *metadata != *attempt.onConnect) {
+					return qrLogoutPayloadChanged{onConnect: metadata}
+				}
+				return nil
+			}
 			return destination.send(send, attempt.body, deliveryID, func(requestWrite bool, dispatch func() error) error {
+				if requestWrite && destination.webhook && !dispatched.Load() {
+					pinned, found := pinnedWebhookPayloads.Load(deliveryID)
+					if !found {
+						err := w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
+							if err := checkRoute(current); err != nil {
+								return err
+							}
+							return checkPayload(metadata)
+						})
+						if err != nil {
+							return err
+						}
+						// Commit the payload before acquiring the route fence for the write.
+						saved, err := w.instanceRepository.PinQRLogoutWebhookPayload(send, job, deliveryID, string(attempt.body))
+						if err != nil {
+							return err
+						}
+						pinnedWebhookPayloads.Store(deliveryID, saved)
+						pinned = saved
+					}
+					if pinned.(string) != string(attempt.body) {
+						return qrLogoutPayloadChanged{pinnedBody: pinned.(string)}
+					}
+				}
 				return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
 					if err := checkRoute(current); err != nil {
 						return err
 					}
 					if requestWrite && !dispatched.Load() {
-						var pinned any
-						var found bool
-						if destination.webhook {
-							pinned, found = pinnedWebhookPayloads.Load(deliveryID)
-						}
-						if !found && metadata != nil && (attempt.onConnect == nil || *metadata != *attempt.onConnect) {
-							return qrLogoutPayloadChanged{onConnect: metadata}
-						}
-						if destination.webhook && !found {
-							saved, err := w.instanceRepository.PinQRLogoutWebhookPayload(send, job, deliveryID, string(attempt.body))
-							if err != nil {
+						if !destination.webhook {
+							if err := checkPayload(metadata); err != nil {
 								return err
 							}
-							pinnedWebhookPayloads.Store(deliveryID, saved)
-							pinned, found = saved, true
-						}
-						if found && pinned.(string) != string(attempt.body) {
-							return qrLogoutPayloadChanged{pinnedBody: pinned.(string)}
 						}
 						// Redirects recheck the route but keep the original body and key.
 						dispatched.Store(true)

@@ -18,14 +18,14 @@ var ErrQRLogoutAssignmentChanged = errors.New("QR logout credential is no longer
 
 func qrLogoutSchemaPresent(tx *gorm.DB) (bool, error) {
 	var present bool
-	err := tx.Raw(`SELECT count(*) = 5 FROM pg_catalog.pg_attribute
+	err := tx.Raw(`SELECT count(*) = 6 FROM pg_catalog.pg_attribute
 		WHERE attrelid = pg_catalog.to_regclass('qr_history_revocations')
 			AND attnum > 0 AND NOT attisdropped AND NOT attnotnull
 			AND (
 				(attname = 'on_connect' AND atttypid = 'pg_catalog.bool'::pg_catalog.regtype)
 				OR (attname IN ('notification_due_at', 'notification_completed_at') AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
 				OR (attname = 'notification_claim_id' AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
-				OR (attname = 'notification_confirmed_destinations' AND atttypid = 'pg_catalog.jsonb'::pg_catalog.regtype)
+				OR (attname IN ('notification_confirmed_destinations', 'notification_webhook_payloads') AND atttypid = 'pg_catalog.jsonb'::pg_catalog.regtype)
 			)`).Scan(&present).Error
 	return present, err
 }
@@ -47,7 +47,6 @@ const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 const qrLogoutProofWriteReserve = 8 * time.Second
 const qrLogoutIntentMetadataKey = "intent_metadata_pending"
 const qrLogoutDestinationWebhookKeys = "destination_webhook_keys"
-const qrLogoutWebhookPayloads = "webhook_payloads"
 const qrLogoutConfirmedDestinations = `COALESCE(NULLIF(notification_confirmed_destinations, 'null'::jsonb), '{}'::jsonb)`
 const qrLogoutProgressWithoutMarker = `CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
 	THEN notification_confirmed_destinations - ?::text ELSE ` + qrLogoutConfirmedDestinations + ` END`
@@ -141,6 +140,18 @@ func lockQRLogoutNotificationProof(tx *gorm.DB, proof instance_model.QRHistoryRe
 }
 
 func verifyQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	durable, err := qrLogoutNotificationScheduled(tx, proof)
+	if err == nil && !durable {
+		return errors.New("QR logout notification was not scheduled")
+	}
+	return err
+}
+
+func (i *instanceRepository) HasScheduledQRLogoutNotification(ctx context.Context, proof instance_model.QRHistoryRevocation) (bool, error) {
+	return qrLogoutNotificationScheduled(i.db.WithContext(ctx), proof)
+}
+
+func qrLogoutNotificationScheduled(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 	retained := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
 		Select("1").Where("client_name = ?", proof.ClientName).
@@ -148,10 +159,7 @@ func verifyQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevoc
 			(isfinite(notification_due_at) AND (NOT ? OR on_connect IS NOT NULL)))`, current, proof.OnConnect != nil)
 	var durable bool
 	err := tx.Raw("SELECT EXISTS (?)", retained).Scan(&durable).Error
-	if err == nil && !durable {
-		return errors.New("QR logout notification was not scheduled")
-	}
-	return err
+	return durable, err
 }
 
 func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, savedIntentOnConnect *bool, metadataPending bool) error {
@@ -191,13 +199,12 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 		if err := tx.Table("qr_history_revocations").Select(`instance_id, auth_store_id, auth_generation, jid,
 			credential_fingerprint, client_name, on_connect,
 			CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
-				THEN notification_confirmed_destinations - ARRAY[?::text, ?::text, ?::text]
+				THEN notification_confirmed_destinations - ARRAY[?::text, ?::text]
 				ELSE `+qrLogoutConfirmedDestinations+` END AS notification_confirmed_destinations,
 			COALESCE(jsonb_exists(notification_confirmed_destinations, ?), false) AS intent_metadata_pending,
 			COALESCE(notification_confirmed_destinations -> ?::text = 'true'::jsonb, false) AS use_destination_webhook_keys,
-			COALESCE(notification_confirmed_destinations -> ?::text, '{}'::jsonb) AS webhook_payloads`,
-			qrLogoutIntentMetadataKey, qrLogoutDestinationWebhookKeys, qrLogoutWebhookPayloads,
-			qrLogoutIntentMetadataKey, qrLogoutDestinationWebhookKeys, qrLogoutWebhookPayloads).
+			COALESCE(notification_webhook_payloads, '{}'::jsonb) AS webhook_payloads`,
+			qrLogoutIntentMetadataKey, qrLogoutDestinationWebhookKeys, qrLogoutIntentMetadataKey, qrLogoutDestinationWebhookKeys).
 			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("client_name = ? AND notification_completed_at IS NULL AND notification_due_at <= statement_timestamp()", owner).
 			Order("notification_due_at, instance_id").Take(&job).Error; err != nil {
@@ -274,34 +281,28 @@ func (i *instanceRepository) withQRLogoutNotification(ctx context.Context, job *
 
 func (i *instanceRepository) SaveQRLogoutProgress(ctx context.Context, job *instance_model.QRLogoutNotification, confirmed string) error {
 	return updateExistingInstance(qrLogoutClaim(i.db.WithContext(ctx), job).
-		Update("notification_confirmed_destinations", gorm.Expr(`(?::jsonb - ARRAY[?::text, ?::text, ?::text]) ||
+		Update("notification_confirmed_destinations", gorm.Expr(`(?::jsonb - ARRAY[?::text, ?::text]) ||
 			jsonb_strip_nulls(jsonb_build_object(?::text, notification_confirmed_destinations -> ?::text,
-				?::text, notification_confirmed_destinations -> ?::text,
 				?::text, notification_confirmed_destinations -> ?::text))`, confirmed,
-			qrLogoutIntentMetadataKey, qrLogoutDestinationWebhookKeys, qrLogoutWebhookPayloads,
-			qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey, qrLogoutDestinationWebhookKeys, qrLogoutDestinationWebhookKeys,
-			qrLogoutWebhookPayloads, qrLogoutWebhookPayloads)))
+			qrLogoutIntentMetadataKey, qrLogoutDestinationWebhookKeys, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey,
+			qrLogoutDestinationWebhookKeys, qrLogoutDestinationWebhookKeys)))
 }
 
 func (i *instanceRepository) PinQRLogoutWebhookPayload(ctx context.Context, job *instance_model.QRLogoutNotification, key, payload string) (string, error) {
-	var row struct{ NotificationConfirmedDestinations string }
+	var row struct{ NotificationWebhookPayloads string }
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
 	err := updateExistingInstance(qrLogoutClaim(db, job).Model(&row).Table("qr_history_revocations").
-		Clauses(clause.Returning{Columns: []clause.Column{{Name: "notification_confirmed_destinations"}}}).
-		Update("notification_confirmed_destinations", gorm.Expr(`jsonb_set(`+qrLogoutConfirmedDestinations+`,
-			ARRAY[?::text], jsonb_build_object(?::text, ?::text) ||
-				COALESCE(notification_confirmed_destinations -> ?::text, '{}'::jsonb))`,
-			qrLogoutWebhookPayloads, key, payload, qrLogoutWebhookPayloads)))
+		Clauses(clause.Returning{Columns: []clause.Column{{Name: "notification_webhook_payloads"}}}).
+		Update("notification_webhook_payloads", gorm.Expr(`jsonb_build_object(?::text, ?::text) ||
+			COALESCE(notification_webhook_payloads, '{}'::jsonb)`, key, payload)))
 	if err != nil {
 		return "", err
 	}
-	var progress struct {
-		WebhookPayloads map[string]string `json:"webhook_payloads"`
-	}
-	if err := json.Unmarshal([]byte(row.NotificationConfirmedDestinations), &progress); err != nil {
+	var payloads map[string]string
+	if err := json.Unmarshal([]byte(row.NotificationWebhookPayloads), &payloads); err != nil {
 		return "", err
 	}
-	if saved := progress.WebhookPayloads[key]; saved != "" {
+	if saved := payloads[key]; saved != "" {
 		return saved, nil
 	}
 	return "", errors.New("QR logout webhook payload was not retained")
@@ -319,6 +320,7 @@ func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, j
 			"notification_due_at":                 nil,
 			"notification_claim_id":               nil,
 			"notification_confirmed_destinations": nil,
+			"notification_webhook_payloads":       nil,
 		}))
 	})
 }
