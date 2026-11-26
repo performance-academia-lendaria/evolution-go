@@ -976,12 +976,12 @@ func TestQRLogoutIntentLockDoesNotRepeatASlowProofInsert(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	repo := NewInstanceRepository(db)
-	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current {
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err != nil {
 		t.Fatalf("the locked intent table caused a slow proof insert to roll back: %v", err)
 	}
-	var retained int64
-	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&retained).Error; err != nil || retained != 1 {
-		t.Fatalf("the revocation proof was not committed once: %v", err)
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("the slow proof did not commit with a deliverable notice: %v", err)
 	}
 }
 
@@ -1164,22 +1164,25 @@ func TestQRLogoutIntentSlowCaptureLeavesTimeForTheProof(t *testing.T) {
 
 func TestQRLogoutIntentDirectFallbackSurvivesInterruptionAfterProofCommit(t *testing.T) {
 	t.Run("short deadline", func(t *testing.T) {
-		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, time.Second, false)
+		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, time.Second, 0)
+	})
+	t.Run("slow proof with short deadline", func(t *testing.T) {
+		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, 2*time.Second, 1750*time.Millisecond)
 	})
 	t.Run("slow proof", func(t *testing.T) {
-		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, 12*time.Second, true)
+		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, 12*time.Second, 2500*time.Millisecond)
 	})
 }
 
-func checkQRLogoutIntentDirectFallbackSurvivesInterruption(t *testing.T, deadline time.Duration, slowProof bool) {
+func checkQRLogoutIntentDirectFallbackSurvivesInterruption(t *testing.T, deadline, proofDelay time.Duration) {
 	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
-	if slowProof {
-		if err := db.Exec(`CREATE FUNCTION delay_test_direct_proof() RETURNS trigger LANGUAGE plpgsql AS $$
-			BEGIN PERFORM pg_sleep(2.5); RETURN NEW; END $$;
+	if proofDelay > 0 {
+		if err := db.Exec(fmt.Sprintf(`CREATE FUNCTION delay_test_direct_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN PERFORM pg_sleep(TG_ARGV[0]::double precision); RETURN NEW; END $$;
 			CREATE TRIGGER delay_test_direct_proof BEFORE INSERT ON qr_history_revocations
-			FOR EACH ROW EXECUTE FUNCTION delay_test_direct_proof()`).Error; err != nil {
+			FOR EACH ROW EXECUTE FUNCTION delay_test_direct_proof('%.3f')`, proofDelay.Seconds())).Error; err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {

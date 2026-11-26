@@ -88,8 +88,9 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 }
 
 func tryScheduleNewQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	// Budget separately for the combined insert, its verification, and a proof-only retry.
-	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, qrLogoutWriteBudgetDivisor, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
+	// The combined write inserts the same proof as the fallback. Give it the
+	// proof's time allowance so a slow insert does not have to run twice.
+	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
 		return insertQRHistoryRevocation(schedule, proof, true, true)
 	})
 }
