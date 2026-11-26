@@ -132,6 +132,11 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 	work, cancel := context.WithTimeout(ctx, logoutWorkTimeout)
 	defer cancel()
 	err = w.deliverQRLogout(work, job)
+	if errors.Is(err, instance_repository.ErrQRLogoutMetadataBusy) {
+		retry, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+		defer stop()
+		return true, w.instanceRepository.RetryQRLogoutNotification(retry, job)
+	}
 	if !errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 		return true, err
 	}
@@ -224,10 +229,15 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		if destination.global {
 			redirectPrefix = "redirect:global:"
 		}
+		mergedWebhooks := webhook && !destination.global && w.config.WebhookUrl == instance.Webhook
 		if webhook && job.UseDestinationWebhookKeys {
 			deliveryID = fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+destination.webhookKey)))
 			if _, pinned := pinnedWebhookPayloads.Load(deliveryID); !pinned {
-				if original, found := pinnedWebhookPayloads.Load(redirectPrefix + destination.webhookKey); found {
+				original, found := pinnedWebhookPayloads.Load(redirectPrefix + destination.webhookKey)
+				if !found && mergedWebhooks {
+					original, found = pinnedWebhookPayloads.Load("redirect:global:" + destination.webhookKey)
+				}
+				if found {
 					deliveryID = original.(string)
 				}
 			}
@@ -304,7 +314,10 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 						return dispatch()
 					})
 					if err != nil && newSnapshot && !dispatched.Load() {
-						if discardErr := w.instanceRepository.DiscardUnsentQRLogoutWebhookPayload(send, job, deliveryID, string(attempt.body)); discardErr != nil {
+						cleanup, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+						discardErr := w.instanceRepository.DiscardUnsentQRLogoutWebhookPayload(cleanup, job, deliveryID, string(attempt.body))
+						stop()
+						if discardErr != nil {
 							return errors.Join(err, discardErr)
 						}
 						pinnedWebhookPayloads.Delete(deliveryID)
@@ -466,6 +479,7 @@ func logoutWebhookEndpoint(endpoint string) string {
 	if err != nil || target.Host == "" || target.Opaque != "" {
 		return endpoint
 	}
+	target.Host = strings.TrimSuffix(target.Host, ":")
 	if !strings.Contains(target.Hostname(), ":") {
 		host, err := idna.Lookup.ToASCII(target.Hostname())
 		if err == nil {

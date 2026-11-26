@@ -149,34 +149,35 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 }
 
 func restoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) error {
-	available, err := qrLogoutIntentTable(tx)
-	if err != nil || !available {
-		return err
-	}
-	err = tx.Transaction(func(lookup *gorm.DB) error {
-		return readQRLogoutIntentMetadata(lookup, proof)
-	})
+	err := lookupQRLogoutIntentMetadata(tx, proof)
 	if qrLogoutIntentPermissionDenied(err) {
 		return nil
+	}
+	if qrLogoutIntentLockUnavailable(err) {
+		return ErrQRLogoutMetadataBusy
 	}
 	return err
 }
 
 func tryRestoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) (bool, error) {
+	err := lookupQRLogoutIntentMetadata(tx, proof)
+	if qrLogoutIntentLockUnavailable(err) || qrLogoutIntentPermissionDenied(err) {
+		return true, nil
+	}
+	return false, err
+}
+
+func lookupQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) error {
 	available, err := qrLogoutIntentTable(tx)
 	if err != nil || !available {
-		return false, err
+		return err
 	}
-	err = tx.Transaction(func(lookup *gorm.DB) error {
+	return tx.Transaction(func(lookup *gorm.DB) error {
 		if err := lookup.Exec("LOCK TABLE qr_logout_intents IN ACCESS SHARE MODE NOWAIT").Error; err != nil {
 			return err
 		}
 		return readQRLogoutIntentMetadata(lookup, proof)
 	})
-	if qrLogoutIntentLockUnavailable(err) || qrLogoutIntentPermissionDenied(err) {
-		return true, nil
-	}
-	return false, err
 }
 
 func qrLogoutIntentPermissionDenied(err error) bool {

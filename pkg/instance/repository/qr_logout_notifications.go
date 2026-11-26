@@ -15,6 +15,7 @@ import (
 
 var ErrQRLogoutNotificationSchema = errors.New("QR logout notification schema is unavailable")
 var ErrQRLogoutAssignmentChanged = errors.New("QR logout credential is no longer assigned")
+var ErrQRLogoutMetadataBusy = errors.New("QR logout metadata is temporarily locked")
 
 func qrLogoutSchemaPresent(tx *gorm.DB) (bool, error) {
 	var present bool
@@ -230,6 +231,13 @@ func qrLogoutClaim(tx *gorm.DB, job *instance_model.QRLogoutNotification) *gorm.
 	return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job.QRHistoryRevocation).
 		Where("client_name = ? AND notification_claim_id = ? AND notification_completed_at IS NULL AND notification_due_at > statement_timestamp()",
 			job.ClientName, job.NotificationClaimID)
+}
+
+func (i *instanceRepository) RetryQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification) error {
+	return updateExistingInstance(qrLogoutClaim(i.db.WithContext(ctx), job).Updates(map[string]any{
+		"notification_claim_id": nil,
+		"notification_due_at":   gorm.Expr("statement_timestamp() + interval '1 second'"),
+	}))
 }
 
 func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance, *bool) error) error {

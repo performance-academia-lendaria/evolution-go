@@ -118,7 +118,7 @@ type logoutRetryRepository struct {
 	pin      func(string, string) string
 	discard  func(string)
 	alias    func(string, string) error
-	route    func() error
+	route    func(context.Context) error
 	fences   *atomic.Int32
 	complete func()
 }
@@ -146,7 +146,7 @@ func (r logoutRetryRepository) WithQRLogoutRoute(ctx context.Context, _ *instanc
 		return err
 	}
 	if r.route != nil {
-		if err := r.route(); err != nil {
+		if err := r.route(ctx); err != nil {
 			return err
 		}
 	}
@@ -174,7 +174,10 @@ func (r logoutRetryRepository) PinQRLogoutWebhookPayload(_ context.Context, job 
 	return payload, true, nil
 }
 
-func (r logoutRetryRepository) DiscardUnsentQRLogoutWebhookPayload(_ context.Context, _ *instance_model.QRLogoutNotification, key, _ string) error {
+func (r logoutRetryRepository) DiscardUnsentQRLogoutWebhookPayload(ctx context.Context, _ *instance_model.QRLogoutNotification, key, _ string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.discard != nil {
 		r.discard(key)
 	}
@@ -305,7 +308,7 @@ func TestLogoutWebhookDestinationsUseDistinctStableKeys(t *testing.T) {
 
 func TestLogoutWebhookEndpointUsesTheRequestTarget(t *testing.T) {
 	for _, endpoint := range []string{
-		"https://example.invalid", "https://example.invalid/", "https://EXAMPLE.invalid:443/#local-fragment",
+		"https://example.invalid", "https://example.invalid/", "https://EXAMPLE.invalid:443/#local-fragment", "https://example.invalid:/",
 	} {
 		if got := logoutWebhookEndpoint(endpoint); got != "https://example.invalid/" {
 			t.Errorf("endpoint %q normalized to %q", endpoint, got)
@@ -328,15 +331,20 @@ func TestLogoutWebhookEndpointUsesTheRequestTarget(t *testing.T) {
 }
 
 func TestLogoutWebhookRetryKeepsKeyWhenRedirectIsBypassed(t *testing.T) {
-	t.Run("single route", func(t *testing.T) { checkLogoutWebhookRedirectRetry(t, false) })
-	t.Run("competing global route", func(t *testing.T) { checkLogoutWebhookRedirectRetry(t, true) })
+	t.Run("single route", func(t *testing.T) { checkLogoutWebhookRedirectRetry(t, false, false) })
+	t.Run("competing global route", func(t *testing.T) { checkLogoutWebhookRedirectRetry(t, true, false) })
+	t.Run("both routes merge at the global redirect target", func(t *testing.T) { checkLogoutWebhookRedirectRetry(t, true, true) })
 }
 
-func checkLogoutWebhookRedirectRetry(t *testing.T, withGlobal bool) {
+func checkLogoutWebhookRedirectRetry(t *testing.T, withGlobal, mergeGlobal bool) {
 	t.Helper()
 	type delivery struct{ key, body string }
 	received := make(chan delivery, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mergeGlobal && r.URL.Path == "/old" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if r.URL.Path == "/old" || r.URL.Path == "/global" {
 			http.Redirect(w, r, "/receive", http.StatusTemporaryRedirect)
 			return
@@ -365,7 +373,7 @@ func checkLogoutWebhookRedirectRetry(t *testing.T, withGlobal bool) {
 		},
 		alias: func(alias, key string) error {
 			stored[alias] = key
-			if withGlobal && strings.HasPrefix(alias, "redirect:global:") {
+			if withGlobal && !mergeGlobal && strings.HasPrefix(alias, "redirect:global:") {
 				return errors.New("global route failed after recording the alias and before following the redirect")
 			}
 			return nil
@@ -376,7 +384,7 @@ func checkLogoutWebhookRedirectRetry(t *testing.T, withGlobal bool) {
 	if withGlobal {
 		global = server.URL + "/global"
 	}
-	w := &whatsmeowService{config: &config.Config{}, instanceRepository: repo, webhookProducer: webhook_producer.NewWebhookProducer(global, nil)}
+	w := &whatsmeowService{config: &config.Config{WebhookUrl: global}, instanceRepository: repo, webhookProducer: webhook_producer.NewWebhookProducer(global, nil)}
 	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err == nil || len(received) != 1 {
 		t.Fatalf("first attempt did not reach the redirected receiver: %v", err)
 	}
@@ -386,7 +394,11 @@ func checkLogoutWebhookRedirectRetry(t *testing.T, withGlobal bool) {
 	}
 	repo.job.WebhookPayloads = string(saved)
 	repo.instance.Webhook = server.URL + "/receive"
-	w.webhookProducer = webhook_producer.NewWebhookProducer("", nil)
+	w.config.WebhookUrl = ""
+	if mergeGlobal {
+		w.config.WebhookUrl = repo.instance.Webhook
+	}
+	w.webhookProducer = webhook_producer.NewWebhookProducer(w.config.WebhookUrl, nil)
 	known := true
 	repo.job.OnConnect = &known
 	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
@@ -401,6 +413,14 @@ func checkLogoutWebhookRedirectRetry(t *testing.T, withGlobal bool) {
 }
 
 func TestLogoutWebhookRefreshesBodyAfterRouteRejectedBeforeWrite(t *testing.T) {
+	t.Run("route rejected", func(t *testing.T) { checkLogoutWebhookRefreshAfterRouteRejection(t, false) })
+	t.Run("route timed out", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { checkLogoutWebhookRefreshAfterRouteRejection(t, true) })
+	})
+}
+
+func checkLogoutWebhookRefreshAfterRouteRejection(t *testing.T, timeOut bool) {
+	t.Helper()
 	stored := map[string]string{}
 	rejected := errors.New("route validation stopped the first POST")
 	block := true
@@ -413,8 +433,11 @@ func TestLogoutWebhookRefreshesBodyAfterRouteRejectedBeforeWrite(t *testing.T) {
 			return body
 		},
 		discard: func(key string) { delete(stored, key) },
-		route: func() error {
+		route: func(ctx context.Context) error {
 			if block {
+				if timeOut {
+					<-ctx.Done()
+				}
 				return rejected
 			}
 			return nil

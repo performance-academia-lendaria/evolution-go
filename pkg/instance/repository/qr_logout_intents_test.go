@@ -1092,6 +1092,41 @@ func TestQRLogoutIntentClaimsLegacyJSONNull(t *testing.T) {
 	}
 }
 
+func TestQRLogoutNotificationReleasesLeaseWhenIntentMetadataIsLocked(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	proof.OnConnect = nil
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil {
+		t.Fatalf("claim: %v", err)
+	}
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = repo.WithQRLogoutAssignment(ctx, notice, func(*instance_model.Instance, *bool) error {
+		return errors.New("delivery did not wait for the unavailable metadata")
+	})
+	if !errors.Is(err, ErrQRLogoutMetadataBusy) || ctx.Err() != nil {
+		t.Fatalf("metadata lock did not fail immediately: %v", err)
+	}
+	if err := repo.RetryQRLogoutNotification(ctx, notice); err != nil {
+		t.Fatal(err)
+	}
+	var released bool
+	if err := db.Raw(`SELECT notification_claim_id IS NULL AND notification_due_at < statement_timestamp() + interval '2 seconds'
+		FROM qr_history_revocations WHERE instance_id = ?`, proof.InstanceID).Scan(&released).Error; err != nil || !released {
+		t.Fatalf("notification lease did not release for a quick retry: %v", err)
+	}
+}
+
 func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	peer := newQRLogoutIntentTestDB(t)
