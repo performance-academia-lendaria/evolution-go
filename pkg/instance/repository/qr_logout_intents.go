@@ -153,7 +153,13 @@ func restoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryR
 	if err != nil || !available {
 		return err
 	}
-	return readQRLogoutIntentMetadata(tx, proof)
+	err = tx.Transaction(func(lookup *gorm.DB) error {
+		return readQRLogoutIntentMetadata(lookup, proof)
+	})
+	if qrLogoutIntentPermissionDenied(err) {
+		return nil
+	}
+	return err
 }
 
 func tryRestoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) (bool, error) {
@@ -167,11 +173,15 @@ func tryRestoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHisto
 		}
 		return readQRLogoutIntentMetadata(lookup, proof)
 	})
-	var pgError interface{ SQLState() string }
-	if qrLogoutIntentLockUnavailable(err) || (errors.As(err, &pgError) && pgError.SQLState() == "42501") {
+	if qrLogoutIntentLockUnavailable(err) || qrLogoutIntentPermissionDenied(err) {
 		return true, nil
 	}
 	return false, err
+}
+
+func qrLogoutIntentPermissionDenied(err error) bool {
+	var pgError interface{ SQLState() string }
+	return errors.As(err, &pgError) && pgError.SQLState() == "42501"
 }
 
 func readQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) error {

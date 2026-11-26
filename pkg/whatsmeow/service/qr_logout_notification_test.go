@@ -142,6 +142,56 @@ func (r logoutRetryRepository) CompleteQRLogoutNotification(ctx context.Context,
 
 type timeoutLogoutWebhook struct{ producer_interfaces.Producer }
 
+type redirectLogoutWebhook struct {
+	producer_interfaces.Producer
+	deliver func([]byte, func(func() error) error) error
+}
+
+func (w redirectLogoutWebhook) HistoryDestinations(endpoint string) []string {
+	return []string{endpoint}
+}
+
+func (w redirectLogoutWebhook) DeliverLogout(_ context.Context, payload []byte, _, _ string, authorize func(func() error) error) error {
+	return w.deliver(payload, authorize)
+}
+
+func TestLogoutKeepsPayloadAfterFirstRedirectedWrite(t *testing.T) {
+	known := true
+	posted := false
+	var bodies []string
+	repo := logoutRetryRepository{
+		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}"},
+		instance: &instance_model.Instance{Events: "CONNECTION", Webhook: "https://example.invalid/logout"},
+		metadata: func() *bool {
+			if posted {
+				return &known
+			}
+			return nil
+		},
+		complete: func() {},
+	}
+	w := &whatsmeowService{
+		config: &config.Config{}, instanceRepository: repo,
+		webhookProducer: redirectLogoutWebhook{deliver: func(payload []byte, authorize func(func() error) error) error {
+			write := func() error {
+				bodies = append(bodies, string(payload))
+				posted = true
+				return nil
+			}
+			if err := authorize(write); err != nil {
+				return err
+			}
+			return authorize(write)
+		}},
+	}
+	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 2 || bodies[0] != bodies[1] {
+		t.Fatalf("redirect changed or retried the original payload: %q", bodies)
+	}
+}
+
 func TestLogoutRebuildsThePayloadWhenMetadataArrivesBeforeSend(t *testing.T) {
 	known := true
 	reads := 0

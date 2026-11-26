@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
@@ -189,14 +190,17 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 			deadline, _ := hold.Deadline()
 			send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
 			defer stop()
+			var dispatched atomic.Bool
 			return destination.send(send, payload, eventID, func(dispatch func() error) error {
 				return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
 					if err := checkRoute(current); err != nil {
 						return err
 					}
-					if metadata != nil && (onConnect == nil || *metadata != *onConnect) {
+					if !dispatched.Load() && metadata != nil && (onConnect == nil || *metadata != *onConnect) {
 						return qrLogoutMetadataChanged{onConnect: *metadata}
 					}
+					// Redirects recheck the route but keep the original body and key.
+					dispatched.Store(true)
 					return dispatch()
 				})
 			})

@@ -1136,6 +1136,13 @@ func TestQRLogoutIntentSchedulesWithoutIntentTablePermission(t *testing.T) {
 	if err := db.Exec("GRANT SELECT, UPDATE ON instances, qr_history_revocations TO " + role).Error; err != nil {
 		t.Fatal(err)
 	}
+	var schema string
+	if err := db.Raw("SELECT current_schema()").Scan(&schema).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("GRANT USAGE ON SCHEMA " + (pgx.Identifier{schema}).Sanitize() + " TO " + role).Error; err != nil {
+		t.Fatal(err)
+	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("SET LOCAL ROLE " + role).Error; err != nil {
 			return err
@@ -1149,6 +1156,20 @@ func TestQRLogoutIntentSchedulesWithoutIntentTablePermission(t *testing.T) {
 	notice, err := NewInstanceRepository(db).ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
 	if err != nil || notice == nil || !notice.IntentMetadataPending {
 		t.Fatalf("direct scheduling did not leave a notice with pending metadata: %v", err)
+	}
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL ROLE " + role).Error; err != nil {
+			return err
+		}
+		return NewInstanceRepository(tx).WithQRLogoutAssignment(t.Context(), notice, func(_ *instance_model.Instance, metadata *bool) error {
+			if metadata == nil || !*metadata {
+				return errors.New("the persisted fallback metadata was not used")
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatalf("intent table permissions blocked delivery: %v", err)
 	}
 }
 
