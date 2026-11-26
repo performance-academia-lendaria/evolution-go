@@ -132,9 +132,6 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 				if !available {
 					return ErrQRLogoutNotificationSchema
 				}
-				if err := restoreQRLogoutIntentMetadata(schedule, &job); err != nil {
-					return err
-				}
 				return insertQRLogoutNotification(schedule, job)
 			})
 			if notificationErr == nil {

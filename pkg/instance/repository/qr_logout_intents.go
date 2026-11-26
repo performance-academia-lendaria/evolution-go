@@ -100,18 +100,19 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 }
 
 func restoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) error {
-	if proof.OnConnect != nil {
-		return nil
-	}
 	available, err := qrLogoutIntentTable(tx)
 	if err != nil || !available {
 		return err
 	}
+	var saved bool
 	err = qrHistoryScope(tx.Table(qrLogoutIntentTableName), proof).
 		Where("client_name = ? AND on_connect IS NOT NULL", proof.ClientName).
-		Select("on_connect").Row().Scan(&proof.OnConnect)
+		Select("on_connect").Row().Scan(&saved)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
+	}
+	if err == nil {
+		proof.OnConnect = &saved
 	}
 	return err
 }
@@ -123,6 +124,7 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 		return false, err
 	}
 	var skipped []uuid.UUID
+	var earlierFailure error
 	for {
 		query := db.Table(qrLogoutIntentTableName).Select(qrLogoutIntentColumns).
 			Where("client_name = ? AND retry_at <= statement_timestamp()", owner)
@@ -132,14 +134,17 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 		var candidate instance_model.QRHistoryRevocation
 		err := query.Order("retry_at, instance_id").Take(&candidate).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return false, nil
+			return false, earlierFailure
 		}
 		if err != nil {
-			return false, err
+			return false, errors.Join(earlierFailure, err)
 		}
 		processed, err := tryPromoteQRLogoutIntent(db, candidate)
-		if !qrLogoutIntentLockUnavailable(err) && (processed || err != nil) {
-			return processed, err
+		if processed {
+			return true, errors.Join(earlierFailure, err)
+		}
+		if earlierFailure == nil && !qrLogoutIntentLockUnavailable(err) {
+			earlierFailure = err
 		}
 		skipped = append(skipped, candidate.InstanceID)
 	}
@@ -168,8 +173,20 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 			return qrHistoryScope(db.Table(qrLogoutIntentTableName), &candidate).
 				Where("client_name = ?", candidate.ClientName)
 		}
+		lockIntent := func(db *gorm.DB) error {
+			var row instance_model.QRHistoryRevocation
+			return scope(db).Select("instance_id").
+				Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&row).Error
+		}
 		postpone := func() error {
-			return scope(tx).Update("retry_at", gorm.Expr("statement_timestamp() + interval '5 seconds'")).Error
+			if err := lockIntent(tx); err != nil {
+				return err
+			}
+			if err := updateExistingInstance(scope(tx).Update("retry_at", gorm.Expr("statement_timestamp() + interval '5 seconds'"))); err != nil {
+				return err
+			}
+			var postponed instance_model.QRHistoryRevocation
+			return scope(tx).Where("retry_at > statement_timestamp()").Select("instance_id").Take(&postponed).Error
 		}
 		var intent instance_model.QRHistoryRevocation
 		err := scope(tx).Where("retry_at <= statement_timestamp()").
@@ -198,11 +215,10 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 				}
 			}
 			// Keep the revocation and delivery records after either outcome.
-			if err := scope(schedule).Select("instance_id").
-				Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&intent).Error; err != nil {
+			if err := lockIntent(schedule); err != nil {
 				return err
 			}
-			return scope(schedule).Delete(&instance_model.QRHistoryRevocation{}).Error
+			return updateExistingInstance(scope(schedule).Delete(&instance_model.QRHistoryRevocation{}))
 		})
 		if qrLogoutIntentLockUnavailable(scheduleErr) {
 			return scheduleErr
@@ -232,12 +248,5 @@ func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocatio
 	if err := scheduleQRLogoutNotification(tx, intent); err != nil {
 		return err
 	}
-	var accepted int64
-	err = qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &intent).
-		Where("client_name = ? AND (notification_due_at IS NOT NULL OR notification_completed_at IS NOT NULL)", intent.ClientName).
-		Count(&accepted).Error
-	if err == nil && accepted != 1 {
-		return errors.New("QR logout intent was not handed off")
-	}
-	return err
+	return verifyQRLogoutNotification(tx, intent)
 }

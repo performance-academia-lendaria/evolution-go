@@ -42,10 +42,33 @@ func insertQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevoc
 		return err
 	}
 	insert := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&proof)
-	if insert.Error != nil || insert.RowsAffected != 0 {
+	if insert.Error != nil {
 		return insert.Error
 	}
-	return scheduleQRLogoutNotification(tx, proof)
+	if insert.RowsAffected == 0 {
+		// Any intent references an existing revocation. Its first known
+		// value takes precedence when direct scheduling retries that row.
+		if err := restoreQRLogoutIntentMetadata(tx, &proof); err != nil {
+			return err
+		}
+		if err := scheduleQRLogoutNotification(tx, proof); err != nil {
+			return err
+		}
+	}
+	return verifyQRLogoutNotification(tx, proof)
+}
+
+func verifyQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
+	retained := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
+		Select("1").Where("client_name = ?", proof.ClientName).
+		Where("(notification_due_at IS NOT NULL OR notification_completed_at IS NOT NULL OR NOT EXISTS (?))", current)
+	var durable bool
+	err := tx.Raw("SELECT EXISTS (?)", retained).Scan(&durable).Error
+	if err == nil && !durable {
+		return errors.New("QR logout notification was not scheduled")
+	}
+	return err
 }
 
 func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
