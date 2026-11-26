@@ -449,6 +449,30 @@ func TestQRLogoutIntentSchedulesNewRowsIndependentlyOfDefaults(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentFreshProofIgnoresLegacyDeliveryDefaults(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`ALTER TABLE qr_history_revocations ALTER COLUMN on_connect SET DEFAULT false,
+		ALTER COLUMN notification_due_at SET DEFAULT 'infinity',
+		ALTER COLUMN notification_completed_at SET DEFAULT statement_timestamp()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec(`ALTER TABLE qr_history_revocations ALTER COLUMN on_connect DROP DEFAULT,
+			ALTER COLUMN notification_due_at DROP DEFAULT, ALTER COLUMN notification_completed_at DROP DEFAULT`).Error; err != nil {
+			t.Error(err)
+		}
+	})
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("legacy defaults replaced the metadata or hid the new delivery: %v", err)
+	}
+}
+
 func checkQRLogoutIntentSuppliesMetadata(t *testing.T, claimFirst bool) {
 	t.Helper()
 	db := newQRLogoutIntentTestDB(t)

@@ -274,8 +274,9 @@ func recoverCommittedQRLogout(t *testing.T, db *gorm.DB, cfg *config.Config, bas
 		var event struct {
 			Event      string
 			InstanceID string
+			Data       struct{ OnConnect *bool }
 		}
-		if err := json.NewDecoder(r.Body).Decode(&event); err != nil || event.Event != "LoggedOut" {
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil || event.Event != "LoggedOut" || event.Data.OnConnect == nil || !*event.Data.OnConnect {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -303,12 +304,18 @@ func recoverCommittedQRLogout(t *testing.T, db *gorm.DB, cfg *config.Config, bas
 	}
 	if err := db.Exec(`CREATE FUNCTION reject_recovery_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION 'fixture rejected scheduling'; END $$;
-		CREATE TRIGGER reject_recovery_schedule BEFORE INSERT ON qr_history_revocations
+		CREATE TRIGGER reject_recovery_schedule BEFORE UPDATE OF notification_due_at ON qr_history_revocations
 		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_recovery_schedule()`).Error; err != nil {
 		t.Fatal(err)
 	}
 	if current, err := instances.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil || !current {
 		t.Fatalf("fixture could not commit a notice before restart: %v", err)
+	}
+	var pendingIntent bool
+	if err := db.Raw(`SELECT notification_due_at IS NULL AND EXISTS (
+		SELECT FROM qr_logout_intents WHERE instance_id = ? AND on_connect IS TRUE)
+		FROM qr_history_revocations WHERE instance_id = ?`, id, id).Scan(&pendingIntent).Error; err != nil || !pendingIntent {
+		t.Fatalf("fixture did not leave an intent for recovery without scheduling the delivery: %v", err)
 	}
 	if err := db.Exec("DROP TRIGGER reject_recovery_schedule ON qr_history_revocations; DROP FUNCTION reject_recovery_schedule()").Error; err != nil {
 		t.Fatal(err)
@@ -342,8 +349,9 @@ func recoverCommittedQRLogout(t *testing.T, db *gorm.DB, cfg *config.Config, bas
 	}
 	for {
 		var completed bool
-		if err := db.WithContext(ctx).Raw(`SELECT notification_completed_at IS NOT NULL
-			FROM qr_history_revocations WHERE instance_id = ?`, id).Scan(&completed).Error; err != nil {
+		if err := db.WithContext(ctx).Raw(`SELECT notification_completed_at IS NOT NULL AND NOT EXISTS (
+			SELECT FROM qr_logout_intents WHERE instance_id = ?)
+			FROM qr_history_revocations WHERE instance_id = ?`, id, id).Scan(&completed).Error; err != nil {
 			t.Fatal(err)
 		}
 		if completed {

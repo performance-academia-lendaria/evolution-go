@@ -120,28 +120,31 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil {
 			return err
 		}
-		if err := retainQRHistoryRevocation(tx, job); err != nil {
+		notificationFields, err := qrLogoutSchemaPresent(tx)
+		if err != nil {
 			return err
 		}
-		if job.NotifyLogout {
-			// The proof and offline state are already staged. Only scheduling
-			// the notice runs under the shorter statement timeout.
-			notificationErr = tryScheduleQRLogoutNotification(tx, job)
-			if notificationErr == nil {
-				return nil
-			}
+		fresh, err := retainQRHistoryRevocation(tx, job, notificationFields)
+		if err != nil || !job.NotifyLogout {
+			return err
 		}
-		if notificationErr != nil {
-			// The fallback issues three statements. Leave room for timeout restoration,
-			// savepoint rollback if needed, and the outer revocation commit.
-			intentErr := withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
-				return recordQRLogoutIntent(intent, job)
-			})
-			if intentErr == nil {
-				notificationErr = nil
-			} else if !errors.Is(intentErr, ErrQRLogoutIntentSchema) {
-				notificationErr = errors.Join(notificationErr, intentErr)
-			}
+		// The proof and offline state are staged before the shorter scheduling attempt.
+		notificationErr = ErrQRLogoutNotificationSchema
+		if notificationFields {
+			notificationErr = tryScheduleQRLogoutNotification(tx, job, fresh)
+		}
+		if notificationErr == nil {
+			return nil
+		}
+		// The fallback issues three statements. Leave room for timeout restoration,
+		// savepoint rollback if needed, and the outer revocation commit.
+		intentErr := withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
+			return recordQRLogoutIntent(intent, job)
+		})
+		if intentErr == nil {
+			notificationErr = nil
+		} else if !errors.Is(intentErr, ErrQRLogoutIntentSchema) {
+			notificationErr = errors.Join(notificationErr, intentErr)
 		}
 		return nil
 	})
@@ -151,7 +154,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	return updated, notificationErr
 }
 
-func retainQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+func retainQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevocation, notificationFields bool) (bool, error) {
 	var retained bool
 	check := func() error {
 		row := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).Select("1")
@@ -160,19 +163,38 @@ func retainQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 	if err := check(); err != nil || retained {
 		// The proof can already exist even when a notification worker is
 		// holding its row lock. A plain read avoids waiting on that queue.
-		return err
+		return false, err
 	}
-	if err := tx.Omit("OnConnect", "NotificationDueAt").
-		Clauses(clause.OnConflict{DoNothing: true}).Create(&proof).Error; err != nil {
-		return err
+	values := map[string]any{
+		"instance_id": proof.InstanceID, "auth_store_id": proof.AuthStoreID, "auth_generation": proof.AuthGeneration,
+		"jid": proof.JID, "credential_fingerprint": proof.CredentialFingerprint, "client_name": proof.ClientName,
+		"claim_id": proof.ClaimID, "completed_at": proof.CompletedAt,
+	}
+	if !proof.ConfirmedAt.IsZero() {
+		values["confirmed_at"] = proof.ConfirmedAt
+	}
+	if !proof.RetryAt.IsZero() {
+		values["retry_at"] = proof.RetryAt
+	}
+	if notificationFields {
+		// Notification state starts empty even if the database has legacy defaults.
+		values["on_connect"] = nil
+		values["notification_due_at"] = nil
+		values["notification_completed_at"] = nil
+		values["notification_claim_id"] = nil
+		values["notification_confirmed_destinations"] = nil
+	}
+	insert := tx.Table("qr_history_revocations").Clauses(clause.OnConflict{DoNothing: true}).Create(values)
+	if insert.Error != nil {
+		return false, insert.Error
 	}
 	if err := check(); err != nil {
-		return err
+		return false, err
 	}
 	if !retained {
-		return errors.New("QR history revocation was not retained")
+		return false, errors.New("QR history revocation was not retained")
 	}
-	return nil
+	return insert.RowsAffected == 1, nil
 }
 
 func markQRHistoryRevocationOffline(tx *gorm.DB, job instance_model.QRHistoryRevocation, reason string) (bool, error) {

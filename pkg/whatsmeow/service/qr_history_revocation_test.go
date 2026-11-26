@@ -508,6 +508,21 @@ type revocationLookupFailure struct {
 	instance_repository.InstanceRepository
 }
 
+type delayedRevocationWrite struct {
+	instance_repository.InstanceRepository
+}
+
+func (r delayedRevocationWrite) RecordQRHistoryRevocation(ctx context.Context, job instance_model.QRHistoryRevocation, reason string) (bool, error) {
+	timer := time.NewTimer(2100 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-timer.C:
+		return r.InstanceRepository.RecordQRHistoryRevocation(ctx, job, reason)
+	}
+}
+
 func (revocationLookupFailure) WithQRLogoutAssignment(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance, *bool) error) error {
 	return context.DeadlineExceeded
 }
@@ -698,9 +713,11 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	}
 	allowNotificationUpdates := rejectQRHistoryNotificationScheduling(t, db)
 	makeDue()
+	recovery.instanceRepository = delayedRevocationWrite{repo}
 	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
 		t.Fatalf("the intent did not retain the handoff after scheduling was rejected: %v", err)
 	}
+	recovery.instanceRepository = repo
 	allowNotificationUpdates()
 	if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
 		t.Fatalf("rejected notification scheduling rolled back the offline revocation: %v", err)

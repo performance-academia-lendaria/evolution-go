@@ -84,21 +84,16 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 	})
 }
 
-func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, fresh bool) error {
 	return withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
-		available, err := qrLogoutSchemaPresent(schedule)
-		if err != nil {
-			return err
-		}
-		if !available {
-			return ErrQRLogoutNotificationSchema
-		}
-		completed, err := lockQRLogoutNotificationProof(schedule, proof)
-		if err != nil || completed {
-			return err
-		}
-		if err := restoreQRLogoutIntentMetadata(schedule, &proof); err != nil {
-			return err
+		if !fresh {
+			completed, err := lockQRLogoutNotificationProof(schedule, proof)
+			if err != nil || completed {
+				return err
+			}
+			if err := restoreQRLogoutIntentMetadata(schedule, &proof); err != nil {
+				return err
+			}
 		}
 		if err := scheduleQRLogoutNotification(schedule, proof); err != nil {
 			return err

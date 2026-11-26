@@ -26,6 +26,7 @@ type historyRevocationKey struct {
 }
 
 const historyRevocationReason = events.ConnectFailureLoggedOut
+const historyRevocationSaveTimeout = 8 * time.Second
 
 func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, dispatch func() bool) (bool, error) {
 	if event.Reason != historyRevocationReason {
@@ -58,7 +59,7 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, disp
 	if run.pairingDevices != nil {
 		job.queue = run.pairingDevices.HistoryQueue(id, proof)
 	}
-	handedOff, liveFallback, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job, 8*time.Second)
+	handedOff, liveFallback, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job)
 	emitLive := liveFallback && run.ctx.Err() == nil && dispatch()
 	if !handedOff {
 		if w, ok := mycli.service.(*whatsmeowService); ok {
@@ -78,7 +79,7 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, disp
 	return emitLive, err
 }
 
-func persistHistoryRevocation(ctx context.Context, repo instance_repository.InstanceRepository, job deferredHistoryRevocation, instanceTimeout time.Duration) (handedOff, liveFallback bool, err error) {
+func persistHistoryRevocation(ctx context.Context, repo instance_repository.InstanceRepository, job deferredHistoryRevocation) (handedOff, liveFallback bool, err error) {
 	var authErr error
 	var metadataSaved bool
 	var proofSaved bool
@@ -102,7 +103,7 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 		}
 	}
 	reason := historyRevocationReason.String()
-	save, cancel := context.WithTimeout(ctx, instanceTimeout)
+	save, cancel := context.WithTimeout(ctx, historyRevocationSaveTimeout)
 	current, err := repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
 	cancel()
 	authMayReconcile := proofSaved || (errors.Is(authErr, dbutil.ErrTxnCommit) && !errors.Is(authErr, qrauth.ErrPairingRolledBack))
@@ -143,7 +144,7 @@ func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) 
 			return false
 		}
 		pending := value.(deferredHistoryRevocation)
-		handedOff, _, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending, historyDatabaseTimeout)
+		handedOff, _, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending)
 		if handedOff {
 			w.deferredHistoryRevocations.CompareAndDelete(key, value)
 		}
@@ -201,7 +202,7 @@ func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, aut
 		OnConnect: job.OnConnect, NotifyLogout: !w.config.QRReceiptSchemasUnavailable,
 	}
 	reason := historyRevocationReason.String()
-	save, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
+	save, cancel := context.WithTimeout(ctx, historyRevocationSaveTimeout)
 	_, err = w.instanceRepository.RecordQRHistoryRevocation(save, revocation, reason)
 	cancel()
 	if errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
