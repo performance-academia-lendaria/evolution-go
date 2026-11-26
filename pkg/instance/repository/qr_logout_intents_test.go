@@ -1091,6 +1091,67 @@ func TestQRLogoutIntentClaimsLegacyJSONNull(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentLeasesMalformedProgressWithoutBlockingNextNotice(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	owner := "intent-test-" + uuid.NewString()
+	first := insertQRLogoutIntentFixture(t, db, owner)
+	second := insertQRLogoutIntentFixture(t, db, owner)
+	repo := NewInstanceRepository(db)
+	for _, proof := range []instance_model.QRHistoryRevocation{first, second} {
+		if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec(`UPDATE qr_history_revocations SET notification_confirmed_destinations = 'false'::jsonb,
+		notification_due_at = statement_timestamp() - interval '1 minute' WHERE instance_id = ?`, first.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
+	if err != nil || notice == nil || notice.InstanceID != first.InstanceID || notice.NotificationConfirmedDestinations != "false" {
+		t.Fatalf("could not lease the notice with malformed progress: %v", err)
+	}
+	notice, err = repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
+	if err != nil || notice == nil || notice.InstanceID != second.InstanceID {
+		t.Fatalf("malformed progress blocked the next notice: %v", err)
+	}
+}
+
+func TestQRLogoutIntentSchedulesWithoutIntentTablePermission(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	initial := proof
+	initial.NotifyLogout = false
+	if _, err := NewInstanceRepository(db).RecordQRHistoryRevocation(t.Context(), initial, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	role := pgx.Identifier{"qr_logout_" + strings.ReplaceAll(uuid.NewString(), "-", "")}.Sanitize()
+	if err := db.Exec("CREATE ROLE " + role).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP OWNED BY " + role + "; DROP ROLE " + role).Error; err != nil {
+			t.Error(err)
+		}
+	})
+	if err := db.Exec("GRANT SELECT, UPDATE ON instances, qr_history_revocations TO " + role).Error; err != nil {
+		t.Fatal(err)
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL ROLE " + role).Error; err != nil {
+			return err
+		}
+		_, err := NewInstanceRepository(tx).RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("intent table permissions blocked direct scheduling: %v", err)
+	}
+	notice, err := NewInstanceRepository(db).ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || !notice.IntentMetadataPending {
+		t.Fatalf("direct scheduling did not leave a notice with pending metadata: %v", err)
+	}
+}
+
 func TestQRLogoutIntentReplayPreservesMetadataSavedDuringTableLock(t *testing.T) {
 	t.Run("writable intent table", func(t *testing.T) {
 		checkQRLogoutIntentReplayPreservesMetadataSavedDuringTableLock(t, false)

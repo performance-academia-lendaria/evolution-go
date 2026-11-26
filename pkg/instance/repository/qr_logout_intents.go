@@ -167,7 +167,8 @@ func tryRestoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHisto
 		}
 		return readQRLogoutIntentMetadata(lookup, proof)
 	})
-	if qrLogoutIntentLockUnavailable(err) {
+	var pgError interface{ SQLState() string }
+	if qrLogoutIntentLockUnavailable(err) || (errors.As(err, &pgError) && pgError.SQLState() == "42501") {
 		return true, nil
 	}
 	return false, err
@@ -394,7 +395,7 @@ func transferQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocati
 	result := tx.Exec(`WITH scheduled AS (
 		UPDATE qr_history_revocations
 		SET on_connect = `+qrLogoutResolvedOnConnect+`,
-			notification_confirmed_destinations = `+qrLogoutConfirmedDestinations+` - ?::text,
+			notification_confirmed_destinations = `+qrLogoutProgressWithoutMarker+`,
 			notification_due_at = CASE WHEN isfinite(notification_due_at) THEN notification_due_at ELSE statement_timestamp() END
 		WHERE (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name) = (?, ?, ?, ?, ?, ?)
 			AND notification_completed_at IS NULL
