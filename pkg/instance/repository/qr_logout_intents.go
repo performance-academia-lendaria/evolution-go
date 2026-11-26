@@ -2,6 +2,7 @@ package instance_repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -82,6 +83,23 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 		proof.ClientName, proof.OnConnect, assignment).Error
 }
 
+func restoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) error {
+	if proof.OnConnect != nil {
+		return nil
+	}
+	available, err := qrLogoutIntentTable(tx)
+	if err != nil || !available {
+		return err
+	}
+	err = qrHistoryScope(tx.Table(qrLogoutIntentTableName), proof).
+		Where("client_name = ? AND on_connect IS NOT NULL", proof.ClientName).
+		Select("on_connect").Row().Scan(&proof.OnConnect)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
 func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner string) (bool, error) {
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
 	available, err := qrLogoutIntentTable(db)
@@ -108,6 +126,9 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 			return qrHistoryScope(db.Table(qrLogoutIntentTableName), &candidate).
 				Where("client_name = ?", owner)
 		}
+		postpone := func() error {
+			return scope(tx).Update("retry_at", gorm.Expr("statement_timestamp() + interval '5 seconds'")).Error
+		}
 		var intent instance_model.QRHistoryRevocation
 		err := scope(tx).Where("retry_at <= statement_timestamp()").
 			Select(qrLogoutIntentColumns).Take(&intent).Error
@@ -124,20 +145,23 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		if err == nil && active.Connected {
-			return scope(tx).Update("retry_at", gorm.Expr("statement_timestamp() + interval '5 seconds'")).Error
+		hasAssignment := err == nil
+		if hasAssignment && active.Connected {
+			return postpone()
 		}
-		if err == nil {
-			scheduleErr = tx.Transaction(func(schedule *gorm.DB) error {
-				return handoffQRLogoutIntent(schedule, intent)
-			})
-			if scheduleErr != nil {
-				return scope(tx).Update("retry_at", gorm.Expr("statement_timestamp() + interval '5 seconds'")).Error
+		scheduleErr = tx.Transaction(func(schedule *gorm.DB) error {
+			if hasAssignment {
+				if err := handoffQRLogoutIntent(schedule, intent); err != nil {
+					return err
+				}
 			}
+			// Keep the revocation and delivery records after either outcome.
+			return scope(schedule).Delete(&instance_model.QRHistoryRevocation{}).Error
+		})
+		if scheduleErr != nil {
+			return postpone()
 		}
-		// A completed handoff or an assignment that no longer matches is
-		// terminal for this intent. Keep the revocation and delivery records.
-		return scope(tx).Delete(&instance_model.QRHistoryRevocation{}).Error
+		return nil
 	})
 	return processed && err == nil, errors.Join(err, scheduleErr)
 }

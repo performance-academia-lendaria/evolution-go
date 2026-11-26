@@ -220,14 +220,27 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				FOR EACH ROW EXECUTE FUNCTION reject_intent_removal()`).Error; err != nil {
 				t.Fatal(err)
 			}
-			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); promoted ||
-				err == nil || !strings.Contains(err.Error(), "fixture intent removal rejected") {
+			removeBlockingTrigger := func() error {
+				return db.Exec("DROP TRIGGER IF EXISTS reject_intent_removal ON qr_logout_intents; DROP FUNCTION IF EXISTS reject_intent_removal()").Error
+			}
+			t.Cleanup(func() {
+				if err := removeBlockingTrigger(); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); err == nil || !strings.Contains(err.Error(), "fixture intent removal rejected") {
 				t.Fatalf("intent handoff committed when intent removal failed: %v", err)
 			}
 			if notice, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner, logoutClaimLease); err != nil || notice != nil {
 				t.Fatalf("notification became reservable after the handoff rolled back: %v", err)
 			}
-			if err := db.Exec("DROP TRIGGER reject_intent_removal ON qr_logout_intents; DROP FUNCTION reject_intent_removal()").Error; err != nil {
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); err != nil || promoted {
+				t.Fatalf("rejected intent removal bypassed its retry time: %v", err)
+			}
+			if err := removeBlockingTrigger(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec("UPDATE qr_logout_intents SET retry_at = statement_timestamp() WHERE instance_id = ?", id).Error; err != nil {
 				t.Fatal(err)
 			}
 			type promotionResult struct {
