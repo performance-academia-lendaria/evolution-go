@@ -400,7 +400,7 @@ func TestQRLogoutIntentAllowsABoundedSlowHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.Exec(`CREATE FUNCTION delay_test_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN PERFORM pg_sleep(0.25); RETURN NEW; END $$;
+		BEGIN PERFORM pg_sleep(0.6); RETURN NEW; END $$;
 		CREATE TRIGGER delay_test_handoff BEFORE UPDATE OF notification_due_at ON qr_history_revocations
 		FOR EACH ROW EXECUTE FUNCTION delay_test_handoff()`).Error; err != nil {
 		t.Fatal(err)
@@ -413,11 +413,88 @@ func TestQRLogoutIntentAllowsABoundedSlowHandoff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	if progressed, err := repo.PromoteQRLogoutIntent(ctx, proof.ClientName, &QRLogoutIntentCursor{}); !progressed || err != nil {
-		t.Fatalf("a 250 ms handoff was canceled even with two seconds available: %v", err)
+		t.Fatalf("a 600 ms handoff was canceled even with two seconds available: %v", err)
 	}
 	notice, err := repo.ClaimQRLogoutNotification(ctx, proof.ClientName, time.Minute)
 	if err != nil || notice == nil || notice.InstanceID != proof.InstanceID {
 		t.Fatalf("the bounded handoff did not schedule a delivery: %v", err)
+	}
+}
+
+func TestQRLogoutIntentPreservesRevocationWhenFallbackStalls(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	if err := db.Exec(`CREATE FUNCTION stall_test_intent_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$;
+		CREATE TRIGGER stall_test_intent_insert BEFORE INSERT ON qr_logout_intents
+		FOR EACH ROW EXECUTE FUNCTION stall_test_intent_insert()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER stall_test_intent_insert ON qr_logout_intents; DROP FUNCTION stall_test_intent_insert()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err == nil || ctx.Err() != nil {
+		t.Fatalf("the stalled fallback consumed the revocation transaction: %v", err)
+	}
+	instance, err := repo.GetInstanceByID(proof.InstanceID.String())
+	if err != nil || instance.Connected {
+		t.Fatalf("the fallback timeout did not preserve the offline state: %v", err)
+	}
+	var saved int64
+	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&saved).Error; err != nil || saved != 1 {
+		t.Fatalf("the fallback timeout did not preserve the revocation proof: %v", err)
+	}
+}
+
+func TestQRLogoutIntentRevisitsOlderWorkWhileNewWorkArrives(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	owner := "intent-test-" + uuid.NewString()
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+	capture := func() instance_model.QRHistoryRevocation {
+		proof := insertQRLogoutIntentFixture(t, db, owner)
+		if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err != nil {
+			t.Fatalf("could not capture the test intent: %v", err)
+		}
+		return proof
+	}
+	older := capture()
+	ready := capture()
+	if err := db.Exec("UPDATE qr_logout_intents SET retry_at = statement_timestamp() - interval '1 minute' WHERE instance_id = ?", older.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	block := db.Begin()
+	defer block.Rollback()
+	if err := block.Exec("SELECT id FROM instances WHERE id = ? FOR UPDATE", older.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	var cursor QRLogoutIntentCursor
+	if progressed, err := repo.PromoteQRLogoutIntent(t.Context(), owner, &cursor); !progressed || err != nil {
+		t.Fatalf("the unlocked intent did not advance: %v", err)
+	}
+	if err := block.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
+	if err != nil || notice == nil || notice.InstanceID != ready.InstanceID {
+		t.Fatalf("the test did not start with the older intent locked: %v", err)
+	}
+	capture()
+	if progressed, err := repo.PromoteQRLogoutIntent(t.Context(), owner, &cursor); progressed || err != nil {
+		t.Fatalf("the cursor consumed new work instead of finishing the current scan: %v", err)
+	}
+	if progressed, err := repo.PromoteQRLogoutIntent(t.Context(), owner, &cursor); !progressed || err != nil {
+		t.Fatalf("the worker did not revisit the unlocked intent: %v", err)
+	}
+	notice, err = repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
+	if err != nil || notice == nil || notice.InstanceID != older.InstanceID {
+		t.Fatalf("the worker skipped the unlocked older intent: %v", err)
 	}
 }
 

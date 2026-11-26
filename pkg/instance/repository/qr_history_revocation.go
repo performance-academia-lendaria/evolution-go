@@ -133,7 +133,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			return err
 		}
 		if notificationErr != nil {
-			intentErr := tx.Transaction(func(intent *gorm.DB) error {
+			intentErr := withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutWriteBudgetDivisor, func(intent *gorm.DB) error {
 				return recordQRLogoutIntent(intent, job)
 			})
 			if intentErr == nil {

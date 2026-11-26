@@ -37,11 +37,13 @@ func qrRevokedAssignment(tx *gorm.DB, proof instance_model.QRHistoryRevocation) 
 }
 
 const qrLogoutShortBudgetDivisor = 12
-const qrLogoutRelayBudgetDivisor = 3
+const qrLogoutWriteBudgetDivisor = 3
+const qrLogoutCallbackStatementLimit = 500 * time.Millisecond
+const qrLogoutRelayStatementLimit = 2 * time.Second
 
-func withQRLogoutSavepoint(db *gorm.DB, deadlineDivisor time.Duration, work func(*gorm.DB) error) error {
+func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor time.Duration, work func(*gorm.DB) error) error {
 	return db.Transaction(func(tx *gorm.DB) error {
-		budget := 500 * time.Millisecond
+		budget := statementLimit
 		if deadline, ok := tx.Statement.Context.Deadline(); ok {
 			// Leave time for the fallback and commit after the scheduling statements.
 			budget = min(budget, time.Until(deadline)/deadlineDivisor)
@@ -73,7 +75,7 @@ func withQRLogoutSavepoint(db *gorm.DB, deadlineDivisor time.Duration, work func
 }
 
 func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	return withQRLogoutSavepoint(tx, qrLogoutShortBudgetDivisor, func(schedule *gorm.DB) error {
+	return withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, func(schedule *gorm.DB) error {
 		available, err := qrLogoutSchemaPresent(schedule)
 		if err != nil {
 			return err

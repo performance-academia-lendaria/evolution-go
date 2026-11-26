@@ -23,11 +23,13 @@ const maxQRLogoutIntentsPerPoll = 32
 type qrLogoutIntentCandidate struct {
 	instance_model.QRHistoryRevocation `gorm:"embedded"`
 	RetryAt                            time.Time
+	ScannedAt                          time.Time
 }
 
 // QRLogoutIntentCursor belongs to one relay and advances through its host's eligible intents.
 type QRLogoutIntentCursor struct {
-	last qrLogoutIntentCandidate
+	last    qrLogoutIntentCandidate
+	through time.Time
 }
 
 func qrLogoutIntentTable(db *gorm.DB) (bool, error) {
@@ -140,8 +142,13 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 	var skippedInstances []uuid.UUID
 	var earlierFailure error
 	for range maxQRLogoutIntentsPerPoll {
-		query := db.Table(qrLogoutIntentTableName).Select(qrLogoutIntentColumns+", retry_at").
-			Where("client_name = ? AND retry_at <= statement_timestamp()", owner)
+		query := db.Table(qrLogoutIntentTableName).Select(qrLogoutIntentColumns+", retry_at, statement_timestamp() AS scanned_at").
+			Where("client_name = ?", owner)
+		if cursor.through.IsZero() {
+			query = query.Where("retry_at <= statement_timestamp()")
+		} else {
+			query = query.Where("retry_at <= ?", cursor.through)
+		}
 		if len(skippedInstances) != 0 {
 			query = query.Where("instance_id NOT IN ?", skippedInstances)
 		}
@@ -152,7 +159,7 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 		var candidate qrLogoutIntentCandidate
 		err := query.Order(qrLogoutIntentOrder).Take(&candidate).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			cursor.last = qrLogoutIntentCandidate{}
+			*cursor = QRLogoutIntentCursor{}
 			return false, earlierFailure
 		}
 		if err != nil {
@@ -160,6 +167,10 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 		}
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 25*time.Millisecond {
 			return false, earlierFailure
+		}
+		// A fixed cutoff prevents continuous arrivals from hiding work skipped earlier.
+		if cursor.through.IsZero() {
+			cursor.through = candidate.ScannedAt
 		}
 		cursor.last = candidate
 		processed, err := tryPromoteQRLogoutIntent(db, candidate.QRHistoryRevocation)
@@ -215,7 +226,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 				Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&row).Error
 		}
 		postpone := func() error {
-			return withQRLogoutSavepoint(tx, qrLogoutShortBudgetDivisor, func(retry *gorm.DB) error {
+			return withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, func(retry *gorm.DB) error {
 				if err := lockIntent(retry); err != nil {
 					return err
 				}
@@ -249,7 +260,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		if hasAssignment && active.Connected {
 			return postpone()
 		}
-		scheduleErr = withQRLogoutSavepoint(tx, qrLogoutRelayBudgetDivisor, func(schedule *gorm.DB) error {
+		scheduleErr = withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, qrLogoutWriteBudgetDivisor, func(schedule *gorm.DB) error {
 			if hasAssignment {
 				if err := handoffQRLogoutIntent(schedule, intent); err != nil {
 					return err

@@ -39,6 +39,9 @@ const logoutWorkTimeout = maxLogoutDestinations*(historyDeliveryTimeout+time.Sec
 const logoutClaimLease = logoutWorkTimeout + 15*time.Second
 const logoutWorkerLimit = 4
 
+// Leave room for a two-second handoff statement, rollback and rescheduling.
+const logoutIntentPollTimeout = 7 * time.Second
+
 // RecoverQRLogoutNotifications only uses the instance ledger and event
 // producers. It can deliver committed notices before opening the device store.
 func RecoverQRLogoutNotifications(ctx context.Context, stopClaims <-chan struct{}, cfg *config.Config, instances instance_repository.InstanceRepository,
@@ -60,7 +63,7 @@ func (w *whatsmeowService) resumeQRLogoutNotificationsUntil(ctx context.Context,
 	workers.Go(func() {
 		var cursor instance_repository.QRLogoutIntentCursor
 		w.drainQRLogoutWork(ctx, owner, stopClaims, func(ctx context.Context, owner string) (bool, error) {
-			move, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+			move, stop := context.WithTimeout(ctx, logoutIntentPollTimeout)
 			defer stop()
 			return w.instanceRepository.PromoteQRLogoutIntent(move, owner, &cursor)
 		})
