@@ -10,6 +10,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"gorm.io/gorm"
 )
 
@@ -321,6 +322,57 @@ func TestQRLogoutIntentSurvivesLockedNotificationRow(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentSuppliesKnownMetadataBeforeRelay(t *testing.T) {
+	t.Run("during claim", func(t *testing.T) { checkQRLogoutIntentSuppliesMetadata(t, false) })
+	t.Run("after claim", func(t *testing.T) { checkQRLogoutIntentSuppliesMetadata(t, true) })
+}
+
+func checkQRLogoutIntentSuppliesMetadata(t *testing.T, claimFirst bool) {
+	t.Helper()
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	legacy := proof
+	legacy.OnConnect = nil
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), legacy, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	var notice *instance_model.QRLogoutNotification
+	if claimFirst {
+		var err error
+		notice, err = repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+		if err != nil || notice == nil || notice.OnConnect != nil {
+			t.Fatalf("the test did not claim the legacy payload first: %v", err)
+		}
+	}
+	block := db.Begin()
+	defer block.Rollback()
+	if err := block.Exec("SELECT instance_id FROM qr_history_revocations WHERE instance_id = ? FOR UPDATE", proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatalf("the queued notice did not allow durable fallback metadata: %v", err)
+	}
+	if err := block.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	if !claimFirst {
+		var err error
+		notice, err = repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+		if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+			t.Fatalf("the delivery claimed the legacy payload before the relay could restore its metadata: %v", err)
+		}
+	}
+	if err := repo.WithQRLogoutAssignment(t.Context(), notice, func(_ *instance_model.Instance, onConnect *bool) error {
+		if onConnect == nil || !*onConnect {
+			return errors.New("delivery was authorized without the metadata saved by the callback")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestQRLogoutIntentSurvivesSchedulingStatementTimeout(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
@@ -610,30 +662,32 @@ func TestQRLogoutIntentPreservesStateIfInstanceSchemaIsMissing(t *testing.T) {
 	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Connection(func(conn *gorm.DB) error {
-		other := "unrelated_" + uuid.NewString()[:8]
-		if err := conn.Exec("CREATE SCHEMA " + other + "; CREATE TABLE " + other + ".instances (LIKE public.instances INCLUDING ALL)").Error; err != nil {
-			return err
-		}
-		defer conn.Exec("DROP SCHEMA " + other + " CASCADE")
-		if err := conn.Exec("SET search_path TO public, " + other).Error; err != nil {
-			return err
-		}
-		defer conn.Exec("RESET search_path")
-		if err := conn.Exec("ALTER TABLE public.instances RENAME TO fixture_instances").Error; err != nil {
-			return err
-		}
-		defer conn.Exec("ALTER TABLE public.fixture_instances RENAME TO instances")
-		relay := NewInstanceRepository(conn)
-		if promoted, err := relay.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &QRLogoutIntentCursor{}); promoted || !errors.Is(err, ErrQRHistoryRevocationSchema) {
-			t.Errorf("the relay used instances from another schema: %v", err)
-		}
-		var saved int64
-		if err := qrHistoryScope(conn.Table(qrLogoutIntentTableName), &proof).Count(&saved).Error; err != nil || saved != 1 {
-			t.Errorf("the relay discarded the existing intent without its assignment schema: %v", err)
-		}
-		return nil
-	}); err != nil {
+	fixture := db.Begin()
+	defer fixture.Rollback()
+	var fixtureSchema string
+	if err := fixture.Raw("SELECT current_schema()").Row().Scan(&fixtureSchema); err != nil {
 		t.Fatal(err)
+	}
+	fixtureTable := pgx.Identifier{fixtureSchema, "instances"}.Sanitize()
+	other := pgx.Identifier{"unrelated_" + uuid.NewString()[:8]}.Sanitize()
+	if err := fixture.Exec("CREATE SCHEMA " + other).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.Exec("CREATE TABLE " + other + ".instances (LIKE " + fixtureTable + " INCLUDING ALL)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.Exec("SELECT set_config('search_path', ?, true)", pgx.Identifier{fixtureSchema}.Sanitize()+", "+other).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.Exec("ALTER TABLE " + fixtureTable + " RENAME TO fixture_instances").Error; err != nil {
+		t.Fatal(err)
+	}
+	relay := NewInstanceRepository(fixture)
+	if promoted, err := relay.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &QRLogoutIntentCursor{}); promoted || !errors.Is(err, ErrQRHistoryRevocationSchema) {
+		t.Errorf("the relay used instances from another schema: %v", err)
+	}
+	var saved int64
+	if err := qrHistoryScope(fixture.Table(qrLogoutIntentTableName), &proof).Count(&saved).Error; err != nil || saved != 1 {
+		t.Errorf("the relay discarded the existing intent without its assignment schema: %v", err)
 	}
 }

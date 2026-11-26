@@ -164,6 +164,11 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 			Order("notification_due_at, instance_id").Take(&job).Error; err != nil {
 			return err
 		}
+		if job.OnConnect == nil {
+			if err := restoreQRLogoutIntentMetadata(tx, &job.QRHistoryRevocation); err != nil {
+				return err
+			}
+		}
 		job.NotificationClaimID = uuid.New()
 		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job.QRHistoryRevocation).
 			Updates(map[string]any{
@@ -186,12 +191,24 @@ func qrLogoutClaim(tx *gorm.DB, job *instance_model.QRLogoutNotification) *gorm.
 			job.ClientName, job.NotificationClaimID)
 }
 
-func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance) error) error {
-	return i.withQRLogoutNotification(ctx, job, func(_ *gorm.DB, current *instance_model.Instance) error {
+func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance, *bool) error) error {
+	return i.withQRLogoutNotification(ctx, job, func(tx *gorm.DB, current *instance_model.Instance) error {
 		if current == nil {
 			return ErrQRLogoutAssignmentChanged
 		}
-		return use(current)
+		proof := job.QRHistoryRevocation
+		if proof.OnConnect == nil {
+			// A replay may have supplied metadata after this delivery was claimed.
+			if err := qrLogoutClaim(tx, job).Select("on_connect").Row().Scan(&proof.OnConnect); err != nil {
+				return err
+			}
+			if proof.OnConnect == nil {
+				if err := restoreQRLogoutIntentMetadata(tx, &proof); err != nil {
+					return err
+				}
+			}
+		}
+		return use(current, proof.OnConnect)
 	})
 }
 

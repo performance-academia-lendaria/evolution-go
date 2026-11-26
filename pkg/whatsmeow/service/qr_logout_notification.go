@@ -42,6 +42,8 @@ const logoutWorkerLimit = 4
 // Leave room for a two-second handoff statement, rollback and rescheduling.
 const logoutIntentPollTimeout = 7 * time.Second
 
+var errQRLogoutMetadataChanged = errors.New("QR logout metadata changed before delivery")
+
 // RecoverQRLogoutNotifications only uses the instance ledger and event
 // producers. It can deliver committed notices before opening the device store.
 func RecoverQRLogoutNotifications(ctx context.Context, stopClaims <-chan struct{}, cfg *config.Config, instances instance_repository.InstanceRepository,
@@ -124,9 +126,11 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 
 func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_model.QRLogoutNotification) error {
 	var instance *instance_model.Instance
+	var onConnect *bool
 	read, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
-	err := w.instanceRepository.WithQRLogoutAssignment(read, job, func(current *instance_model.Instance) error {
+	err := w.instanceRepository.WithQRLogoutAssignment(read, job, func(current *instance_model.Instance, metadata *bool) error {
 		instance = current
+		onConnect = metadata
 		return nil
 	})
 	stop()
@@ -137,7 +141,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		w.userInfoCache.Delete(instance.Token)
 	}
 
-	payload, err := logoutPayload(instance, job.OnConnect)
+	payload, err := logoutPayload(instance, onConnect)
 	if err != nil {
 		return err
 	}
@@ -179,16 +183,19 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		deadline, _ := hold.Deadline()
 		send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
 		err := destination.send(send, payload, eventID, func(dispatch func() error) error {
-			return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance) error {
+			return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
 				if err := checkRoute(current); err != nil {
 					return err
+				}
+				if metadata != nil && (onConnect == nil || *metadata != *onConnect) {
+					return errQRLogoutMetadataChanged
 				}
 				return dispatch()
 			})
 		})
 		stop()
 		cancel()
-		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
+		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) || errors.Is(err, errQRLogoutMetadataChanged) {
 			return err
 		}
 		if err != nil {

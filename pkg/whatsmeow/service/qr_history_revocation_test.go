@@ -508,7 +508,7 @@ type revocationLookupFailure struct {
 	instance_repository.InstanceRepository
 }
 
-func (revocationLookupFailure) WithQRLogoutAssignment(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance) error) error {
+func (revocationLookupFailure) WithQRLogoutAssignment(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance, *bool) error) error {
 	return context.DeadlineExceeded
 }
 

@@ -106,6 +106,7 @@ type logoutRetryRepository struct {
 	instance_repository.InstanceRepository
 	job      *instance_model.QRLogoutNotification
 	instance *instance_model.Instance
+	metadata func() *bool
 	save     func(string) error
 	complete func()
 }
@@ -114,11 +115,14 @@ func (r logoutRetryRepository) ClaimQRLogoutNotification(_ context.Context, _ st
 	return r.job, nil
 }
 
-func (r logoutRetryRepository) WithQRLogoutAssignment(ctx context.Context, _ *instance_model.QRLogoutNotification, use func(*instance_model.Instance) error) error {
+func (r logoutRetryRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance, *bool) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return use(r.instance)
+	if r.metadata != nil {
+		return use(r.instance, r.metadata())
+	}
+	return use(r.instance, job.OnConnect)
 }
 
 func (r logoutRetryRepository) SaveQRLogoutProgress(_ context.Context, _ *instance_model.QRLogoutNotification, progress string) error {
@@ -129,7 +133,7 @@ func (r logoutRetryRepository) SaveQRLogoutProgress(_ context.Context, _ *instan
 }
 
 func (r logoutRetryRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
-	if err := r.WithQRLogoutAssignment(ctx, job, check); err != nil {
+	if err := r.WithQRLogoutAssignment(ctx, job, func(instance *instance_model.Instance, _ *bool) error { return check(instance) }); err != nil {
 		return err
 	}
 	r.complete()
@@ -137,6 +141,37 @@ func (r logoutRetryRepository) CompleteQRLogoutNotification(ctx context.Context,
 }
 
 type timeoutLogoutWebhook struct{ producer_interfaces.Producer }
+
+func TestLogoutRebuildsThePayloadWhenMetadataArrivesBeforeSend(t *testing.T) {
+	known := true
+	reads := 0
+	delivered := 0
+	job := &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}"}
+	repo := logoutRetryRepository{
+		instance: &instance_model.Instance{Events: "CONNECTION", RabbitmqEnable: "enabled"},
+		metadata: func() *bool {
+			reads++
+			if reads == 1 {
+				return nil
+			}
+			return &known
+		},
+		complete: func() {},
+	}
+	worker := &whatsmeowService{
+		instanceRepository: repo, config: &config.Config{},
+		rabbitmqProducer: logoutFixtureBroker{publish: func(context.Context, string, string) error {
+			delivered++
+			return nil
+		}},
+	}
+	if err := worker.deliverQRLogout(t.Context(), job); !errors.Is(err, errQRLogoutMetadataChanged) || delivered != 0 {
+		t.Fatalf("the worker dispatched the payload prepared before the metadata arrived: %v", err)
+	}
+	if err := worker.deliverQRLogout(t.Context(), job); err != nil || delivered != 1 {
+		t.Fatalf("the corrected payload was not dispatched: %v", err)
+	}
+}
 
 func (timeoutLogoutWebhook) HistoryDestinations(local string) []string {
 	return []string{"https://global.fixture.invalid", local}
@@ -212,7 +247,7 @@ func (r logoutDrainRepository) ClaimQRLogoutNotification(context.Context, string
 	}
 }
 
-func (r logoutDrainRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance) error) error {
+func (r logoutDrainRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance, *bool) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -221,7 +256,7 @@ func (r logoutDrainRepository) WithQRLogoutAssignment(ctx context.Context, job *
 		instance.Events = "CONNECTION"
 		instance.RabbitmqEnable = "enabled"
 	}
-	return use(instance)
+	return use(instance, job.OnConnect)
 }
 
 func (r logoutDrainRepository) SaveQRLogoutProgress(ctx context.Context, _ *instance_model.QRLogoutNotification, _ string) error {
@@ -229,7 +264,7 @@ func (r logoutDrainRepository) SaveQRLogoutProgress(ctx context.Context, _ *inst
 }
 
 func (r logoutDrainRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
-	if err := r.WithQRLogoutAssignment(ctx, job, check); err != nil {
+	if err := r.WithQRLogoutAssignment(ctx, job, func(instance *instance_model.Instance, _ *bool) error { return check(instance) }); err != nil {
 		return err
 	}
 	r.completed <- job.InstanceID
