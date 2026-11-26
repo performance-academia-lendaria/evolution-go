@@ -8,5 +8,8 @@ var historyRevocationSchema string
 //go:embed qr_logout_notifications.sql
 var logoutNotificationSchema string
 
+//go:embed qr_logout_intents.sql
+var logoutIntentSchema string
+
 // QRHistoryRevocationSchema is applied by the explicit QR instance migration.
-var QRHistoryRevocationSchema = historyRevocationSchema + "\n" + logoutNotificationSchema
+var QRHistoryRevocationSchema = historyRevocationSchema + "\n" + logoutNotificationSchema + "\n" + logoutIntentSchema
