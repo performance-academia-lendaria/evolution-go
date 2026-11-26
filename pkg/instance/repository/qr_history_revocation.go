@@ -120,22 +120,21 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil {
 			return err
 		}
+		if err := retainQRHistoryRevocation(tx, job); err != nil {
+			return err
+		}
 		if job.NotifyLogout {
-			// Persist a new notice in the same insert as the revocation.
-			// The savepoint still lets cleanup commit if the notification
-			// schema is not ready or scheduling an existing row fails.
+			// The proof and offline state are already staged. Only scheduling
+			// the notice runs under the shorter statement timeout.
 			notificationErr = tryScheduleQRLogoutNotification(tx, job)
 			if notificationErr == nil {
 				return nil
 			}
 		}
-		if err := retainQRHistoryRevocation(tx, job); err != nil {
-			return err
-		}
 		if notificationErr != nil {
 			// The fallback issues three statements. Leave room for timeout restoration,
 			// savepoint rollback if needed, and the outer revocation commit.
-			intentErr := withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutFallbackCommitReserve, func(intent *gorm.DB) error {
+			intentErr := withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
 				return recordQRLogoutIntent(intent, job)
 			})
 			if intentErr == nil {

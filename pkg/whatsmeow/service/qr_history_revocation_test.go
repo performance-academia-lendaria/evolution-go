@@ -191,7 +191,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if job, err := repo.ClaimQRHistoryRevocation(ctx, receiptTestOwner); err != nil || job != nil {
 				t.Fatalf("ambiguous logout scheduled cleanup: %v", err)
 			}
-			allowScheduling := rejectQRHistoryNotificationScheduling(t, db, true)
+			allowScheduling := rejectQRHistoryNotificationScheduling(t, db)
 			killAfterQRHistoryRevocation(t, schema, id)
 			var intentCount int64
 			if err := db.Table("qr_logout_intents").
@@ -696,7 +696,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
 		t.Fatal(err)
 	}
-	allowNotificationUpdates := rejectQRHistoryNotificationScheduling(t, db, false)
+	allowNotificationUpdates := rejectQRHistoryNotificationScheduling(t, db)
 	makeDue()
 	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
 		t.Fatalf("the intent did not retain the handoff after scheduling was rejected: %v", err)
@@ -873,7 +873,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	t.Log("revocation and purge survived process death with the instance store unavailable and reconciled without altering a replacement credential")
 }
 
-func rejectQRHistoryNotificationScheduling(t *testing.T, db *gorm.DB, rejectInsert bool) func() {
+func rejectQRHistoryNotificationScheduling(t *testing.T, db *gorm.DB) func() {
 	t.Helper()
 	if err := db.Exec(`CREATE FUNCTION reject_fixture_notification() RETURNS trigger LANGUAGE plpgsql AS $$
 			BEGIN RAISE EXCEPTION 'fixture notification update rejected'; END;
@@ -882,14 +882,8 @@ func rejectQRHistoryNotificationScheduling(t *testing.T, db *gorm.DB, rejectInse
 		FOR EACH ROW EXECUTE FUNCTION reject_fixture_notification();`).Error; err != nil {
 		t.Fatal(err)
 	}
-	if rejectInsert {
-		if err := db.Exec(`CREATE TRIGGER reject_fixture_notification_insert BEFORE INSERT ON qr_history_revocations
-			FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_fixture_notification()`).Error; err != nil {
-			t.Fatal(err)
-		}
-	}
 	return func() {
-		if err := db.Exec("DROP TRIGGER IF EXISTS reject_fixture_notification_insert ON qr_history_revocations; DROP TRIGGER reject_fixture_notification ON qr_history_revocations; DROP FUNCTION reject_fixture_notification()").Error; err != nil {
+		if err := db.Exec("DROP TRIGGER reject_fixture_notification ON qr_history_revocations; DROP FUNCTION reject_fixture_notification()").Error; err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -80,9 +80,17 @@ func insertQRLogoutIntentFixture(t *testing.T, db *gorm.DB, owner string) instan
 func rejectQRLogoutIntentSchedule(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.Exec(`CREATE FUNCTION reject_test_intent_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN RAISE EXCEPTION 'fixture scheduling rejected'; END $$;
-		CREATE TRIGGER reject_test_intent_schedule BEFORE INSERT ON qr_history_revocations
-		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_test_intent_schedule()`).Error; err != nil {
+		BEGIN
+			IF NOT EXISTS (SELECT 1 FROM qr_logout_intents intent
+				WHERE (intent.instance_id, intent.auth_store_id, intent.auth_generation, intent.jid, intent.credential_fingerprint)
+				= (NEW.instance_id, NEW.auth_store_id, NEW.auth_generation, NEW.jid, NEW.credential_fingerprint)) THEN
+				RAISE EXCEPTION 'fixture scheduling rejected';
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER reject_test_intent_schedule BEFORE UPDATE OF notification_due_at ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL AND NEW.notification_claim_id IS NOT DISTINCT FROM OLD.notification_claim_id)
+		EXECUTE FUNCTION reject_test_intent_schedule()`).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -194,7 +202,7 @@ func TestQRLogoutIntentCapturesASilentlySuppressedSchedule(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
 	if err := db.Exec(`CREATE FUNCTION suppress_test_schedule() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
-		CREATE TRIGGER suppress_test_schedule BEFORE INSERT ON qr_history_revocations
+		CREATE TRIGGER suppress_test_schedule BEFORE UPDATE OF notification_due_at ON qr_history_revocations
 		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION suppress_test_schedule()`).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +500,7 @@ func TestQRLogoutIntentSurvivesSchedulingStatementTimeout(t *testing.T) {
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
 	if err := db.Exec(`CREATE FUNCTION stall_test_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$;
-		CREATE TRIGGER stall_test_schedule BEFORE INSERT ON qr_history_revocations
+		CREATE TRIGGER stall_test_schedule BEFORE UPDATE OF notification_due_at ON qr_history_revocations
 		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION stall_test_schedule()`).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -598,11 +606,16 @@ func TestQRLogoutIntentLetsASlowHandoffFinishOnRetry(t *testing.T) {
 	if err := db.Exec(`CREATE FUNCTION slow_test_retry_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN PERFORM pg_sleep(3); RETURN NEW; END $$;
 		CREATE TRIGGER slow_test_retry_handoff BEFORE UPDATE OF on_connect ON qr_history_revocations
-		FOR EACH ROW EXECUTE FUNCTION slow_test_retry_handoff()`).Error; err != nil {
+		FOR EACH ROW EXECUTE FUNCTION slow_test_retry_handoff();
+		CREATE FUNCTION delay_test_retry_timestamp() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(0.7); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_retry_timestamp BEFORE UPDATE OF retry_at ON qr_logout_intents
+		FOR EACH ROW EXECUTE FUNCTION delay_test_retry_timestamp()`).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := db.Exec("DROP TRIGGER slow_test_retry_handoff ON qr_history_revocations; DROP FUNCTION slow_test_retry_handoff()").Error; err != nil {
+		if err := db.Exec(`DROP TRIGGER slow_test_retry_handoff ON qr_history_revocations; DROP FUNCTION slow_test_retry_handoff();
+			DROP TRIGGER delay_test_retry_timestamp ON qr_logout_intents; DROP FUNCTION delay_test_retry_timestamp()`).Error; err != nil {
 			t.Error(err)
 		}
 	})
@@ -623,6 +636,39 @@ func TestQRLogoutIntentLetsASlowHandoffFinishOnRetry(t *testing.T) {
 	notice, err := repo.ClaimQRLogoutNotification(retry, proof.ClientName, time.Minute)
 	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
 		t.Fatalf("the retried handoff did not publish the original metadata: %v", err)
+	}
+}
+
+func TestQRLogoutIntentCommitsASlowRevocationProofOnlyOnce(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION delay_test_proof_creation() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(1.87); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_proof_creation BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION delay_test_proof_creation()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER delay_test_proof_creation ON qr_history_revocations; DROP FUNCTION delay_test_proof_creation()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || ctx.Err() != nil {
+		t.Fatalf("the attempt to schedule delivery used the revocation proof deadline: %v", err)
+	}
+	var retained int64
+	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("the revocation proof did not commit: %v", err)
+	}
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatalf("the existing proof did not allow notification retry: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("retry could not deliver the known notice: %v", err)
 	}
 }
 
@@ -662,7 +708,7 @@ func TestQRLogoutIntentUsesTheAvailableCallbackBudget(t *testing.T) {
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
 	if err := db.Exec(`CREATE FUNCTION delay_test_intent_write() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN PERFORM pg_sleep(0.7); RETURN NEW; END $$;
-		CREATE TRIGGER delay_test_direct_schedule BEFORE INSERT ON qr_history_revocations
+		CREATE TRIGGER delay_test_direct_schedule BEFORE UPDATE OF notification_due_at ON qr_history_revocations
 		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION delay_test_intent_write();
 		CREATE TRIGGER delay_test_fallback_write BEFORE INSERT ON qr_logout_intents
 		FOR EACH ROW EXECUTE FUNCTION delay_test_intent_write()`).Error; err != nil {
