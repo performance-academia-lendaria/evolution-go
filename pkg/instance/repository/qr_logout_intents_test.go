@@ -1540,6 +1540,32 @@ func TestQRLogoutIntentDirectFallbackSurvivesInterruptionAfterProofCommit(t *tes
 	})
 }
 
+func TestQRLogoutIntentVeryShortDeadlineLeavesTheProofTimeToCommit(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION delay_test_very_short_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(0.155); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_very_short_proof BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION delay_test_very_short_proof()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER delay_test_very_short_proof ON qr_history_revocations; DROP FUNCTION delay_test_very_short_proof()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Millisecond)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current {
+		t.Fatalf("the proof did not commit in the very short deadline: %v", err)
+	}
+	var retained int64
+	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("the database did not retain the proof: %v", err)
+	}
+}
+
 func checkQRLogoutIntentDirectFallbackSurvivesInterruption(t *testing.T, deadline, proofDelay time.Duration) {
 	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
