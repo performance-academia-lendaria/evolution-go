@@ -53,6 +53,8 @@ var qrDBLogger = gorm_logger.New(log.New(os.Stderr, "", log.LstdFlags), gorm_log
 	LogLevel: gorm_logger.Error, IgnoreRecordNotFoundError: true, ParameterizedQueries: true,
 })
 
+const qrInstanceLockNamespace = 1299755
+
 // The lock also covers an absent row, including a create racing a retirement.
 func (i *instanceRepository) withQRInstance(ctx context.Context, id string, run func(*gorm.DB) error) error {
 	return i.withQRInstanceLock(ctx, id, false, run)
@@ -63,7 +65,7 @@ func (i *instanceRepository) withQRInstanceLock(ctx context.Context, id string, 
 		id = parsed.String()
 	}
 	return i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockQRScope(tx, id, 1299755, shared); err != nil {
+		if err := lockQRScope(tx, id, qrInstanceLockNamespace, shared); err != nil {
 			return err
 		}
 		return run(tx)

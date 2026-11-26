@@ -1,12 +1,14 @@
 package instance_repository
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 func TestQRLogoutIntentKeepsMetadataOnDirectRetry(t *testing.T) {
@@ -18,32 +20,10 @@ func TestQRLogoutIntentKeepsMetadataOnDirectRetry(t *testing.T) {
 	if err := db.Exec(QRHistoryRevocationSchema).Error; err != nil {
 		t.Fatal(err)
 	}
-	id, store, generation := uuid.New(), uuid.New(), uuid.New()
-	owner := "intent-test-" + id.String()
-	jid, fingerprint := "15551234567:42@s.whatsapp.net", strings.Repeat("a", 64)
-	if err := db.Exec(`INSERT INTO instances (id, name, token, jid, client_name, connected,
-		qr_auth_store_id, qr_auth_generation, qr_credential_fingerprint)
-		VALUES (?, ?, ?, ?, ?, true, ?, ?, ?)`,
-		id, owner, owner, jid, owner, store, generation, fingerprint).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Exec(`CREATE FUNCTION reject_test_intent_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN RAISE EXCEPTION 'fixture scheduling rejected'; END $$;
-		CREATE TRIGGER reject_test_intent_schedule BEFORE INSERT ON qr_history_revocations
-		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_test_intent_schedule()`).Error; err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := db.Exec("DROP TRIGGER IF EXISTS reject_test_intent_schedule ON qr_history_revocations; DROP FUNCTION IF EXISTS reject_test_intent_schedule()").Error; err != nil {
-			t.Error(err)
-		}
-	})
+	owner := "intent-test-" + uuid.NewString()
+	proof := insertQRLogoutIntentFixture(t, db, owner)
+	rejectQRLogoutIntentSchedule(t, db)
 	repo := NewInstanceRepository(db)
-	onConnect := true
-	proof := instance_model.QRHistoryRevocation{
-		InstanceID: id, AuthStoreID: store, AuthGeneration: generation, JID: jid, CredentialFingerprint: fingerprint,
-		ClientName: owner, OnConnect: &onConnect, NotifyLogout: true,
-	}
 	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil || !current {
 		t.Fatalf("could not preserve the original intent: %v", err)
 	}
@@ -55,7 +35,120 @@ func TestQRLogoutIntentKeepsMetadataOnDirectRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	notice, err := repo.ClaimQRLogoutNotification(ctx, owner, time.Minute)
-	if err != nil || notice == nil || notice.InstanceID != id || notice.OnConnect == nil || !*notice.OnConnect {
+	if err != nil || notice == nil || notice.InstanceID != proof.InstanceID || notice.OnConnect == nil || !*notice.OnConnect {
 		t.Fatalf("direct scheduling overtook the metadata saved in the intent: %v", err)
+	}
+}
+
+func insertQRLogoutIntentFixture(t *testing.T, db *gorm.DB, owner string) instance_model.QRHistoryRevocation {
+	t.Helper()
+	id, store, generation := uuid.New(), uuid.New(), uuid.New()
+	jid, fingerprint := "15551234567:42@s.whatsapp.net", strings.Repeat("a", 64)
+	if err := db.Exec(`INSERT INTO instances (id, name, token, jid, client_name, connected,
+		qr_auth_store_id, qr_auth_generation, qr_credential_fingerprint)
+		VALUES (?, ?, ?, ?, ?, true, ?, ?, ?)`,
+		id, id.String(), id.String(), jid, owner, store, generation, fingerprint).Error; err != nil {
+		t.Fatal(err)
+	}
+	onConnect := true
+	return instance_model.QRHistoryRevocation{
+		InstanceID: id, AuthStoreID: store, AuthGeneration: generation, JID: jid, CredentialFingerprint: fingerprint,
+		ClientName: owner, OnConnect: &onConnect, NotifyLogout: true,
+	}
+}
+
+func rejectQRLogoutIntentSchedule(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	if err := db.Exec(`CREATE FUNCTION reject_test_intent_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'fixture scheduling rejected'; END $$;
+		CREATE TRIGGER reject_test_intent_schedule BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_test_intent_schedule()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER IF EXISTS reject_test_intent_schedule ON qr_history_revocations; DROP FUNCTION IF EXISTS reject_test_intent_schedule()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestQRLogoutIntentRequiresDurableFallback(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	if err := db.AutoMigrate(&instance_model.QRInstanceState{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(QRHistoryRevocationSchema).Error; err != nil {
+		t.Fatal(err)
+	}
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	if err := db.Exec(`CREATE FUNCTION suppress_test_intent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+		CREATE TRIGGER suppress_test_intent BEFORE INSERT ON qr_logout_intents
+		FOR EACH ROW EXECUTE FUNCTION suppress_test_intent()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER suppress_test_intent ON qr_logout_intents; DROP FUNCTION suppress_test_intent()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err == nil {
+		t.Fatalf("revocation acknowledged an intent that PostgreSQL suppressed: %v", err)
+	}
+	current, err := repo.GetInstanceByID(proof.InstanceID.String())
+	if err != nil || current.Connected {
+		t.Fatalf("failed intent capture rolled back the proof's offline state: %v", err)
+	}
+	var proofCount int64
+	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&proofCount).Error; err != nil || proofCount != 1 {
+		t.Fatalf("failed intent capture rolled back the revocation proof: %v", err)
+	}
+}
+
+func TestQRLogoutIntentSkipsLockedInstance(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	if err := db.AutoMigrate(&instance_model.QRInstanceState{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(QRHistoryRevocationSchema).Error; err != nil {
+		t.Fatal(err)
+	}
+	for name, lock := range map[string]string{
+		"advisory": "SELECT pg_advisory_xact_lock(hashtextextended(?::text, 1299755))",
+		"row":      "SELECT id FROM instances WHERE id = ? FOR UPDATE",
+	} {
+		t.Run(name, func(t *testing.T) {
+			owner := "intent-test-" + uuid.NewString()
+			locked := insertQRLogoutIntentFixture(t, db, owner)
+			ready := insertQRLogoutIntentFixture(t, db, owner)
+			rejectQRLogoutIntentSchedule(t, db)
+			repo := NewInstanceRepository(db)
+			for _, proof := range []instance_model.QRHistoryRevocation{locked, ready} {
+				if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil || !current {
+					t.Fatalf("could not preserve the test intent: %v", err)
+				}
+			}
+			if err := db.Exec("DROP TRIGGER reject_test_intent_schedule ON qr_history_revocations").Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec("UPDATE qr_logout_intents SET retry_at = statement_timestamp() - interval '1 minute' WHERE instance_id = ?", locked.InstanceID).Error; err != nil {
+				t.Fatal(err)
+			}
+			block := db.Begin()
+			defer block.Rollback()
+			if err := block.Exec(lock, locked.InstanceID).Error; err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, owner); err != nil || !promoted {
+				t.Fatalf("an earlier locked intent prevented recovery of a different instance: %v", err)
+			}
+			notice, err := repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
+			if err != nil || notice == nil || notice.InstanceID != ready.InstanceID {
+				t.Fatalf("wrong notice promoted while the older intent was locked: %v", err)
+			}
+		})
 	}
 }
