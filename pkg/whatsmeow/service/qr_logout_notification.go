@@ -58,10 +58,11 @@ func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owne
 func (w *whatsmeowService) resumeQRLogoutNotificationsUntil(ctx context.Context, owner string, stopClaims <-chan struct{}) {
 	var workers sync.WaitGroup
 	workers.Go(func() {
+		var cursor instance_repository.QRLogoutIntentCursor
 		w.drainQRLogoutWork(ctx, owner, stopClaims, func(ctx context.Context, owner string) (bool, error) {
 			move, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 			defer stop()
-			return w.instanceRepository.PromoteQRLogoutIntent(move, owner)
+			return w.instanceRepository.PromoteQRLogoutIntent(move, owner, &cursor)
 		})
 	})
 	for range logoutWorkerLimit {

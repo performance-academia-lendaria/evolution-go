@@ -149,7 +149,7 @@ func TestQRLogoutIntentSkipsLockedInstance(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			if promoted, err := repo.PromoteQRLogoutIntent(ctx, owner); err != nil || !promoted {
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, owner, &QRLogoutIntentCursor{}); err != nil || !promoted {
 				t.Fatalf("an earlier locked intent prevented recovery of a different instance: %v", err)
 			}
 			notice, err := repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
@@ -181,10 +181,11 @@ func TestQRLogoutIntentBacksOffASuppressedDelete(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName); !promoted || !errors.Is(err, gorm.ErrRecordNotFound) {
+	var cursor QRLogoutIntentCursor
+	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &cursor); !promoted || !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("a suppressed delete falsely completed the stale intent: %v", err)
 	}
-	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName); err != nil || promoted {
+	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &cursor); err != nil || promoted {
 		t.Fatalf("a suppressed delete kept the same intent immediately eligible: %v", err)
 	}
 }
@@ -258,7 +259,7 @@ func checkQRLogoutIntentSkipsAnItemThatCannotBePostponed(t *testing.T, sameInsta
 			t.Error(err)
 		}
 	})
-	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), owner); !promoted || !errors.Is(err, gorm.ErrRecordNotFound) {
+	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), owner, &QRLogoutIntentCursor{}); !promoted || !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("the blocked update prevented the next intent or went unreported: %v", err)
 	}
 	notice, err := repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
@@ -377,15 +378,150 @@ func TestQRLogoutIntentPostponesASlowHandoff(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if progressed, err := repo.PromoteQRLogoutIntent(ctx, owner); !progressed || err == nil || ctx.Err() != nil {
+	var cursor QRLogoutIntentCursor
+	if progressed, err := repo.PromoteQRLogoutIntent(ctx, owner, &cursor); !progressed || err == nil || ctx.Err() != nil {
 		t.Fatalf("the slow handoff used the worker's entire deadline: %v", err)
 	}
-	if progressed, err := repo.PromoteQRLogoutIntent(ctx, owner); !progressed || err != nil {
+	if progressed, err := repo.PromoteQRLogoutIntent(ctx, owner, &cursor); !progressed || err != nil {
 		t.Fatalf("the next intent was blocked by the slow handoff: %v", err)
 	}
 	notice, err := repo.ClaimQRLogoutNotification(ctx, owner, time.Minute)
 	if err != nil || notice == nil || notice.InstanceID != ready.InstanceID {
 		t.Fatalf("the worker did not offer the healthy intent: %v", err)
+	}
+}
+
+func TestQRLogoutIntentAllowsABoundedSlowHandoff(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION delay_test_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(0.25); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_handoff BEFORE UPDATE OF notification_due_at ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION delay_test_handoff()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER delay_test_handoff ON qr_history_revocations; DROP FUNCTION delay_test_handoff()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if progressed, err := repo.PromoteQRLogoutIntent(ctx, proof.ClientName, &QRLogoutIntentCursor{}); !progressed || err != nil {
+		t.Fatalf("a 250 ms handoff was canceled even with two seconds available: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(ctx, proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.InstanceID != proof.InstanceID {
+		t.Fatalf("the bounded handoff did not schedule a delivery: %v", err)
+	}
+}
+
+func TestQRLogoutIntentSurvivesASuppressedMetadataUpdate(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE qr_history_revocations SET notification_due_at = statement_timestamp(), on_connect = NULL
+		WHERE instance_id = ?`, proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION suppress_test_metadata() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+		CREATE TRIGGER suppress_test_metadata BEFORE UPDATE OF on_connect ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION suppress_test_metadata()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	removeTrigger := func() error {
+		return db.Exec("DROP TRIGGER IF EXISTS suppress_test_metadata ON qr_history_revocations; DROP FUNCTION IF EXISTS suppress_test_metadata()").Error
+	}
+	t.Cleanup(func() {
+		if err := removeTrigger(); err != nil {
+			t.Error(err)
+		}
+	})
+	if progressed, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &QRLogoutIntentCursor{}); !progressed || err == nil {
+		t.Fatalf("a due date without the known metadata was accepted as a handoff: %v", err)
+	}
+	var retained bool
+	if err := db.Raw("SELECT on_connect AND retry_at > statement_timestamp() FROM qr_logout_intents WHERE instance_id = ?", proof.InstanceID).Scan(&retained).Error; err != nil || !retained {
+		t.Fatalf("the only copy of known metadata was lost: %v", err)
+	}
+	if err := removeTrigger(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE qr_logout_intents SET retry_at = statement_timestamp() WHERE instance_id = ?", proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if progressed, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &QRLogoutIntentCursor{}); !progressed || err != nil {
+		t.Fatalf("restoring writes did not allow the handoff: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("the retried delivery did not receive the original metadata: %v", err)
+	}
+}
+
+func TestQRLogoutIntentResumesAfterABoundedScan(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	owner := "intent-test-" + uuid.NewString()
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+	blocked := make([]uuid.UUID, 0, 36)
+	for range cap(blocked) {
+		proof := insertQRLogoutIntentFixture(t, db, owner)
+		if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+			t.Fatal(err)
+		}
+		blocked = append(blocked, proof.InstanceID)
+	}
+	healthy := insertQRLogoutIntentFixture(t, db, owner)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), healthy, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE qr_logout_intents SET retry_at = statement_timestamp() - interval '1 minute'
+		WHERE instance_id IN ?`, blocked).Error; err != nil {
+		t.Fatal(err)
+	}
+	block := db.Begin()
+	defer block.Rollback()
+	if err := block.Exec("SELECT id FROM instances WHERE id IN ? FOR UPDATE", blocked).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Force each scan to take several worker calls even on a fast local database.
+	if err := db.Callback().Query().Before("gorm:query").Register("test:slow_intent_scan", func(query *gorm.DB) {
+		if _, ordered := query.Statement.Clauses["ORDER BY"]; query.Statement.Table == qrLogoutIntentTableName && ordered {
+			timer := time.NewTimer(12 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-query.Statement.Context.Done():
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var cursor QRLogoutIntentCursor
+	for range 8 {
+		ctx, cancel := context.WithTimeout(t.Context(), 180*time.Millisecond)
+		progressed, err := repo.PromoteQRLogoutIntent(ctx, owner, &cursor)
+		cancel()
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		if progressed {
+			break
+		}
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
+	if err != nil || notice == nil || notice.InstanceID != healthy.InstanceID {
+		t.Fatalf("successive bounded polls all started at the locked head: %v", err)
 	}
 }
 
@@ -412,7 +548,7 @@ func TestQRLogoutIntentPreservesStateIfInstanceSchemaIsMissing(t *testing.T) {
 		}
 		defer conn.Exec("ALTER TABLE public.fixture_instances RENAME TO instances")
 		relay := NewInstanceRepository(conn)
-		if promoted, err := relay.PromoteQRLogoutIntent(t.Context(), proof.ClientName); promoted || !errors.Is(err, ErrQRHistoryRevocationSchema) {
+		if promoted, err := relay.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &QRLogoutIntentCursor{}); promoted || !errors.Is(err, ErrQRHistoryRevocationSchema) {
 			t.Errorf("the relay used instances from another schema: %v", err)
 		}
 		var saved int64

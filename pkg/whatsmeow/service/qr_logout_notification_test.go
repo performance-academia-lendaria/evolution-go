@@ -199,7 +199,7 @@ type logoutDrainRepository struct {
 	slow      uuid.UUID
 }
 
-func (r logoutDrainRepository) PromoteQRLogoutIntent(context.Context, string) (bool, error) {
+func (r logoutDrainRepository) PromoteQRLogoutIntent(context.Context, string, *instance_repository.QRLogoutIntentCursor) (bool, error) {
 	return false, nil
 }
 

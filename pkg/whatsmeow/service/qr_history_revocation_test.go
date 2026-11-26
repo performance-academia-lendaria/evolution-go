@@ -200,14 +200,15 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				Count(&intentCount).Error; err != nil || intentCount != 1 {
 				t.Fatalf("process death lost the exact logout intent: %v", err)
 			}
-			if promoted, err := repo.PromoteQRLogoutIntent(ctx, "other-host"); err != nil || promoted {
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, "other-host", &instance_repository.QRLogoutIntentCursor{}); err != nil || promoted {
 				t.Fatalf("another host promoted the intent: %v", err)
 			}
-			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); !promoted ||
+			var cursor instance_repository.QRLogoutIntentCursor
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner, &cursor); !promoted ||
 				err == nil || !strings.Contains(err.Error(), "fixture notification update rejected") {
 				t.Fatalf("the relay did not preserve the intent after a rejected handoff: %v", err)
 			}
-			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); err != nil || promoted {
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner, &cursor); err != nil || promoted {
 				t.Fatalf("the failed intent ignored its retry time: %v", err)
 			}
 			allowScheduling()
@@ -228,13 +229,13 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			if _, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); err == nil || !strings.Contains(err.Error(), "fixture intent removal rejected") {
+			if _, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner, &cursor); err == nil || !strings.Contains(err.Error(), "fixture intent removal rejected") {
 				t.Fatalf("intent handoff committed when intent removal failed: %v", err)
 			}
 			if notice, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner, logoutClaimLease); err != nil || notice != nil {
 				t.Fatalf("notification became reservable after the handoff rolled back: %v", err)
 			}
-			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); err != nil || promoted {
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner, &cursor); err != nil || promoted {
 				t.Fatalf("rejected intent removal bypassed its retry time: %v", err)
 			}
 			if err := removeBlockingTrigger(); err != nil {
@@ -250,7 +251,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			promotions := make(chan promotionResult, 2)
 			for range 2 {
 				go func() {
-					promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner)
+					promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner, &instance_repository.QRLogoutIntentCursor{})
 					promotions <- promotionResult{promoted: promoted, err: err}
 				}()
 			}
@@ -714,7 +715,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		id, fingerprint).Scan(&handedOff); err != nil || !handedOff {
 		t.Fatalf("the auth outbox did not acknowledge the durable intent: %v", err)
 	}
-	if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); err != nil || !promoted {
+	if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner, &instance_repository.QRLogoutIntentCursor{}); err != nil || !promoted {
 		t.Fatalf("the relay did not hand off the rejected notification: %v", err)
 	}
 	expireNotificationLease := func() {

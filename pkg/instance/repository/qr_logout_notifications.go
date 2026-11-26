@@ -36,12 +36,15 @@ func qrRevokedAssignment(tx *gorm.DB, proof instance_model.QRHistoryRevocation) 
 			proof.AuthStoreID, proof.AuthGeneration, proof.CredentialFingerprint)
 }
 
-func withQRLogoutSavepoint(db *gorm.DB, work func(*gorm.DB) error) error {
+const qrLogoutShortBudgetDivisor = 12
+const qrLogoutRelayBudgetDivisor = 3
+
+func withQRLogoutSavepoint(db *gorm.DB, deadlineDivisor time.Duration, work func(*gorm.DB) error) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		budget := 500 * time.Millisecond
 		if deadline, ok := tx.Statement.Context.Deadline(); ok {
 			// Leave time for the fallback and commit after the scheduling statements.
-			budget = min(budget, time.Until(deadline)/12)
+			budget = min(budget, time.Until(deadline)/deadlineDivisor)
 		}
 		if budget < time.Millisecond {
 			return context.DeadlineExceeded
@@ -70,7 +73,7 @@ func withQRLogoutSavepoint(db *gorm.DB, work func(*gorm.DB) error) error {
 }
 
 func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	return withQRLogoutSavepoint(tx, func(schedule *gorm.DB) error {
+	return withQRLogoutSavepoint(tx, qrLogoutShortBudgetDivisor, func(schedule *gorm.DB) error {
 		available, err := qrLogoutSchemaPresent(schedule)
 		if err != nil {
 			return err
@@ -118,7 +121,8 @@ func verifyQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevoc
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 	retained := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
 		Select("1").Where("client_name = ?", proof.ClientName).
-		Where("(notification_due_at IS NOT NULL OR notification_completed_at IS NOT NULL OR NOT EXISTS (?))", current)
+		Where(`(notification_completed_at IS NOT NULL OR NOT EXISTS (?) OR
+			(notification_due_at IS NOT NULL AND (NOT ? OR on_connect IS NOT NULL)))`, current, proof.OnConnect != nil)
 	var durable bool
 	err := tx.Raw("SELECT EXISTS (?)", retained).Scan(&durable).Error
 	if err == nil && !durable {
