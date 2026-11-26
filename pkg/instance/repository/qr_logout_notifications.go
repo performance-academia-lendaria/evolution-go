@@ -328,6 +328,12 @@ func (i *instanceRepository) PinQRLogoutWebhookPayload(ctx context.Context, job 
 	return "", errors.New("QR logout webhook payload was not retained")
 }
 
+func (i *instanceRepository) SaveQRLogoutWebhookAlias(ctx context.Context, job *instance_model.QRLogoutNotification, alias, key string) error {
+	return updateExistingInstance(qrLogoutClaim(i.db.WithContext(ctx), job).
+		Update("notification_webhook_payloads", gorm.Expr(`jsonb_build_object(?::text, ?::text) ||
+			COALESCE(notification_webhook_payloads, '{}'::jsonb)`, alias, key)))
+}
+
 func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
 	return i.withQRLogoutNotification(ctx, job, func(tx *gorm.DB, current *instance_model.Instance) error {
 		if current != nil {

@@ -828,7 +828,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	select {
 	case event := <-payloads:
 		data, _ := event["data"].(map[string]any)
-		destination := fmt.Sprintf("%x", sha256.Sum256([]byte("webhook\x00"+server.URL+"\x00")))
+		destination := fmt.Sprintf("%x", sha256.Sum256([]byte("webhook\x00"+server.URL+"/\x00")))
 		webhookKey := fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+destination)))
 		if event["event"] != "LoggedOut" || event["instanceId"] != id.String() ||
 			data["OnConnect"] != (dialect == "postgres") || eventID == "" || event["key"] != webhookKey {

@@ -116,6 +116,7 @@ type logoutRetryRepository struct {
 	metadata func() *bool
 	save     func(string) error
 	pin      func(string, string) string
+	alias    func(string, string) error
 	fences   *atomic.Int32
 	complete func()
 }
@@ -166,6 +167,10 @@ func (r logoutRetryRepository) PinQRLogoutWebhookPayload(_ context.Context, job 
 	return payload, nil
 }
 
+func (r logoutRetryRepository) SaveQRLogoutWebhookAlias(_ context.Context, _ *instance_model.QRLogoutNotification, alias, key string) error {
+	return r.alias(alias, key)
+}
+
 func (r logoutRetryRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
 	if err := r.WithQRLogoutRoute(ctx, job, check); err != nil {
 		return err
@@ -189,7 +194,7 @@ func (w redirectLogoutWebhook) HistoryDestinations(endpoint string) []string {
 	return append(append([]string(nil), w.destinations...), endpoint)
 }
 
-func (w redirectLogoutWebhook) DeliverLogoutWithRequestFence(_ context.Context, payload []byte, _, key string, authorize func(bool, func() error) error) error {
+func (w redirectLogoutWebhook) DeliverLogoutWithRequestFence(_ context.Context, payload []byte, _, key string, authorize func(bool, func() error) error, _ ...func(string) error) error {
 	return w.deliver(payload, key, func(send func() error) error { return authorize(true, send) })
 }
 
@@ -292,12 +297,74 @@ func TestLogoutWebhookEndpointUsesTheRequestTarget(t *testing.T) {
 			t.Errorf("endpoint %q normalized to %q", endpoint, got)
 		}
 	}
+	if logoutWebhookEndpoint("https://bücher.example/logout") != logoutWebhookEndpoint("https://xn--bcher-kva.example/logout") {
+		t.Fatal("Unicode and ASCII spellings of the same hostname produced different key inputs")
+	}
 	for _, endpoint := range []string{
 		"https://example.invalid:8443/", "https://example.invalid/another-route", "https://example.invalid/?route=x",
 	} {
 		if got := logoutWebhookEndpoint(endpoint); got != endpoint {
 			t.Errorf("distinct endpoint %q normalized to %q", endpoint, got)
 		}
+	}
+}
+
+func TestLogoutWebhookRetryKeepsKeyWhenRedirectIsBypassed(t *testing.T) {
+	type delivery struct{ key, body string }
+	received := make(chan delivery, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/old" {
+			http.Redirect(w, r, "/receive", http.StatusTemporaryRedirect)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read body", http.StatusBadRequest)
+			return
+		}
+		first := len(received) == 0
+		received <- delivery{r.Header.Get("Idempotency-Key"), string(body)}
+		if first {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+	stored := map[string]string{}
+	repo := logoutRetryRepository{
+		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}", UseDestinationWebhookKeys: true},
+		instance: &instance_model.Instance{Events: "CONNECTION", Webhook: server.URL + "/old"},
+		pin: func(key, body string) string {
+			stored[key] = body
+			return body
+		},
+		alias: func(alias, key string) error {
+			stored[alias] = key
+			return nil
+		},
+		complete: func() {},
+	}
+	w := &whatsmeowService{config: &config.Config{}, instanceRepository: repo, webhookProducer: webhook_producer.NewWebhookProducer("", nil)}
+	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err == nil || len(received) != 1 {
+		t.Fatalf("first attempt did not reach the redirected receiver: %v", err)
+	}
+	saved, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo.job.WebhookPayloads = string(saved)
+	repo.instance.Webhook = server.URL + "/receive"
+	known := true
+	repo.job.OnConnect = &known
+	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
+	if len(received) != 2 {
+		t.Fatalf("received %d posts", len(received))
+	}
+	if first, second := <-received, <-received; first.key == "" || first != second {
+		t.Fatal("direct retry changed the previous redirect's key or body")
 	}
 }
 
@@ -526,7 +593,7 @@ func (timeoutLogoutWebhook) HistoryDestinations(local string) []string {
 	return []string{"https://global.fixture.invalid", local}
 }
 
-func (timeoutLogoutWebhook) DeliverLogoutWithRequestFence(ctx context.Context, _ []byte, _, _ string, authorize func(bool, func() error) error) error {
+func (timeoutLogoutWebhook) DeliverLogoutWithRequestFence(ctx context.Context, _ []byte, _, _ string, authorize func(bool, func() error) error, _ ...func(string) error) error {
 	return authorize(true, func() error {
 		<-ctx.Done()
 		return ctx.Err()

@@ -1129,6 +1129,9 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	if saved, err := repo.PinQRLogoutWebhookPayload(pinContext, notice, "key", body, validate); err != nil || saved != body {
 		t.Fatalf("pin: %v", err)
 	}
+	if err := repo.SaveQRLogoutWebhookAlias(t.Context(), notice, "redirect:fixture", "key"); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.SaveQRLogoutProgress(t.Context(), notice, `{"one":true}`); err != nil {
 		t.Fatal(err)
 	}
@@ -1150,7 +1153,7 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 		t.Fatalf("reclaim: %v", err)
 	}
 	var payloads map[string]string
-	if err := json.Unmarshal([]byte(reclaimed.WebhookPayloads), &payloads); err != nil || payloads["key"] != body {
+	if err := json.Unmarshal([]byte(reclaimed.WebhookPayloads), &payloads); err != nil || payloads["key"] != body || payloads["redirect:fixture"] != "key" {
 		t.Fatalf("saved body did not survive reclaim: %v", err)
 	}
 	if saved, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "key", "{}", validate); err != nil || saved != body {
@@ -1520,6 +1523,26 @@ func TestQRLogoutIntentPromotionSkipsLockedTable(t *testing.T) {
 	processed, err := tryPromoteQRLogoutIntent(db.WithContext(ctx), proof, true)
 	if processed || !qrLogoutIntentLockUnavailable(err) {
 		t.Fatalf("promotion did not skip the locked intent table: processed=%t, err=%v", processed, err)
+	}
+}
+
+func TestQRLogoutIntentPromotionSkipsRevocationTableWriteLock(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	if _, err := NewInstanceRepository(db).RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_history_revocations IN SHARE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	processed, err := tryPromoteQRLogoutIntent(db.WithContext(ctx), proof, true)
+	if processed || !qrLogoutIntentLockUnavailable(err) {
+		t.Fatalf("promotion did not skip the write-locked revocation table: processed=%t, err=%v", processed, err)
 	}
 }
 

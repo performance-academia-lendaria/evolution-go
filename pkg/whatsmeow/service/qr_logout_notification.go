@@ -18,6 +18,7 @@ import (
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
+	"golang.org/x/net/idna"
 	"gorm.io/gorm"
 )
 
@@ -27,13 +28,15 @@ type logoutPublisher interface {
 
 type confirmedLogoutWebhook interface {
 	HistoryDestinations(string) []string
-	DeliverLogoutWithRequestFence(context.Context, []byte, string, string, func(bool, func() error) error) error
+	DeliverLogoutWithRequestFence(context.Context, []byte, string, string, func(bool, func() error) error, ...func(string) error) error
 }
+
+type logoutSend func(context.Context, []byte, string, func(bool, func() error) error, func(string) error) error
 
 type logoutDestination struct {
 	key        string
 	webhookKey string
-	send       func(context.Context, []byte, string, func(bool, func() error) error) error
+	send       logoutSend
 }
 
 // There are three instance transports, two webhook endpoints and two
@@ -217,6 +220,11 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		webhook := destination.webhookKey != ""
 		if webhook && job.UseDestinationWebhookKeys {
 			deliveryID = fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+destination.webhookKey)))
+			if _, pinned := pinnedWebhookPayloads.Load(deliveryID); !pinned {
+				if original, found := pinnedWebhookPayloads.Load("redirect:" + destination.webhookKey); found {
+					deliveryID = original.(string)
+				}
+			}
 		}
 		sendDestination := func(attempt qrLogoutPayload) error {
 			hold, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
@@ -229,6 +237,23 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				if metadata != nil && (attempt.onConnect == nil || *metadata != *attempt.onConnect) {
 					return qrLogoutPayloadChanged{onConnect: metadata}
 				}
+				return nil
+			}
+			recordRedirect := func(target string) error {
+				if !job.UseDestinationWebhookKeys {
+					return nil
+				}
+				alias := "redirect:" + logoutWebhookKey(target)
+				if alias == "redirect:"+destination.webhookKey {
+					return nil
+				}
+				if _, exists := pinnedWebhookPayloads.Load(alias); exists {
+					return nil
+				}
+				if err := w.instanceRepository.SaveQRLogoutWebhookAlias(send, job, alias, deliveryID); err != nil {
+					return err
+				}
+				pinnedWebhookPayloads.LoadOrStore(alias, deliveryID)
 				return nil
 			}
 			return destination.send(send, attempt.body, deliveryID, func(requestWrite bool, dispatch func() error) error {
@@ -276,7 +301,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 					}
 					return dispatch()
 				})
-			})
+			}, recordRedirect)
 		}
 		attempt := qrLogoutPayload{body: payload, onConnect: onConnect}
 		if webhook {
@@ -344,17 +369,16 @@ func logoutPayload(instance *instance_model.Instance, onConnect *bool) ([]byte, 
 
 func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance) []logoutDestination {
 	var destinations []logoutDestination
-	add := func(kind, endpoint, address string, send func(context.Context, []byte, string, func(bool, func() error) error) error) {
+	add := func(kind, endpoint, address string, send logoutSend) {
 		key := fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+endpoint+"\x00"+address)))
 		destination := logoutDestination{key: key, send: send}
 		if kind == "webhook" {
-			canonical := logoutWebhookEndpoint(endpoint)
-			destination.webhookKey = fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+canonical+"\x00"+address)))
+			destination.webhookKey = logoutWebhookKey(endpoint)
 		}
 		destinations = append(destinations, destination)
 	}
 	publish := func(producer producer_interfaces.Producer, kind, endpoint, address string) {
-		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error) error {
+		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error, _ func(string) error) error {
 			target, ok := producer.(logoutPublisher)
 			if !ok {
 				return errors.New("configured producer cannot confirm a logout")
@@ -387,13 +411,13 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 		if instance.Webhook != "" && instance.Webhook != "disabled" {
 			webhook, ok := w.webhookProducer.(confirmedLogoutWebhook)
 			if !ok {
-				add("webhook", instance.Webhook, "", func(context.Context, []byte, string, func(bool, func() error) error) error {
+				add("webhook", instance.Webhook, "", func(context.Context, []byte, string, func(bool, func() error) error, func(string) error) error {
 					return errors.New("configured webhook cannot confirm a logout")
 				})
 			} else {
 				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
-					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error) error {
-						return webhook.DeliverLogoutWithRequestFence(ctx, payload, endpoint, eventID, authorize)
+					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error, redirect func(string) error) error {
+						return webhook.DeliverLogoutWithRequestFence(ctx, payload, endpoint, eventID, authorize, redirect)
 					})
 				}
 			}
@@ -409,13 +433,20 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 	return destinations
 }
 
+func logoutWebhookKey(endpoint string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte("webhook\x00"+logoutWebhookEndpoint(endpoint)+"\x00")))
+}
+
 func logoutWebhookEndpoint(endpoint string) string {
 	target, err := url.Parse(endpoint)
 	if err != nil || target.Host == "" || target.Opaque != "" {
 		return endpoint
 	}
 	if !strings.Contains(target.Hostname(), ":") {
-		target.Host = strings.ToLower(target.Host)
+		host, err := idna.Lookup.ToASCII(target.Hostname())
+		if err == nil {
+			target.Host = strings.ToLower(host) + strings.TrimPrefix(target.Host, target.Hostname())
+		}
 	}
 	port := target.Port()
 	if (target.Scheme == "http" && port == "80") || (target.Scheme == "https" && port == "443") {

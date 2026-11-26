@@ -390,6 +390,9 @@ func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocatio
 	if !available {
 		return false, ErrQRLogoutNotificationSchema
 	}
+	if err := tx.Exec("LOCK TABLE qr_history_revocations IN ROW EXCLUSIVE MODE NOWAIT").Error; err != nil {
+		return false, err
+	}
 	completed, err := lockQRLogoutNotificationProof(tx, intent, false)
 	if err != nil || completed {
 		return false, err
