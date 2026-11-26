@@ -238,9 +238,12 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 				return scope(retry).Where("retry_at > statement_timestamp()").Select("instance_id").Take(&postponed).Error
 			})
 		}
-		var intent instance_model.QRHistoryRevocation
+		var intent struct {
+			instance_model.QRHistoryRevocation `gorm:"embedded"`
+			Retrying                           bool
+		}
 		err = scope(tx).Where("retry_at <= statement_timestamp()").
-			Select(qrLogoutIntentColumns).Take(&intent).Error
+			Select(qrLogoutIntentColumns + ", retry_at > created_at AS retrying").Take(&intent).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -249,7 +252,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		}
 		processed = true
 		var active instance_model.Instance
-		err = qrRevokedAssignment(tx, intent).Select("id", "connected").
+		err = qrRevokedAssignment(tx, intent.QRHistoryRevocation).Select("id", "connected").
 			Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&active).Error
 		if qrLogoutIntentLockUnavailable(err) {
 			return errQRLogoutIntentBusy
@@ -261,9 +264,14 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		if hasAssignment && active.Connected {
 			return postpone()
 		}
-		scheduleErr = withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, qrLogoutWriteBudgetDivisor, 0, func(schedule *gorm.DB) error {
+		statementLimit, deadlineDivisor, commitReserve := qrLogoutRelayStatementLimit, time.Duration(qrLogoutWriteBudgetDivisor), time.Duration(0)
+		if intent.Retrying {
+			// A durably postponed handoff can use the full former callback budget.
+			statementLimit, deadlineDivisor, commitReserve = qrLogoutRelayRetryStatementLimit, 1, time.Second
+		}
+		scheduleErr = withQRLogoutSavepoint(tx, statementLimit, deadlineDivisor, commitReserve, func(schedule *gorm.DB) error {
 			if hasAssignment {
-				if err := handoffQRLogoutIntent(schedule, intent); err != nil {
+				if err := handoffQRLogoutIntent(schedule, intent.QRHistoryRevocation); err != nil {
 					return err
 				}
 			}

@@ -40,6 +40,7 @@ const qrLogoutShortBudgetDivisor = 12
 const qrLogoutWriteBudgetDivisor = 3
 const qrLogoutCallbackStatementLimit = 500 * time.Millisecond
 const qrLogoutRelayStatementLimit = 2 * time.Second
+const qrLogoutRelayRetryStatementLimit = 8 * time.Second
 const qrLogoutFallbackCommitReserve = 100 * time.Millisecond
 const qrLogoutFallbackBudgetDivisor = 5
 

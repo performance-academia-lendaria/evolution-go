@@ -39,8 +39,8 @@ const logoutWorkTimeout = maxLogoutDestinations*(historyDeliveryTimeout+time.Sec
 const logoutClaimLease = logoutWorkTimeout + 15*time.Second
 const logoutWorkerLimit = 4
 
-// Leave room for a two-second handoff statement, rollback and rescheduling.
-const logoutIntentPollTimeout = 7 * time.Second
+// Leave room for an eight-second retried handoff, rollback and rescheduling.
+const logoutIntentPollTimeout = 12 * time.Second
 
 var errQRLogoutMetadataChanged = errors.New("QR logout metadata changed before delivery")
 

@@ -560,6 +560,45 @@ func TestQRLogoutIntentAllowsABoundedSlowHandoff(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentLetsASlowHandoffFinishOnRetry(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION slow_test_retry_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(3); RETURN NEW; END $$;
+		CREATE TRIGGER slow_test_retry_handoff BEFORE UPDATE OF on_connect ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION slow_test_retry_handoff()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER slow_test_retry_handoff ON qr_history_revocations; DROP FUNCTION slow_test_retry_handoff()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	if advanced, err := repo.PromoteQRLogoutIntent(ctx, proof.ClientName, &QRLogoutIntentCursor{}); !advanced || err == nil {
+		cancel()
+		t.Fatalf("the first handoff did not defer the slow write: %v", err)
+	}
+	cancel()
+	if err := db.Exec("UPDATE qr_logout_intents SET retry_at = statement_timestamp() WHERE instance_id = ?", proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	retry, stop := context.WithTimeout(t.Context(), 12*time.Second)
+	defer stop()
+	if advanced, err := repo.PromoteQRLogoutIntent(retry, proof.ClientName, &QRLogoutIntentCursor{}); !advanced || err != nil {
+		t.Fatalf("a valid slow handoff was canceled again on retry: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(retry, proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("the retried handoff did not publish the original metadata: %v", err)
+	}
+}
+
 func TestQRLogoutIntentPreservesRevocationWhenFallbackStalls(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
