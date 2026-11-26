@@ -43,6 +43,7 @@ const qrLogoutCallbackStatementLimit = 500 * time.Millisecond
 const qrLogoutRelayStatementLimit = 2 * time.Second
 const qrLogoutRelayRetryStatementLimit = 8 * time.Second
 const qrLogoutRevocationCommitReserve = 100 * time.Millisecond
+const qrLogoutShortCommitReserve = 25 * time.Millisecond
 const qrLogoutFallbackBudgetDivisor = 5
 const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 const qrLogoutProofWriteReserve = 8 * time.Second
@@ -95,7 +96,11 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 func tryScheduleNewQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
 	// The combined write inserts the same proof as the fallback. Give it the
 	// proof's time allowance so a slow insert does not have to run twice.
-	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
+	commitReserve := qrLogoutRevocationCommitReserve
+	if deadline, bounded := tx.Statement.Context.Deadline(); bounded {
+		commitReserve = min(commitReserve, max(qrLogoutShortCommitReserve, time.Until(deadline)/80))
+	}
+	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, commitReserve, func(schedule *gorm.DB) error {
 		return insertQRHistoryRevocation(schedule, proof, true, true)
 	})
 }

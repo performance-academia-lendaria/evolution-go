@@ -742,8 +742,27 @@ func TestQRLogoutIntentCanRetryWhenBackoffWasNotSaved(t *testing.T) {
 }
 
 func TestQRLogoutIntentCommitsASlowRevocationProofOnlyOnce(t *testing.T) {
+	t.Run("fast intent", func(t *testing.T) { checkSlowRevocationProof(t, false) })
+	t.Run("slow intent", func(t *testing.T) { checkSlowRevocationProof(t, true) })
+}
+
+func checkSlowRevocationProof(t *testing.T, slowIntent bool) {
+	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if slowIntent {
+		if err := db.Exec(`CREATE FUNCTION delay_test_intent_before_slow_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN PERFORM pg_sleep(0.05); RETURN NEW; END $$;
+			CREATE TRIGGER delay_test_intent_before_slow_proof BEFORE INSERT ON qr_logout_intents
+			FOR EACH ROW EXECUTE FUNCTION delay_test_intent_before_slow_proof()`).Error; err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Exec("DROP TRIGGER delay_test_intent_before_slow_proof ON qr_logout_intents; DROP FUNCTION delay_test_intent_before_slow_proof()").Error; err != nil {
+				t.Error(err)
+			}
+		})
+	}
 	if err := db.Exec(`CREATE FUNCTION delay_test_proof_creation() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN PERFORM pg_sleep(1.87); RETURN NEW; END $$;
 		CREATE TRIGGER delay_test_proof_creation BEFORE INSERT ON qr_history_revocations
