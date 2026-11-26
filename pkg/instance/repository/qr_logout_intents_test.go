@@ -1258,6 +1258,42 @@ func TestQRLogoutIntentDirectRetryAllowsSlowScheduling(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentDirectRetryWaitsForTransientProofLock(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	repo := NewInstanceRepository(db)
+	initial := proof
+	initial.NotifyLogout = false
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), initial, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	intentLock := db.Begin()
+	defer intentLock.Rollback()
+	if err := intentLock.Exec("LOCK TABLE qr_logout_intents IN SHARE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	proofLock := db.Begin()
+	if err := proofLock.Exec("SELECT instance_id FROM qr_history_revocations WHERE instance_id = ? FOR UPDATE", proof.InstanceID).Error; err != nil {
+		proofLock.Rollback()
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(200*time.Millisecond, func() { released <- proofLock.Commit().Error })
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, recordErr := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut")
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	if recordErr != nil {
+		t.Fatalf("direct scheduling gave up before the transient proof lock was released: %v", recordErr)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(ctx, proof.ClientName, time.Minute)
+	if err != nil || notice == nil {
+		t.Fatalf("direct scheduling did not leave a durable notice: %v", err)
+	}
+}
+
 func TestQRLogoutIntentDirectRetryReadsIntentCommittedAfterProof(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())

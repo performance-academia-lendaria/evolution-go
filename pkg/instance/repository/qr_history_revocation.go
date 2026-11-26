@@ -151,7 +151,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if notificationFields && notificationErr != nil {
 			// Try to make the notice durable with the offline change while the
 			// instance is still locked. A failed attempt rolls back to its savepoint.
-			if err := tryScheduleQRLogoutNotification(tx, job); err == nil {
+			if err := tryScheduleQRLogoutNotification(tx, job, false); err == nil {
 				notificationErr = nil
 			} else {
 				notificationErr = errors.Join(notificationErr, err)
@@ -179,7 +179,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	// The intent store could not accept the notice. Direct scheduling in a
 	// separate transaction preserves the proof even if that attempt also fails.
 	err = i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
-		return tryScheduleQRLogoutNotification(tx, job)
+		return tryScheduleQRLogoutNotification(tx, job, true)
 	})
 	if err == nil {
 		return updated, nil

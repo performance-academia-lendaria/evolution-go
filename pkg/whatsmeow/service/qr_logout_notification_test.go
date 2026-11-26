@@ -151,15 +151,16 @@ type timeoutLogoutWebhook struct{ producer_interfaces.Producer }
 
 type redirectLogoutWebhook struct {
 	producer_interfaces.Producer
-	deliver func([]byte, func(func() error) error) error
+	destinations []string
+	deliver      func([]byte, string, func(func() error) error) error
 }
 
 func (w redirectLogoutWebhook) HistoryDestinations(endpoint string) []string {
-	return []string{endpoint}
+	return append(append([]string(nil), w.destinations...), endpoint)
 }
 
-func (w redirectLogoutWebhook) DeliverLogoutWithRequestFence(_ context.Context, payload []byte, _, _ string, authorize func(bool, func() error) error) error {
-	return w.deliver(payload, func(send func() error) error { return authorize(true, send) })
+func (w redirectLogoutWebhook) DeliverLogoutWithRequestFence(_ context.Context, payload []byte, _, key string, authorize func(bool, func() error) error) error {
+	return w.deliver(payload, key, func(send func() error) error { return authorize(true, send) })
 }
 
 func TestLogoutRefreshesMetadataThatArrivesDuringTLSHandshake(t *testing.T) {
@@ -228,7 +229,7 @@ func TestLogoutKeepsPayloadAfterFirstRedirectedWrite(t *testing.T) {
 	}
 	w := &whatsmeowService{
 		config: &config.Config{}, instanceRepository: repo,
-		webhookProducer: redirectLogoutWebhook{deliver: func(payload []byte, authorize func(func() error) error) error {
+		webhookProducer: redirectLogoutWebhook{deliver: func(payload []byte, _ string, authorize func(func() error) error) error {
 			write := func() error {
 				bodies = append(bodies, string(payload))
 				posted = true
@@ -245,6 +246,44 @@ func TestLogoutKeepsPayloadAfterFirstRedirectedWrite(t *testing.T) {
 	}
 	if len(bodies) != 2 || bodies[0] != bodies[1] {
 		t.Fatalf("redirect changed or retried the original payload: %q", bodies)
+	}
+}
+
+func TestLogoutWebhookDestinationsUseDistinctStableKeys(t *testing.T) {
+	known := true
+	var keys, bodies []string
+	repo := logoutRetryRepository{
+		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}"},
+		instance: &instance_model.Instance{Events: "CONNECTION", Webhook: "https://example.invalid/local"},
+		metadata: func() *bool {
+			if len(keys) > 0 {
+				return &known
+			}
+			return nil
+		},
+		complete: func() {},
+	}
+	w := &whatsmeowService{
+		config: &config.Config{}, instanceRepository: repo,
+		webhookProducer: redirectLogoutWebhook{
+			destinations: []string{"https://example.invalid/global"},
+			deliver: func(payload []byte, key string, authorize func(func() error) error) error {
+				return authorize(func() error {
+					keys = append(keys, key)
+					bodies = append(bodies, string(payload))
+					return nil
+				})
+			},
+		},
+	}
+	for range 2 {
+		repo.job.NotificationConfirmedDestinations = "{}"
+		if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(keys) != 4 || keys[0] == keys[1] || keys[0] != keys[2] || keys[1] != keys[3] || bodies[0] == bodies[1] {
+		t.Fatalf("webhooks did not keep distinct stable keys for their payloads: keys=%q bodies=%q", keys, bodies)
 	}
 }
 

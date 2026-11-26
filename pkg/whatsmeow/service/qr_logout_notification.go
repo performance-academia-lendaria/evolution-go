@@ -306,7 +306,12 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 			} else {
 				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
 					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error) error {
-						return webhook.DeliverLogoutWithRequestFence(ctx, payload, endpoint, eventID, authorize)
+						key := eventID
+						if endpoint != instance.Webhook {
+							// A separate global delivery can redirect to the instance endpoint.
+							key = fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+endpoint)))
+						}
+						return webhook.DeliverLogoutWithRequestFence(ctx, payload, endpoint, key, authorize)
 					})
 				}
 			}

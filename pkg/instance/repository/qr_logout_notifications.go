@@ -98,9 +98,9 @@ func tryScheduleNewQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHist
 	})
 }
 
-func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, waitForProof bool) error {
 	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
-		completed, err := lockQRLogoutNotificationProof(schedule, proof)
+		completed, err := lockQRLogoutNotificationProof(schedule, proof, waitForProof)
 		if err != nil || completed {
 			return err
 		}
@@ -121,13 +121,17 @@ func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistory
 	})
 }
 
-func lockQRLogoutNotificationProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
+func lockQRLogoutNotificationProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation, wait bool) (bool, error) {
 	var saved struct {
 		ClientName              string
 		NotificationCompletedAt *time.Time
 	}
+	lock := clause.Locking{Strength: "UPDATE"}
+	if !wait {
+		lock.Options = "NOWAIT"
+	}
 	err := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
-		Select("client_name", "notification_completed_at").Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&saved).Error
+		Select("client_name", "notification_completed_at").Clauses(lock).Take(&saved).Error
 	return saved.ClientName == proof.ClientName && saved.NotificationCompletedAt != nil, err
 }
 
