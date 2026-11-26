@@ -107,6 +107,8 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	// assignment changed. Retain its exact cleanup without updating the
 	// status of a replacement connection.
 	var updated bool
+	var pending bool
+	var notificationFields bool
 	var notificationErr error
 	err := i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
 		available, err := qrHistoryRevocationTable(tx)
@@ -120,7 +122,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil {
 			return err
 		}
-		notificationFields, err := qrLogoutSchemaPresent(tx)
+		notificationFields, err = qrLogoutSchemaPresent(tx)
 		if err != nil {
 			return err
 		}
@@ -128,59 +130,41 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil {
 			return err
 		}
-		if !existing {
-			if !job.NotifyLogout {
-				return retainQRHistoryRevocation(tx, job, notificationFields)
-			}
+		if job.NotifyLogout {
 			// Stage the intent before the proof can consume the remaining time.
-			pending, intentErr := tryRecordQRLogoutIntent(tx, job)
-			if intentErr == nil {
-				if err := retainQRHistoryRevocation(tx, job, notificationFields); err != nil {
-					return err
-				}
-				if pending && notificationFields {
-					// Both rows belong to this transaction. The relay can finish if
-					// the callback has insufficient time to transfer the intent.
-					_ = withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, qrLogoutRevocationCommitReserve, false, func(schedule *gorm.DB) error {
-						return transferQRLogoutIntent(schedule, job)
-					})
-				}
-				return nil
-			}
-			notificationErr = ErrQRLogoutNotificationSchema
-			if notificationFields {
-				notificationErr = tryInsertQRLogoutNotification(tx, job)
-				if notificationErr == nil {
-					return nil
-				}
-			}
-			if !errors.Is(intentErr, ErrQRLogoutIntentSchema) {
-				notificationErr = errors.Join(notificationErr, intentErr)
-			}
+			pending, notificationErr = tryRecordQRLogoutIntent(tx, job)
+		}
+		if !existing {
 			return retainQRHistoryRevocation(tx, job, notificationFields)
-		}
-		if !job.NotifyLogout {
-			return nil
-		}
-		notificationErr = ErrQRLogoutNotificationSchema
-		if notificationFields {
-			notificationErr = tryScheduleQRLogoutNotification(tx, job)
-		}
-		if notificationErr == nil {
-			return nil
-		}
-		_, intentErr := tryRecordQRLogoutIntent(tx, job)
-		if intentErr == nil {
-			notificationErr = nil
-		} else if !errors.Is(intentErr, ErrQRLogoutIntentSchema) {
-			notificationErr = errors.Join(notificationErr, intentErr)
 		}
 		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	return updated, notificationErr
+	if notificationErr == nil {
+		if pending && notificationFields && ctx.Err() == nil {
+			// The durable commit has succeeded. A stalled handoff can only leave
+			// the intent for the relay, even if the caller's context expires.
+			i.tryTransferCommittedQRLogoutIntent(ctx, job)
+		}
+		return updated, nil
+	}
+	if !notificationFields {
+		if errors.Is(notificationErr, ErrQRLogoutIntentSchema) {
+			return updated, ErrQRLogoutNotificationSchema
+		}
+		return updated, errors.Join(ErrQRLogoutNotificationSchema, notificationErr)
+	}
+	// The intent store could not accept the notice. Direct scheduling in a
+	// separate transaction preserves the proof even if that attempt also fails.
+	err = i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
+		return tryScheduleQRLogoutNotification(tx, job)
+	})
+	if err == nil {
+		return updated, nil
+	}
+	return updated, errors.Join(err, notificationErr)
 }
 
 func qrHistoryRevocationExists(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {

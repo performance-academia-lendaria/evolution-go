@@ -81,11 +81,8 @@ func rejectQRLogoutIntentSchedule(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.Exec(`CREATE FUNCTION reject_test_intent_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
-			IF TG_OP = 'INSERT' THEN
-				PERFORM set_config('qr_fixture.fresh_proof', 'true', true);
-				IF NEW.notification_due_at IS NULL THEN RETURN NEW; END IF;
-			END IF;
-			IF current_setting('qr_fixture.fresh_proof', true) = 'true' OR NOT EXISTS (SELECT 1 FROM qr_logout_intents intent
+			IF (SELECT setting::bigint FROM pg_catalog.pg_settings WHERE name = 'statement_timeout') BETWEEN 1 AND 200
+				OR NOT EXISTS (SELECT 1 FROM qr_logout_intents intent
 				WHERE (intent.instance_id, intent.auth_store_id, intent.auth_generation, intent.jid, intent.credential_fingerprint)
 				= (NEW.instance_id, NEW.auth_store_id, NEW.auth_generation, NEW.jid, NEW.credential_fingerprint)) THEN
 				RAISE EXCEPTION 'fixture scheduling rejected';
@@ -94,14 +91,11 @@ func rejectQRLogoutIntentSchedule(t *testing.T, db *gorm.DB) {
 		END $$;
 		CREATE TRIGGER reject_test_intent_schedule BEFORE UPDATE OF notification_due_at ON qr_history_revocations
 		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL AND NEW.notification_claim_id IS NOT DISTINCT FROM OLD.notification_claim_id)
-		EXECUTE FUNCTION reject_test_intent_schedule();
-		CREATE TRIGGER reject_test_initial_schedule BEFORE INSERT ON qr_history_revocations
-		FOR EACH ROW EXECUTE FUNCTION reject_test_intent_schedule()`).Error; err != nil {
+		EXECUTE FUNCTION reject_test_intent_schedule()`).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := db.Exec(`DROP TRIGGER IF EXISTS reject_test_intent_schedule ON qr_history_revocations;
-			DROP TRIGGER reject_test_initial_schedule ON qr_history_revocations; DROP FUNCTION reject_test_intent_schedule()`).Error; err != nil {
+		if err := db.Exec("DROP TRIGGER IF EXISTS reject_test_intent_schedule ON qr_history_revocations; DROP FUNCTION reject_test_intent_schedule()").Error; err != nil {
 			t.Error(err)
 		}
 	})
@@ -919,6 +913,75 @@ func TestQRLogoutIntentReservesTimeToCommitTheRevocation(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentCommitsBeforeAttemptingTheTransfer(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION delay_test_commit_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_commit_proof BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION delay_test_commit_proof()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER delay_test_commit_proof ON qr_history_revocations; DROP FUNCTION delay_test_commit_proof()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	savepoints := 0
+	if err := db.Callback().Raw().Before("gorm:raw").Register("test:delay_optional_transfer", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SAVEPOINT ") {
+			savepoints++
+			if savepoints == 2 {
+				<-tx.Statement.Context.Done()
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 820*time.Millisecond)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err != nil {
+		t.Fatalf("the optional transfer rolled back proof and intent: %v", err)
+	}
+	var waiting bool
+	if err := db.Raw(`SELECT notification_due_at IS NULL AND EXISTS (SELECT FROM qr_logout_intents WHERE instance_id = ?)
+		FROM qr_history_revocations WHERE instance_id = ?`, proof.InstanceID, proof.InstanceID).Scan(&waiting).Error; err != nil || !waiting {
+		t.Fatalf("the successful callback did not leave durable work after timeout: %v", err)
+	}
+}
+
+func TestQRLogoutIntentLockDoesNotRepeatASlowProofInsert(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION delay_test_locked_intent_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(1.75); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_locked_intent_proof BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION delay_test_locked_intent_proof()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER delay_test_locked_intent_proof ON qr_history_revocations; DROP FUNCTION delay_test_locked_intent_proof()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current {
+		t.Fatalf("the locked intent table caused a slow proof insert to roll back: %v", err)
+	}
+	var retained int64
+	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("the revocation proof was not committed once: %v", err)
+	}
+}
+
 func TestQRLogoutIntentRevisitsOlderWorkWhileNewWorkArrives(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	owner := "intent-test-" + uuid.NewString()
@@ -1031,6 +1094,9 @@ func TestQRLogoutIntentResumesAfterABoundedScan(t *testing.T) {
 	}
 	if err := db.Exec(`UPDATE qr_logout_intents SET retry_at = statement_timestamp() - interval '1 minute'
 		WHERE instance_id IN ?`, blocked).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DROP TRIGGER reject_test_intent_schedule ON qr_history_revocations").Error; err != nil {
 		t.Fatal(err)
 	}
 	block := db.Begin()

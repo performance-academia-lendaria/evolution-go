@@ -86,7 +86,7 @@ func checkQRLogoutIntents(db *gorm.DB) error {
 func tryRecordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
 	var pending bool
 	// Leave room for timeout restoration, savepoint rollback and commit.
-	err := withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, true, func(intent *gorm.DB) error {
+	err := withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
 		var err error
 		pending, err = recordQRLogoutIntent(intent, proof)
 		return err
@@ -101,6 +101,9 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 	}
 	if !available {
 		return false, ErrQRLogoutIntentSchema
+	}
+	if err := tx.Exec("LOCK TABLE qr_logout_intents IN ROW EXCLUSIVE MODE NOWAIT").Error; err != nil {
+		return false, err
 	}
 	assignment := func() *gorm.DB {
 		return qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1")
@@ -149,6 +152,18 @@ func restoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryR
 	return err
 }
 
+func (i *instanceRepository) tryTransferCommittedQRLogoutIntent(ctx context.Context, proof instance_model.QRHistoryRevocation) {
+	if deadline, bounded := ctx.Deadline(); bounded && time.Until(deadline) < 2*qrLogoutRevocationCommitReserve {
+		return
+	}
+	quick, cancel := context.WithTimeout(ctx, qrLogoutCallbackStatementLimit)
+	defer cancel()
+	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(quick)
+	if available, err := qrLogoutIntentTable(db); err == nil && available {
+		_, _ = tryPromoteQRLogoutIntent(db, proof, false)
+	}
+}
+
 func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner string, cursor *QRLogoutIntentCursor) (bool, error) {
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
 	available, err := qrLogoutIntentTable(db)
@@ -189,7 +204,7 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 			cursor.through = candidate.ScannedAt
 		}
 		cursor.last = candidate
-		processed, err := tryPromoteQRLogoutIntent(db, candidate.QRHistoryRevocation)
+		processed, err := tryPromoteQRLogoutIntent(db, candidate.QRHistoryRevocation, true)
 		if processed {
 			return true, errors.Join(earlierFailure, err)
 		}
@@ -211,7 +226,7 @@ func qrLogoutIntentLockUnavailable(err error) bool {
 	return errors.Is(err, errQRLogoutIntentBusy) || (errors.As(err, &pgError) && pgError.SQLState() == "55P03")
 }
 
-func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRevocation) (bool, error) {
+func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRevocation, postponeOnFailure bool) (bool, error) {
 	var processed bool
 	var scheduleErr error
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -242,7 +257,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 				Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&row).Error
 		}
 		postpone := func() error {
-			return withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, qrLogoutWriteBudgetDivisor, 0, true, func(retry *gorm.DB) error {
+			return withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, qrLogoutWriteBudgetDivisor, 0, func(retry *gorm.DB) error {
 				if err := lockIntent(retry); err != nil {
 					return err
 				}
@@ -279,6 +294,9 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		}
 		hasAssignment := err == nil
 		if hasAssignment && active.Connected {
+			if !postponeOnFailure {
+				return nil
+			}
 			return postpone()
 		}
 		statementLimit, deadlineDivisor, commitReserve := qrLogoutRelayStatementLimit, time.Duration(qrLogoutWriteBudgetDivisor), time.Duration(0)
@@ -286,7 +304,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 			// Age also allows a longer handoff when a prior backoff could not be saved.
 			statementLimit, deadlineDivisor, commitReserve = qrLogoutRelayRetryStatementLimit, 1, time.Second
 		}
-		scheduleErr = withQRLogoutSavepoint(tx, statementLimit, deadlineDivisor, commitReserve, true, func(schedule *gorm.DB) error {
+		scheduleErr = withQRLogoutSavepoint(tx, statementLimit, deadlineDivisor, commitReserve, func(schedule *gorm.DB) error {
 			if hasAssignment {
 				removed, err := handoffQRLogoutIntent(schedule, intent.QRHistoryRevocation, lockIntent)
 				if removed || err != nil {
@@ -302,7 +320,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		if qrLogoutIntentLockUnavailable(scheduleErr) {
 			return scheduleErr
 		}
-		if scheduleErr != nil {
+		if scheduleErr != nil && postponeOnFailure {
 			return postpone()
 		}
 		return nil

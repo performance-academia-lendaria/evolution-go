@@ -45,7 +45,7 @@ const qrLogoutRevocationCommitReserve = 100 * time.Millisecond
 const qrLogoutFallbackBudgetDivisor = 5
 const qrLogoutFallbackStatementLimit = 8 * time.Second
 
-func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitReserve time.Duration, restoreTimeout bool, work func(*gorm.DB) error) error {
+func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitReserve time.Duration, work func(*gorm.DB) error) error {
 	deadline, bounded := db.Statement.Context.Deadline()
 	if bounded && time.Until(deadline) <= 2*commitReserve {
 		return context.DeadlineExceeded
@@ -77,46 +77,15 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 		}
 		// Use the server timeout so a canceled scheduling statement can roll
 		// back to the savepoint without canceling the transaction's context.
-		if err := work(tx); err != nil || !restoreTimeout {
+		if err := work(tx); err != nil {
 			return err
 		}
 		return tx.Exec("SELECT set_config('statement_timeout', ?, true)", previous.Value).Error
 	})
 }
 
-func tryInsertQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	return withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, 1, 50*time.Millisecond, false, func(schedule *gorm.DB) error {
-		current := qrRevokedAssignment(schedule.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
-		var confirmedAt, retryAt *time.Time
-		if !proof.ConfirmedAt.IsZero() {
-			confirmedAt = &proof.ConfirmedAt
-		}
-		if !proof.RetryAt.IsZero() {
-			retryAt = &proof.RetryAt
-		}
-		var saved bool
-		err := schedule.Raw(`WITH target AS (SELECT EXISTS (?) AS notify), saved AS (
-			INSERT INTO qr_history_revocations (
-				instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name,
-				confirmed_at, retry_at, claim_id, completed_at, on_connect, notification_due_at,
-				notification_completed_at, notification_claim_id, notification_confirmed_destinations)
-			SELECT ?, ?, ?, ?, ?, ?, COALESCE(?::timestamptz, statement_timestamp()),
-				COALESCE(?::timestamptz, statement_timestamp()), ?, ?, ?,
-				CASE WHEN target.notify THEN statement_timestamp() END, NULL, NULL, NULL
-			FROM target WHERE true ON CONFLICT DO NOTHING RETURNING on_connect, notification_due_at
-		) SELECT EXISTS (SELECT FROM saved, target WHERE NOT target.notify OR
-			(isfinite(saved.notification_due_at) AND (NOT ? OR saved.on_connect IS NOT NULL)))`,
-			current, proof.InstanceID, proof.AuthStoreID, proof.AuthGeneration, proof.JID, proof.CredentialFingerprint,
-			proof.ClientName, confirmedAt, retryAt, proof.ClaimID, proof.CompletedAt, proof.OnConnect, proof.OnConnect != nil).Scan(&saved).Error
-		if err == nil && !saved {
-			return errors.New("QR logout proof and notice were not persisted")
-		}
-		return err
-	})
-}
-
 func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	return withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, qrLogoutRevocationCommitReserve, true, func(schedule *gorm.DB) error {
+	return withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
 		completed, err := lockQRLogoutNotificationProof(schedule, proof)
 		if err != nil || completed {
 			return err
