@@ -87,14 +87,19 @@ func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistory
 	})
 }
 
-func lockQRLogoutNotificationProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	var saved instance_model.QRHistoryRevocation
-	return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
-		Select("instance_id").Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&saved).Error
+func lockQRLogoutNotificationProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
+	var saved struct {
+		ClientName              string
+		NotificationCompletedAt *time.Time
+	}
+	err := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
+		Select("client_name", "notification_completed_at").Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&saved).Error
+	return saved.ClientName == proof.ClientName && saved.NotificationCompletedAt != nil, err
 }
 
 func insertQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	if err := lockQRLogoutNotificationProof(tx, proof); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	completed, err := lockQRLogoutNotificationProof(tx, proof)
+	if completed || (err != nil && !errors.Is(err, gorm.ErrRecordNotFound)) {
 		return err
 	}
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
@@ -163,11 +168,6 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 			Where("client_name = ? AND notification_completed_at IS NULL AND notification_due_at <= statement_timestamp()", owner).
 			Order("notification_due_at, instance_id").Take(&job).Error; err != nil {
 			return err
-		}
-		if job.OnConnect == nil {
-			if err := restoreQRLogoutIntentMetadata(tx, &job.QRHistoryRevocation); err != nil {
-				return err
-			}
 		}
 		job.NotificationClaimID = uuid.New()
 		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job.QRHistoryRevocation).

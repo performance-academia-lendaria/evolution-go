@@ -55,8 +55,9 @@ func checkQRLogoutIntents(db *gorm.DB) error {
 			SELECT 1 FROM pg_catalog.pg_index AS key
 			WHERE key.indrelid = pg_catalog.to_regclass('qr_logout_intents')
 			AND key.indisprimary AND key.indisvalid AND key.indimmediate AND key.indnkeyatts = 5
-			AND (SELECT count(*) FROM pg_catalog.pg_attribute AS key_column
-				WHERE key_column.attrelid = key.indrelid AND key_column.attnum = ANY(key.indkey)
+			AND (SELECT count(*) FROM unnest(key.indkey) WITH ORDINALITY AS key_entry(column_number, index_position)
+				JOIN pg_catalog.pg_attribute AS key_column ON key_column.attrelid = key.indrelid AND key_column.attnum = key_entry.column_number
+				WHERE key_entry.index_position <= key.indnkeyatts
 				AND key_column.attname IN ('instance_id', 'auth_store_id', 'auth_generation', 'jid', 'credential_fingerprint')) = 5
 		) FROM pg_catalog.pg_attribute
 		WHERE attrelid = pg_catalog.to_regclass('qr_logout_intents') AND attnum > 0 AND NOT attisdropped AND (
@@ -291,7 +292,8 @@ func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocatio
 	if !available {
 		return ErrQRLogoutNotificationSchema
 	}
-	if err := lockQRLogoutNotificationProof(tx, intent); err != nil {
+	completed, err := lockQRLogoutNotificationProof(tx, intent)
+	if err != nil || completed {
 		return err
 	}
 	if err := scheduleQRLogoutNotification(tx, intent); err != nil {

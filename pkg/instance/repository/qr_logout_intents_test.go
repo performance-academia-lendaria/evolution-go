@@ -327,6 +327,93 @@ func TestQRLogoutIntentSuppliesKnownMetadataBeforeRelay(t *testing.T) {
 	t.Run("after claim", func(t *testing.T) { checkQRLogoutIntentSuppliesMetadata(t, true) })
 }
 
+func TestQRLogoutIntentLookupFailureDoesNotBlockOtherClaims(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	owner := "intent-test-" + uuid.NewString()
+	unknown := insertQRLogoutIntentFixture(t, db, owner)
+	unknown.OnConnect = nil
+	known := insertQRLogoutIntentFixture(t, db, owner)
+	repo := NewInstanceRepository(db)
+	for _, proof := range []instance_model.QRHistoryRevocation{unknown, known} {
+		if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec("UPDATE qr_history_revocations SET notification_due_at = statement_timestamp() - interval '1 minute' WHERE instance_id = ?", unknown.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	block := db.Begin()
+	defer block.Rollback()
+	if err := block.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
+	defer cancel()
+	first, err := repo.ClaimQRLogoutNotification(ctx, owner, time.Minute)
+	if err != nil || first == nil || first.InstanceID != unknown.InstanceID {
+		t.Fatalf("metadata lookup exhausted the claim before it could advance its lease: %v", err)
+	}
+	read, stop := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	err = repo.WithQRLogoutAssignment(read, first, func(*instance_model.Instance, *bool) error {
+		return errors.New("the notice was authorized with unresolved metadata")
+	})
+	stop()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the test did not block the metadata read: %v", err)
+	}
+	next, err := repo.ClaimQRLogoutNotification(ctx, owner, time.Minute)
+	if err != nil || next == nil || next.InstanceID != known.InstanceID {
+		t.Fatalf("the delayed first notice kept the later notice from claiming: %v", err)
+	}
+}
+
+func TestQRLogoutIntentRetiresACompletedNoticeWithoutUpdatingIt(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE qr_history_revocations SET notification_completed_at = statement_timestamp() WHERE instance_id = ?", proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION reject_test_completed_update() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'fixture completed notification metadata update rejected'; END $$;
+		CREATE TRIGGER reject_test_completed_update BEFORE UPDATE OF on_connect ON qr_history_revocations
+		FOR EACH ROW WHEN (OLD.notification_completed_at IS NOT NULL) EXECUTE FUNCTION reject_test_completed_update()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER reject_test_completed_update ON qr_history_revocations; DROP FUNCTION reject_test_completed_update()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	if progressed, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &QRLogoutIntentCursor{}); !progressed || err != nil {
+		t.Fatalf("retiring an intent retried a completed notification: %v", err)
+	}
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatalf("recording a repeated revocation retried a completed notice: %v", err)
+	}
+	var remaining int64
+	if err := qrHistoryScope(db.Table(qrLogoutIntentTableName), &proof).Count(&remaining).Error; err != nil || remaining != 0 {
+		t.Fatalf("the completed notification still has a pending intent: %v", err)
+	}
+}
+
+func TestQRLogoutIntentPreflightRejectsIncludedFingerprint(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	fixture := db.Begin()
+	defer fixture.Rollback()
+	if err := fixture.Exec(`ALTER TABLE qr_logout_intents DROP CONSTRAINT qr_logout_intents_pkey,
+		ADD PRIMARY KEY (instance_id, auth_store_id, auth_generation, jid, client_name) INCLUDE (credential_fingerprint)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := checkQRLogoutIntents(fixture); !errors.Is(err, ErrQRLogoutIntentSchema) {
+		t.Fatalf("preflight accepted an included column in place of a key column: %v", err)
+	}
+}
+
 func checkQRLogoutIntentSuppliesMetadata(t *testing.T, claimFirst bool) {
 	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
@@ -359,8 +446,8 @@ func checkQRLogoutIntentSuppliesMetadata(t *testing.T, claimFirst bool) {
 	if !claimFirst {
 		var err error
 		notice, err = repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
-		if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
-			t.Fatalf("the delivery claimed the legacy payload before the relay could restore its metadata: %v", err)
+		if err != nil || notice == nil {
+			t.Fatalf("could not claim the legacy payload: %v", err)
 		}
 	}
 	if err := repo.WithQRLogoutAssignment(t.Context(), notice, func(_ *instance_model.Instance, onConnect *bool) error {
