@@ -165,11 +165,7 @@ func TestLogoutRebuildsThePayloadWhenMetadataArrivesBeforeSend(t *testing.T) {
 			return nil
 		}},
 	}
-	var progressErr error
-	if err := worker.deliverQRLogout(t.Context(), job, &progressErr); !errors.Is(err, errQRLogoutMetadataChanged) || delivered != 0 {
-		t.Fatalf("the worker dispatched the payload prepared before the metadata arrived: %v", err)
-	}
-	if err := worker.deliverQRLogout(t.Context(), job, &progressErr); err != nil || delivered != 1 {
+	if err := worker.deliverQRLogout(t.Context(), job); err != nil || delivered != 1 || reads != 4 {
 		t.Fatalf("the corrected payload was not dispatched: %v", err)
 	}
 }
@@ -269,6 +265,12 @@ func (timeoutLogoutWebhook) DeliverLogout(ctx context.Context, _ []byte, _, _ st
 }
 
 func TestLogoutReachesLastDestinationAfterEarlierTimeouts(t *testing.T) {
+	t.Run("original payload", func(t *testing.T) { checkLogoutReachesLastDestination(t, false) })
+	t.Run("metadata arrives before last destination", func(t *testing.T) { checkLogoutReachesLastDestination(t, true) })
+}
+
+func checkLogoutReachesLastDestination(t *testing.T, refreshMetadata bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		instanceID := uuid.New()
 		cfg := &config.Config{
@@ -283,6 +285,20 @@ func TestLogoutReachesLastDestinationAfterEarlierTimeouts(t *testing.T) {
 			QRHistoryRevocation:               instance_model.QRHistoryRevocation{InstanceID: instanceID},
 			NotificationConfirmedDestinations: "{}",
 		}}
+		if refreshMetadata {
+			reads := 0
+			known := true
+			repo.metadata = func() *bool {
+				reads++
+				if reads <= maxLogoutDestinations {
+					return nil
+				}
+				if reads == maxLogoutDestinations+1 {
+					time.Sleep(3 * time.Second)
+				}
+				return &known
+			}
+		}
 		slow := logoutFixtureBroker{publish: func(ctx context.Context, _, _ string) error {
 			<-ctx.Done()
 			return ctx.Err()

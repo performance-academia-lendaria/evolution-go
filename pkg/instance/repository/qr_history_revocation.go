@@ -128,35 +128,48 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil {
 			return err
 		}
-		notificationErr = ErrQRLogoutNotificationSchema
 		if !existing {
-			if notificationFields && job.NotifyLogout {
-				// A single insert can keep a fresh proof and notice even when the
-				// proof consumes most of the callback's remaining deadline.
+			if !job.NotifyLogout {
+				return retainQRHistoryRevocation(tx, job, notificationFields)
+			}
+			// Stage the intent before the proof can consume the remaining time.
+			pending, intentErr := tryRecordQRLogoutIntent(tx, job)
+			if intentErr == nil {
+				if err := retainQRHistoryRevocation(tx, job, notificationFields); err != nil {
+					return err
+				}
+				if pending && notificationFields {
+					// Both rows belong to this transaction. The relay can finish if
+					// the callback has insufficient time to transfer the intent.
+					_ = withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, qrLogoutRevocationCommitReserve, false, func(schedule *gorm.DB) error {
+						return transferQRLogoutIntent(schedule, job)
+					})
+				}
+				return nil
+			}
+			notificationErr = ErrQRLogoutNotificationSchema
+			if notificationFields {
 				notificationErr = tryInsertQRLogoutNotification(tx, job)
 				if notificationErr == nil {
 					return nil
 				}
 			}
-			if err := retainQRHistoryRevocation(tx, job, notificationFields); err != nil {
-				return err
+			if !errors.Is(intentErr, ErrQRLogoutIntentSchema) {
+				notificationErr = errors.Join(notificationErr, intentErr)
 			}
+			return retainQRHistoryRevocation(tx, job, notificationFields)
 		}
 		if !job.NotifyLogout {
-			notificationErr = nil
 			return nil
 		}
-		if notificationFields && existing {
+		notificationErr = ErrQRLogoutNotificationSchema
+		if notificationFields {
 			notificationErr = tryScheduleQRLogoutNotification(tx, job)
 		}
 		if notificationErr == nil {
 			return nil
 		}
-		// The fallback issues three statements. Leave room for timeout restoration,
-		// savepoint rollback if needed, and the outer revocation commit.
-		intentErr := withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, true, func(intent *gorm.DB) error {
-			return recordQRLogoutIntent(intent, job)
-		})
+		_, intentErr := tryRecordQRLogoutIntent(tx, job)
 		if intentErr == nil {
 			notificationErr = nil
 		} else if !errors.Is(intentErr, ErrQRLogoutIntentSchema) {

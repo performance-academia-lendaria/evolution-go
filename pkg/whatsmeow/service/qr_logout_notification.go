@@ -35,14 +35,17 @@ type logoutDestination struct {
 // There are three instance transports, two webhook endpoints and two
 // global broker routes. Every route gets its own send and commit budget.
 const maxLogoutDestinations = 7
-const logoutWorkTimeout = maxLogoutDestinations*(historyDeliveryTimeout+time.Second+historyDatabaseTimeout) + 3*historyDatabaseTimeout
+const logoutWorkTimeout = maxLogoutDestinations*(historyDeliveryTimeout+time.Second+historyDatabaseTimeout) +
+	historyDeliveryTimeout + time.Second + 4*historyDatabaseTimeout // One destination may require a metadata refresh.
 const logoutClaimLease = logoutWorkTimeout + 15*time.Second
 const logoutWorkerLimit = 4
 
 // Leave room for an eight-second retried handoff, rollback and rescheduling.
 const logoutIntentPollTimeout = 12 * time.Second
 
-var errQRLogoutMetadataChanged = errors.New("QR logout metadata changed before delivery")
+type qrLogoutMetadataChanged struct{ onConnect bool }
+
+func (qrLogoutMetadataChanged) Error() string { return "QR logout metadata changed before delivery" }
 
 // RecoverQRLogoutNotifications only uses the instance ledger and event
 // producers. It can deliver committed notices before opening the device store.
@@ -112,12 +115,7 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 
 	work, cancel := context.WithTimeout(ctx, logoutWorkTimeout)
 	defer cancel()
-	var progressErr error
-	err = w.deliverQRLogout(work, job, &progressErr)
-	if errors.Is(err, errQRLogoutMetadataChanged) {
-		// The first known value is stable. Rebuild once within the same claim.
-		err = w.deliverQRLogout(work, job, &progressErr)
-	}
+	err = w.deliverQRLogout(work, job)
 	if !errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 		return true, err
 	}
@@ -129,15 +127,7 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 	})
 }
 
-func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_model.QRLogoutNotification, progressErr *error) error {
-	storeProgress := func() error {
-		save, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
-		defer stop()
-		return w.instanceRepository.SaveQRLogoutProgress(save, job, job.NotificationConfirmedDestinations)
-	}
-	if *progressErr != nil {
-		*progressErr = storeProgress()
-	}
+func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_model.QRLogoutNotification) error {
 	var instance *instance_model.Instance
 	var onConnect *bool
 	read, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
@@ -178,57 +168,74 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		return nil
 	}
 	var deliveryErr error
+	var progressErr error
 	saveProgress := func() error {
 		progress, err := json.Marshal(confirmed)
 		if err != nil {
 			return err
 		}
 		job.NotificationConfirmedDestinations = string(progress)
-		return storeProgress()
+		save, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+		defer stop()
+		return w.instanceRepository.SaveQRLogoutProgress(save, job, job.NotificationConfirmedDestinations)
 	}
 	for _, destination := range w.logoutDestinations(instance) {
 		if confirmed[destination.key] {
 			continue
 		}
-		hold, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
-		deadline, _ := hold.Deadline()
-		send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
-		err := destination.send(send, payload, eventID, func(dispatch func() error) error {
-			return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
-				if err := checkRoute(current); err != nil {
-					return err
-				}
-				if metadata != nil && (onConnect == nil || *metadata != *onConnect) {
-					return errQRLogoutMetadataChanged
-				}
-				return dispatch()
+		sendDestination := func() error {
+			hold, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
+			defer cancel()
+			deadline, _ := hold.Deadline()
+			send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
+			defer stop()
+			return destination.send(send, payload, eventID, func(dispatch func() error) error {
+				return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
+					if err := checkRoute(current); err != nil {
+						return err
+					}
+					if metadata != nil && (onConnect == nil || *metadata != *onConnect) {
+						return qrLogoutMetadataChanged{onConnect: *metadata}
+					}
+					return dispatch()
+				})
 			})
-		})
-		stop()
-		cancel()
+		}
+		err := sendDestination()
+		var changed qrLogoutMetadataChanged
+		if errors.As(err, &changed) {
+			// Rebuild once for the current destination. Earlier timeouts must
+			// not spend the time reserved for destinations still to be tried.
+			if progressErr != nil {
+				progressErr = saveProgress()
+			}
+			onConnect = &changed.onConnect
+			payload, err = logoutPayload(instance, onConnect)
+			if err != nil {
+				return err
+			}
+			err = sendDestination()
+		}
 		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 			return err
 		}
 		if err != nil {
 			deliveryErr = errors.Join(deliveryErr, err)
-			if errors.Is(err, errQRLogoutMetadataChanged) {
-				break
-			}
 			continue
 		}
 
 		// An accepted send stays accepted even if closing the read fence
 		// failed. Persist it before trying a different destination.
 		confirmed[destination.key] = true
-		*progressErr = saveProgress()
-		if errors.Is(*progressErr, gorm.ErrRecordNotFound) {
-			return *progressErr
+		progressErr = saveProgress()
+		if errors.Is(progressErr, gorm.ErrRecordNotFound) {
+			return progressErr
 		}
 	}
-	if *progressErr != nil {
-		*progressErr = saveProgress()
+	if progressErr != nil {
+		progressErr = saveProgress()
 	}
-	if err := errors.Join(deliveryErr, *progressErr); err != nil {
+	if err := errors.Join(deliveryErr, progressErr); err != nil {
 		return err
 	}
 	check, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)

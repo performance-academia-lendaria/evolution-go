@@ -83,13 +83,24 @@ func checkQRLogoutIntents(db *gorm.DB) error {
 	return err
 }
 
-func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+func tryRecordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
+	var pending bool
+	// Leave room for timeout restoration, savepoint rollback and commit.
+	err := withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, true, func(intent *gorm.DB) error {
+		var err error
+		pending, err = recordQRLogoutIntent(intent, proof)
+		return err
+	})
+	return pending, err
+}
+
+func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
 	available, err := qrLogoutIntentTable(tx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !available {
-		return ErrQRLogoutIntentSchema
+		return false, ErrQRLogoutIntentSchema
 	}
 	assignment := func() *gorm.DB {
 		return qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1")
@@ -102,19 +113,22 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 			AND excluded.on_connect IS NOT NULL`,
 		proof.InstanceID, proof.AuthStoreID, proof.AuthGeneration, proof.JID, proof.CredentialFingerprint,
 		proof.ClientName, proof.OnConnect, assignment().Where("connected = false")).Error; err != nil {
-		return err
+		return false, err
 	}
 	saved := qrHistoryScope(tx.Table(qrLogoutIntentTableName), &proof).
 		Select("1").Where("client_name = ? AND isfinite(created_at) AND isfinite(retry_at)", proof.ClientName)
 	if proof.OnConnect != nil {
 		saved = saved.Where("on_connect IS NOT NULL")
 	}
-	var durable bool
-	err = tx.Raw("SELECT NOT EXISTS (?) OR EXISTS (?)", assignment(), saved).Scan(&durable).Error
-	if err == nil && !durable {
-		return errors.New("QR logout intent was not persisted")
+	var state struct {
+		Current  bool
+		Retained bool
 	}
-	return err
+	err = tx.Raw("SELECT EXISTS (?) AS current, EXISTS (?) AS retained", assignment(), saved).Scan(&state).Error
+	if err == nil && state.Current && !state.Retained {
+		return false, errors.New("QR logout intent was not persisted")
+	}
+	return state.Current && state.Retained, err
 }
 
 func restoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) error {
@@ -311,6 +325,10 @@ func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocatio
 	if err := lockIntent(tx); err != nil {
 		return false, err
 	}
+	return true, transferQRLogoutIntent(tx, intent)
+}
+
+func transferQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocation) error {
 	// Share one statement deadline across scheduling and removing the intent.
 	result := tx.Exec(`WITH scheduled AS (
 		UPDATE qr_history_revocations
@@ -324,5 +342,5 @@ func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocatio
 		AND EXISTS (SELECT FROM scheduled WHERE isfinite(notification_due_at) AND (NOT ? OR on_connect IS NOT NULL))`,
 		intent.OnConnect, intent.InstanceID, intent.AuthStoreID, intent.AuthGeneration, intent.JID, intent.CredentialFingerprint, intent.ClientName,
 		intent.InstanceID, intent.AuthStoreID, intent.AuthGeneration, intent.JID, intent.CredentialFingerprint, intent.ClientName, intent.OnConnect != nil)
-	return true, updateExistingInstance(result)
+	return updateExistingInstance(result)
 }
