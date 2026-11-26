@@ -18,11 +18,11 @@ var ErrQRLogoutMetadataBusy = errors.New("QR logout metadata is temporarily lock
 
 func qrLogoutSchemaPresent(tx *gorm.DB) (bool, error) {
 	var present bool
-	err := tx.Raw(`SELECT count(*) = 6 FROM pg_catalog.pg_attribute
+	err := tx.Raw(`SELECT count(*) = 7 FROM pg_catalog.pg_attribute
 		WHERE attrelid = pg_catalog.to_regclass('qr_history_revocations')
 			AND attnum > 0 AND NOT attisdropped AND NOT attnotnull
 			AND (
-				(attname = 'on_connect' AND atttypid = 'pg_catalog.bool'::pg_catalog.regtype)
+				(attname IN ('on_connect', 'notification_webhook_payload_finalized') AND atttypid = 'pg_catalog.bool'::pg_catalog.regtype)
 				OR (attname IN ('notification_due_at', 'notification_completed_at') AND atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype)
 				OR (attname = 'notification_claim_id' AND atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)
 				OR (attname = 'notification_confirmed_destinations' AND atttypid = 'pg_catalog.jsonb'::pg_catalog.regtype)
@@ -198,7 +198,7 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 			credential_fingerprint, client_name, on_connect,
 			`+qrLogoutProgressWithoutMarker+` AS notification_confirmed_destinations,
 			COALESCE(jsonb_exists(notification_confirmed_destinations, ?), false) AS intent_metadata_pending,
-			COALESCE(notification_webhook_payload, '') AS webhook_payload`, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey).
+			CASE WHEN notification_webhook_payload_finalized THEN notification_webhook_payload ELSE '' END AS webhook_payload`, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey).
 			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("client_name = ? AND notification_completed_at IS NULL AND notification_due_at <= statement_timestamp()", owner).
 			Order("notification_due_at, instance_id").Take(&job).Error; err != nil {
@@ -311,7 +311,7 @@ func (i *instanceRepository) PinQRLogoutWebhookPayload(ctx context.Context, job 
 		}
 		db := tx.Session(&gorm.Session{Logger: qrDBLogger})
 		result := qrLogoutClaim(db, job).Model(&row).Table("qr_history_revocations").
-			Where("notification_webhook_payload IS NULL").
+			Where("notification_webhook_payload_finalized IS NOT TRUE").
 			Clauses(clause.Returning{Columns: []clause.Column{{Name: "notification_webhook_payload"}}}).
 			Update("notification_webhook_payload", payload)
 		if result.Error != nil {
@@ -332,11 +332,23 @@ func (i *instanceRepository) PinQRLogoutWebhookPayload(ctx context.Context, job 
 	return "", false, errors.New("QR logout webhook payload was not retained")
 }
 
+func (i *instanceRepository) FinalizeQRLogoutWebhookPayload(ctx context.Context, job *instance_model.QRLogoutNotification, payload string, validate func(*instance_model.Instance, *bool) error) error {
+	return i.withQRLogoutAssignment(ctx, job, func(tx *gorm.DB, current *instance_model.Instance, metadata *bool) error {
+		if err := validate(current, metadata); err != nil {
+			return err
+		}
+		db := tx.Session(&gorm.Session{Logger: qrDBLogger})
+		return updateExistingInstance(qrLogoutClaim(db, job).
+			Where("notification_webhook_payload = ?", payload).
+			Update("notification_webhook_payload_finalized", true))
+	})
+}
+
 func (i *instanceRepository) DiscardUnsentQRLogoutWebhookPayload(ctx context.Context, job *instance_model.QRLogoutNotification, payload string) error {
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
 	return updateExistingInstance(qrLogoutClaim(db, job).
 		Where("notification_webhook_payload = ?", payload).
-		Update("notification_webhook_payload", nil))
+		Updates(map[string]any{"notification_webhook_payload": nil, "notification_webhook_payload_finalized": nil}))
 }
 
 func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
@@ -347,11 +359,12 @@ func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, j
 			}
 		}
 		return updateExistingInstance(qrLogoutClaim(tx, job).Updates(map[string]any{
-			"notification_completed_at":           gorm.Expr("statement_timestamp()"),
-			"notification_due_at":                 nil,
-			"notification_claim_id":               nil,
-			"notification_confirmed_destinations": nil,
-			"notification_webhook_payload":        nil,
+			"notification_completed_at":              gorm.Expr("statement_timestamp()"),
+			"notification_due_at":                    nil,
+			"notification_claim_id":                  nil,
+			"notification_confirmed_destinations":    nil,
+			"notification_webhook_payload":           nil,
+			"notification_webhook_payload_finalized": nil,
 		}))
 	})
 }

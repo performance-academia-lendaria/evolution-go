@@ -130,11 +130,6 @@ func (r logoutRetryRepository) WithQRLogoutAssignment(ctx context.Context, job *
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if r.route != nil {
-		if err := r.route(ctx); err != nil {
-			return err
-		}
-	}
 	if r.fences != nil {
 		r.fences.Add(1)
 		defer r.fences.Add(-1)
@@ -176,6 +171,14 @@ func (r logoutRetryRepository) PinQRLogoutWebhookPayload(_ context.Context, job 
 		return r.pin(payload), true, nil
 	}
 	return payload, true, nil
+}
+
+func (r logoutRetryRepository) FinalizeQRLogoutWebhookPayload(_ context.Context, job *instance_model.QRLogoutNotification, _ string, validate func(*instance_model.Instance, *bool) error) error {
+	metadata := job.OnConnect
+	if r.metadata != nil {
+		metadata = r.metadata()
+	}
+	return validate(r.instance, metadata)
 }
 
 func (r logoutRetryRepository) DiscardUnsentQRLogoutWebhookPayload(ctx context.Context, _ *instance_model.QRLogoutNotification, _ string) error {

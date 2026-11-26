@@ -226,6 +226,12 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				}
 				return nil
 			}
+			validatePayload := func(current *instance_model.Instance, metadata *bool) error {
+				if err := checkRoute(current); err != nil {
+					return err
+				}
+				return checkPayload(metadata)
+			}
 			return destination.send(send, attempt.body, eventID, func(requestWrite bool, dispatch func() error) error {
 				var newSnapshot bool
 				if requestWrite && destination.webhook && !dispatched.Load() {
@@ -237,14 +243,15 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 					}
 					pinned := pinnedWebhookPayload.Load()
 					if pinned == nil {
-						saved, created, err := w.instanceRepository.PinQRLogoutWebhookPayload(send, job, string(attempt.body), func(current *instance_model.Instance, metadata *bool) error {
-							if err := checkRoute(current); err != nil {
-								return err
-							}
-							return checkPayload(metadata)
-						})
+						saved, created, err := w.instanceRepository.PinQRLogoutWebhookPayload(send, job, string(attempt.body), validatePayload)
 						if err != nil {
 							return err
+						}
+						if created {
+							// A prepared body cannot survive a failed authorization as a finalized body.
+							if err := w.instanceRepository.FinalizeQRLogoutWebhookPayload(send, job, saved, validatePayload); err != nil {
+								return err
+							}
 						}
 						pinnedWebhookPayload.Store(&saved)
 						pinned = &saved
@@ -265,17 +272,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 						}
 						return dispatch()
 					}
-					var err error
-					if newSnapshot {
-						err = w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
-							if err := checkPayload(metadata); err != nil {
-								return err
-							}
-							return write(current)
-						})
-					} else {
-						err = w.instanceRepository.WithQRLogoutRoute(hold, job, write)
-					}
+					err := w.instanceRepository.WithQRLogoutRoute(hold, job, write)
 					if err != nil && newSnapshot && !dispatched.Load() {
 						cleanup, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 						discardErr := w.instanceRepository.DiscardUnsentQRLogoutWebhookPayload(cleanup, job, string(attempt.body))

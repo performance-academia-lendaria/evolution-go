@@ -1167,6 +1167,9 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, notice, body, validate); err != nil || !created || saved != body {
 		t.Fatalf("pin: %v", err)
 	}
+	if err := repo.FinalizeQRLogoutWebhookPayload(pinContext, notice, body, validate); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
 	if err := repo.SaveQRLogoutProgress(t.Context(), notice, `{"one":true}`); err != nil {
 		t.Fatal(err)
 	}
@@ -1201,6 +1204,17 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	}
 	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "{}", validate); err != nil || !created || saved != "{}" {
 		t.Fatalf("discard did not allow a fresh snapshot: %v", err)
+	}
+	if err := db.Exec(`UPDATE qr_history_revocations SET notification_due_at = statement_timestamp()
+		WHERE instance_id = ?`, proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	unfinalized, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || unfinalized == nil || unfinalized.WebhookPayload != "" {
+		t.Fatalf("a provisional body became authoritative before authorization: %v", err)
+	}
+	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, unfinalized, body, validate); err != nil || !created || saved != body {
+		t.Fatalf("retry could not refresh the unfinalized snapshot: %v", err)
 	}
 }
 

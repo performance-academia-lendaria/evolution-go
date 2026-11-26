@@ -215,6 +215,7 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		values["notification_claim_id"] = nil
 		values["notification_confirmed_destinations"] = nil
 		values["notification_webhook_payload"] = nil
+		values["notification_webhook_payload_finalized"] = nil
 	}
 	if schedule {
 		assignment := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
