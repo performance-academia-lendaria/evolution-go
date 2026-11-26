@@ -282,6 +282,11 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		if !colocated {
 			return ErrQRHistoryRevocationSchema
 		}
+		// A table lock acquired after the candidate scan must not block
+		// promotion while it holds the instance advisory lock.
+		if err := tx.Exec("LOCK TABLE qr_logout_intents IN ROW EXCLUSIVE MODE NOWAIT").Error; err != nil {
+			return err
+		}
 		scope := func(db *gorm.DB) *gorm.DB {
 			return qrHistoryScope(db.Table(qrLogoutIntentTableName), &candidate).
 				Where("client_name = ?", candidate.ClientName)

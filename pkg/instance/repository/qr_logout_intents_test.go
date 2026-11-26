@@ -1163,8 +1163,32 @@ func TestQRLogoutIntentSlowCaptureLeavesTimeForTheProof(t *testing.T) {
 }
 
 func TestQRLogoutIntentDirectFallbackSurvivesInterruptionAfterProofCommit(t *testing.T) {
+	t.Run("short deadline", func(t *testing.T) {
+		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, time.Second, false)
+	})
+	t.Run("slow proof", func(t *testing.T) {
+		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, 12*time.Second, true)
+	})
+}
+
+func checkQRLogoutIntentDirectFallbackSurvivesInterruption(t *testing.T, deadline time.Duration, slowProof bool) {
+	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if slowProof {
+		if err := db.Exec(`CREATE FUNCTION delay_test_direct_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN PERFORM pg_sleep(2.5); RETURN NEW; END $$;
+			CREATE TRIGGER delay_test_direct_proof BEFORE INSERT ON qr_history_revocations
+			FOR EACH ROW EXECUTE FUNCTION delay_test_direct_proof()`).Error; err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Exec(`DROP TRIGGER delay_test_direct_proof ON qr_history_revocations;
+				DROP FUNCTION delay_test_direct_proof()`).Error; err != nil {
+				t.Error(err)
+			}
+		})
+	}
 	lock := db.Begin()
 	defer lock.Rollback()
 	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
@@ -1181,7 +1205,7 @@ func TestQRLogoutIntentDirectFallbackSurvivesInterruptionAfterProofCommit(t *tes
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
 	defer cancel()
 	repo := NewInstanceRepository(db)
 	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err != nil {
@@ -1190,6 +1214,22 @@ func TestQRLogoutIntentDirectFallbackSurvivesInterruptionAfterProofCommit(t *tes
 	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
 	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
 		t.Fatalf("the direct fallback did not commit a deliverable notice with the proof: %v", err)
+	}
+}
+
+func TestQRLogoutIntentPromotionSkipsLockedTable(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	processed, err := tryPromoteQRLogoutIntent(db.WithContext(ctx), proof, true)
+	if processed || !qrLogoutIntentLockUnavailable(err) {
+		t.Fatalf("promotion did not skip the locked intent table: processed=%t, err=%v", processed, err)
 	}
 }
 

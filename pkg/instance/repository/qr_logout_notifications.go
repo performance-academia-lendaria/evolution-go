@@ -88,13 +88,8 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 }
 
 func tryScheduleNewQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	statementLimit := qrLogoutIntentWriteStatementLimit
-	if deadline, bounded := tx.Statement.Context.Deadline(); bounded {
-		// Split the time above the proof budget between the insert and its
-		// verification. A short caller deadline gets only a quick attempt.
-		statementLimit = min(statementLimit, max((time.Until(deadline)-qrLogoutProofWriteReserve)/2, 50*time.Millisecond))
-	}
-	return withQRLogoutSavepoint(tx, statementLimit, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
+	// Budget separately for the combined insert, its verification, and a proof-only retry.
+	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, qrLogoutWriteBudgetDivisor, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
 		return insertQRHistoryRevocation(schedule, proof, true, true)
 	})
 }
