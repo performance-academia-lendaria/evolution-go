@@ -3,6 +3,7 @@ package webhook_producer
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -76,7 +77,15 @@ func (p *webhookProducer) DeliverLogout(ctx context.Context, payload []byte, end
 func (p *webhookProducer) DeliverLogoutWithRequestFence(ctx context.Context, payload []byte, endpoint, key string, authorize func(bool, func() error) error) error {
 	var requestReady atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { requestReady.Store(true) },
+		GotConn: func(info httptrace.GotConnInfo) {
+			if conn, ok := info.Conn.(interface{ ConnectionState() tls.ConnectionState }); ok &&
+				conn.ConnectionState().NegotiatedProtocol == "h2" {
+				// HTTP/2 can write control frames before encoding request headers.
+				return
+			}
+			requestReady.Store(true)
+		},
+		WroteHeaderField: func(string, []string) { requestReady.Store(true) },
 	})
 	transport := logoutHTTPTransport(ctx, http.DefaultTransport.(*http.Transport), func(send func() error) error {
 		return authorize(requestReady.Load(), send)
