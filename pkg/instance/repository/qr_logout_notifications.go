@@ -303,29 +303,46 @@ func (i *instanceRepository) SaveQRLogoutProgress(ctx context.Context, job *inst
 			qrLogoutDestinationWebhookKeys, qrLogoutDestinationWebhookKeys)))
 }
 
-func (i *instanceRepository) PinQRLogoutWebhookPayload(ctx context.Context, job *instance_model.QRLogoutNotification, key, payload string, validate func(*instance_model.Instance, *bool) error) (string, error) {
+func (i *instanceRepository) PinQRLogoutWebhookPayload(ctx context.Context, job *instance_model.QRLogoutNotification, key, payload string, validate func(*instance_model.Instance, *bool) error) (string, bool, error) {
 	var row struct{ NotificationWebhookPayloads string }
+	var created bool
 	err := i.withQRLogoutAssignment(ctx, job, func(tx *gorm.DB, current *instance_model.Instance, metadata *bool) error {
 		if err := validate(current, metadata); err != nil {
 			return err
 		}
 		db := tx.Session(&gorm.Session{Logger: qrDBLogger})
-		return updateExistingInstance(qrLogoutClaim(db, job).Model(&row).Table("qr_history_revocations").
+		result := qrLogoutClaim(db, job).Model(&row).Table("qr_history_revocations").
+			Where("NOT COALESCE(jsonb_exists(notification_webhook_payloads, ?), false)", key).
 			Clauses(clause.Returning{Columns: []clause.Column{{Name: "notification_webhook_payloads"}}}).
 			Update("notification_webhook_payloads", gorm.Expr(`jsonb_build_object(?::text, ?::text) ||
-				COALESCE(notification_webhook_payloads, '{}'::jsonb)`, key, payload)))
+				COALESCE(notification_webhook_payloads, '{}'::jsonb)`, key, payload))
+		if result.Error != nil {
+			return result.Error
+		}
+		created = result.RowsAffected != 0
+		if created {
+			return nil
+		}
+		return qrLogoutClaim(db, job).Select("notification_webhook_payloads").Take(&row).Error
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	var payloads map[string]string
 	if err := json.Unmarshal([]byte(row.NotificationWebhookPayloads), &payloads); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if saved := payloads[key]; saved != "" {
-		return saved, nil
+		return saved, created, nil
 	}
-	return "", errors.New("QR logout webhook payload was not retained")
+	return "", false, errors.New("QR logout webhook payload was not retained")
+}
+
+func (i *instanceRepository) DiscardUnsentQRLogoutWebhookPayload(ctx context.Context, job *instance_model.QRLogoutNotification, key, payload string) error {
+	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
+	return updateExistingInstance(qrLogoutClaim(db, job).
+		Where("notification_webhook_payloads ->> ?::text = ?", key, payload).
+		Update("notification_webhook_payloads", gorm.Expr("notification_webhook_payloads - ?::text", key)))
 }
 
 func (i *instanceRepository) SaveQRLogoutWebhookAlias(ctx context.Context, job *instance_model.QRLogoutNotification, alias, key string) error {

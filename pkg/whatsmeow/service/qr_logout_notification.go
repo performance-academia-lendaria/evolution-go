@@ -36,6 +36,7 @@ type logoutSend func(context.Context, []byte, string, func(bool, func() error) e
 type logoutDestination struct {
 	key        string
 	webhookKey string
+	global     bool
 	send       logoutSend
 }
 
@@ -209,6 +210,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		return w.instanceRepository.SaveQRLogoutProgress(save, job, job.NotificationConfirmedDestinations)
 	}
 	var pinnedWebhookPayloads sync.Map
+	var webhookWrites sync.Map
 	for key, body := range savedPayloads {
 		pinnedWebhookPayloads.Store(key, body)
 	}
@@ -218,10 +220,14 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		}
 		deliveryID := eventID
 		webhook := destination.webhookKey != ""
+		redirectPrefix := "redirect:instance:"
+		if destination.global {
+			redirectPrefix = "redirect:global:"
+		}
 		if webhook && job.UseDestinationWebhookKeys {
 			deliveryID = fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+destination.webhookKey)))
 			if _, pinned := pinnedWebhookPayloads.Load(deliveryID); !pinned {
-				if original, found := pinnedWebhookPayloads.Load("redirect:" + destination.webhookKey); found {
+				if original, found := pinnedWebhookPayloads.Load(redirectPrefix + destination.webhookKey); found {
 					deliveryID = original.(string)
 				}
 			}
@@ -243,8 +249,8 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				if !job.UseDestinationWebhookKeys {
 					return nil
 				}
-				alias := "redirect:" + logoutWebhookKey(target)
-				if alias == "redirect:"+destination.webhookKey {
+				alias := redirectPrefix + logoutWebhookKey(target)
+				if alias == redirectPrefix+destination.webhookKey {
 					return nil
 				}
 				if _, exists := pinnedWebhookPayloads.Load(alias); exists {
@@ -257,10 +263,19 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				return nil
 			}
 			return destination.send(send, attempt.body, deliveryID, func(requestWrite bool, dispatch func() error) error {
+				var newSnapshot bool
 				if requestWrite && webhook && !dispatched.Load() {
+					value, _ := webhookWrites.LoadOrStore(deliveryID, make(chan struct{}, 1))
+					gate := value.(chan struct{})
+					select {
+					case gate <- struct{}{}:
+						defer func() { <-gate }()
+					case <-send.Done():
+						return send.Err()
+					}
 					pinned, found := pinnedWebhookPayloads.Load(deliveryID)
 					if !found {
-						saved, err := w.instanceRepository.PinQRLogoutWebhookPayload(send, job, deliveryID, string(attempt.body), func(current *instance_model.Instance, metadata *bool) error {
+						saved, created, err := w.instanceRepository.PinQRLogoutWebhookPayload(send, job, deliveryID, string(attempt.body), func(current *instance_model.Instance, metadata *bool) error {
 							if err := checkRoute(current); err != nil {
 								return err
 							}
@@ -271,6 +286,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 						}
 						pinnedWebhookPayloads.Store(deliveryID, saved)
 						pinned = saved
+						newSnapshot = created
 					}
 					if pinned.(string) != string(attempt.body) {
 						return qrLogoutPayloadChanged{pinnedBody: pinned.(string)}
@@ -278,7 +294,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				}
 				// Revalidate the route after the snapshot transaction has committed.
 				if webhook {
-					return w.instanceRepository.WithQRLogoutRoute(hold, job, func(current *instance_model.Instance) error {
+					err := w.instanceRepository.WithQRLogoutRoute(hold, job, func(current *instance_model.Instance) error {
 						if err := checkRoute(current); err != nil {
 							return err
 						}
@@ -287,6 +303,13 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 						}
 						return dispatch()
 					})
+					if err != nil && newSnapshot && !dispatched.Load() {
+						if discardErr := w.instanceRepository.DiscardUnsentQRLogoutWebhookPayload(send, job, deliveryID, string(attempt.body)); discardErr != nil {
+							return errors.Join(err, discardErr)
+						}
+						pinnedWebhookPayloads.Delete(deliveryID)
+					}
+					return err
 				}
 				return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
 					if err := checkRoute(current); err != nil {
@@ -374,6 +397,7 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 		destination := logoutDestination{key: key, send: send}
 		if kind == "webhook" {
 			destination.webhookKey = logoutWebhookKey(endpoint)
+			destination.global = endpoint != instance.Webhook
 		}
 		destinations = append(destinations, destination)
 	}
@@ -456,5 +480,8 @@ func logoutWebhookEndpoint(endpoint string) string {
 		target.Path = "/"
 	}
 	target.Fragment, target.RawFragment = "", ""
+	if target.User != nil {
+		target.User = url.User(target.User.Username())
+	}
 	return target.String()
 }

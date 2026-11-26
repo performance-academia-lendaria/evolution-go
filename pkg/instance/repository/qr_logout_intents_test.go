@@ -1126,7 +1126,7 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	}
 	pinContext, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if saved, err := repo.PinQRLogoutWebhookPayload(pinContext, notice, "key", body, validate); err != nil || saved != body {
+	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, notice, "key", body, validate); err != nil || !created || saved != body {
 		t.Fatalf("pin: %v", err)
 	}
 	if err := repo.SaveQRLogoutWebhookAlias(t.Context(), notice, "redirect:fixture", "key"); err != nil {
@@ -1156,8 +1156,17 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	if err := json.Unmarshal([]byte(reclaimed.WebhookPayloads), &payloads); err != nil || payloads["key"] != body || payloads["redirect:fixture"] != "key" {
 		t.Fatalf("saved body did not survive reclaim: %v", err)
 	}
-	if saved, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "key", "{}", validate); err != nil || saved != body {
+	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "key", "{}", validate); err != nil || created || saved != body {
 		t.Fatalf("retry replaced the pinned body: %v", err)
+	}
+	if err := repo.DiscardUnsentQRLogoutWebhookPayload(pinContext, reclaimed, "key", "wrong body"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("a mismatched body discarded the snapshot: %v", err)
+	}
+	if err := repo.DiscardUnsentQRLogoutWebhookPayload(pinContext, reclaimed, "key", body); err != nil {
+		t.Fatalf("could not discard the known-unsent snapshot: %v", err)
+	}
+	if saved, created, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "key", "{}", validate); err != nil || !created || saved != "{}" {
+		t.Fatalf("discard did not allow a fresh snapshot: %v", err)
 	}
 }
 

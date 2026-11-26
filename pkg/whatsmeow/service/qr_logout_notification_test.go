@@ -116,7 +116,9 @@ type logoutRetryRepository struct {
 	metadata func() *bool
 	save     func(string) error
 	pin      func(string, string) string
+	discard  func(string)
 	alias    func(string, string) error
+	route    func() error
 	fences   *atomic.Int32
 	complete func()
 }
@@ -143,6 +145,11 @@ func (r logoutRetryRepository) WithQRLogoutRoute(ctx context.Context, _ *instanc
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if r.route != nil {
+		if err := r.route(); err != nil {
+			return err
+		}
+	}
 	return use(r.instance)
 }
 
@@ -153,18 +160,25 @@ func (r logoutRetryRepository) SaveQRLogoutProgress(_ context.Context, _ *instan
 	return r.save(progress)
 }
 
-func (r logoutRetryRepository) PinQRLogoutWebhookPayload(_ context.Context, job *instance_model.QRLogoutNotification, key, payload string, validate func(*instance_model.Instance, *bool) error) (string, error) {
+func (r logoutRetryRepository) PinQRLogoutWebhookPayload(_ context.Context, job *instance_model.QRLogoutNotification, key, payload string, validate func(*instance_model.Instance, *bool) error) (string, bool, error) {
 	metadata := job.OnConnect
 	if r.metadata != nil {
 		metadata = r.metadata()
 	}
 	if err := validate(r.instance, metadata); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if r.pin != nil {
-		return r.pin(key, payload), nil
+		return r.pin(key, payload), true, nil
 	}
-	return payload, nil
+	return payload, true, nil
+}
+
+func (r logoutRetryRepository) DiscardUnsentQRLogoutWebhookPayload(_ context.Context, _ *instance_model.QRLogoutNotification, key, _ string) error {
+	if r.discard != nil {
+		r.discard(key)
+	}
+	return nil
 }
 
 func (r logoutRetryRepository) SaveQRLogoutWebhookAlias(_ context.Context, _ *instance_model.QRLogoutNotification, alias, key string) error {
@@ -300,6 +314,10 @@ func TestLogoutWebhookEndpointUsesTheRequestTarget(t *testing.T) {
 	if logoutWebhookEndpoint("https://bücher.example/logout") != logoutWebhookEndpoint("https://xn--bcher-kva.example/logout") {
 		t.Fatal("Unicode and ASCII spellings of the same hostname produced different key inputs")
 	}
+	if logoutWebhookKey("https://user:old@example.invalid/receive") != logoutWebhookKey("https://user:new@example.invalid/receive") ||
+		logoutWebhookKey("https://user:old@example.invalid/receive") == logoutWebhookKey("https://other:old@example.invalid/receive") {
+		t.Fatal("webhook key did not preserve the account independently of its password")
+	}
 	for _, endpoint := range []string{
 		"https://example.invalid:8443/", "https://example.invalid/another-route", "https://example.invalid/?route=x",
 	} {
@@ -310,10 +328,16 @@ func TestLogoutWebhookEndpointUsesTheRequestTarget(t *testing.T) {
 }
 
 func TestLogoutWebhookRetryKeepsKeyWhenRedirectIsBypassed(t *testing.T) {
+	t.Run("single route", func(t *testing.T) { checkLogoutWebhookRedirectRetry(t, false) })
+	t.Run("competing global route", func(t *testing.T) { checkLogoutWebhookRedirectRetry(t, true) })
+}
+
+func checkLogoutWebhookRedirectRetry(t *testing.T, withGlobal bool) {
+	t.Helper()
 	type delivery struct{ key, body string }
 	received := make(chan delivery, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/old" {
+		if r.URL.Path == "/old" || r.URL.Path == "/global" {
 			http.Redirect(w, r, "/receive", http.StatusTemporaryRedirect)
 			return
 		}
@@ -341,11 +365,18 @@ func TestLogoutWebhookRetryKeepsKeyWhenRedirectIsBypassed(t *testing.T) {
 		},
 		alias: func(alias, key string) error {
 			stored[alias] = key
+			if withGlobal && strings.HasPrefix(alias, "redirect:global:") {
+				return errors.New("global route failed after recording the alias and before following the redirect")
+			}
 			return nil
 		},
 		complete: func() {},
 	}
-	w := &whatsmeowService{config: &config.Config{}, instanceRepository: repo, webhookProducer: webhook_producer.NewWebhookProducer("", nil)}
+	var global string
+	if withGlobal {
+		global = server.URL + "/global"
+	}
+	w := &whatsmeowService{config: &config.Config{}, instanceRepository: repo, webhookProducer: webhook_producer.NewWebhookProducer(global, nil)}
 	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err == nil || len(received) != 1 {
 		t.Fatalf("first attempt did not reach the redirected receiver: %v", err)
 	}
@@ -355,6 +386,7 @@ func TestLogoutWebhookRetryKeepsKeyWhenRedirectIsBypassed(t *testing.T) {
 	}
 	repo.job.WebhookPayloads = string(saved)
 	repo.instance.Webhook = server.URL + "/receive"
+	w.webhookProducer = webhook_producer.NewWebhookProducer("", nil)
 	known := true
 	repo.job.OnConnect = &known
 	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
@@ -365,6 +397,46 @@ func TestLogoutWebhookRetryKeepsKeyWhenRedirectIsBypassed(t *testing.T) {
 	}
 	if first, second := <-received, <-received; first.key == "" || first != second {
 		t.Fatal("direct retry changed the previous redirect's key or body")
+	}
+}
+
+func TestLogoutWebhookRefreshesBodyAfterRouteRejectedBeforeWrite(t *testing.T) {
+	stored := map[string]string{}
+	rejected := errors.New("route validation stopped the first POST")
+	block := true
+	var sent []byte
+	repo := logoutRetryRepository{
+		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}", UseDestinationWebhookKeys: true},
+		instance: &instance_model.Instance{Events: "CONNECTION", Webhook: "https://example.invalid/logout"},
+		pin: func(key, body string) string {
+			stored[key] = body
+			return body
+		},
+		discard: func(key string) { delete(stored, key) },
+		route: func() error {
+			if block {
+				return rejected
+			}
+			return nil
+		},
+		complete: func() {},
+	}
+	w := &whatsmeowService{config: &config.Config{}, instanceRepository: repo,
+		webhookProducer: redirectLogoutWebhook{deliver: func(payload []byte, _ string, authorize func(func() error) error) error {
+			return authorize(func() error { sent = payload; return nil })
+		}},
+	}
+	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); !errors.Is(err, rejected) || sent != nil || len(stored) != 0 {
+		t.Fatalf("unsent snapshot was retained after failed routing: err=%v, snapshots=%d", err, len(stored))
+	}
+	block = false
+	known := true
+	repo.job.OnConnect = &known
+	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sent), `"OnConnect":true`) {
+		t.Fatal("the first write did not use the metadata available on retry")
 	}
 }
 
