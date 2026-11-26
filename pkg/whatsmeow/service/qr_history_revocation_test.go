@@ -139,6 +139,9 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
+				if err := db.Exec("DELETE FROM qr_logout_intents WHERE instance_id = ?", id).Error; err != nil {
+					t.Error(err)
+				}
 				if err := db.Exec("DELETE FROM qr_history_revocations WHERE instance_id = ?", id).Error; err != nil {
 					t.Error(err)
 				}
@@ -188,9 +191,70 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if job, err := repo.ClaimQRHistoryRevocation(ctx, receiptTestOwner); err != nil || job != nil {
 				t.Fatalf("ambiguous logout scheduled cleanup: %v", err)
 			}
-			allowNotificationUpdates := rejectQRHistoryNotificationUpdates(t, db)
+			allowScheduling := rejectQRHistoryNotificationScheduling(t, db, true)
 			killAfterQRHistoryRevocation(t, schema, id)
-			allowNotificationUpdates()
+			var intentCount int64
+			if err := db.Table("qr_logout_intents").
+				Where("instance_id = ? AND auth_store_id = ? AND auth_generation = ? AND jid = ? AND credential_fingerprint = ? AND client_name = ? AND on_connect = FALSE",
+					id, identity.StoreID, identity.Generation, jid.String(), fingerprint, receiptTestOwner).
+				Count(&intentCount).Error; err != nil || intentCount != 1 {
+				t.Fatalf("process death lost the exact logout intent: %v", err)
+			}
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, "other-host"); err != nil || promoted {
+				t.Fatalf("another host promoted the intent: %v", err)
+			}
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); !promoted ||
+				err == nil || !strings.Contains(err.Error(), "fixture notification update rejected") {
+				t.Fatalf("the relay did not preserve the intent after a rejected handoff: %v", err)
+			}
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); err != nil || promoted {
+				t.Fatalf("the failed intent ignored its retry time: %v", err)
+			}
+			allowScheduling()
+			if err := db.Exec("UPDATE qr_logout_intents SET retry_at = statement_timestamp() WHERE instance_id = ?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec(`CREATE FUNCTION reject_intent_removal() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN RAISE EXCEPTION 'fixture intent removal rejected'; END $$;
+				CREATE TRIGGER reject_intent_removal BEFORE DELETE ON qr_logout_intents
+				FOR EACH ROW EXECUTE FUNCTION reject_intent_removal()`).Error; err != nil {
+				t.Fatal(err)
+			}
+			if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); promoted ||
+				err == nil || !strings.Contains(err.Error(), "fixture intent removal rejected") {
+				t.Fatalf("intent handoff committed when intent removal failed: %v", err)
+			}
+			if notice, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner, logoutClaimLease); err != nil || notice != nil {
+				t.Fatalf("notification became reservable after the handoff rolled back: %v", err)
+			}
+			if err := db.Exec("DROP TRIGGER reject_intent_removal ON qr_logout_intents; DROP FUNCTION reject_intent_removal()").Error; err != nil {
+				t.Fatal(err)
+			}
+			type promotionResult struct {
+				promoted bool
+				err      error
+			}
+			promotions := make(chan promotionResult, 2)
+			for range 2 {
+				go func() {
+					promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner)
+					promotions <- promotionResult{promoted: promoted, err: err}
+				}()
+			}
+			promotionCount := 0
+			for range 2 {
+				result := <-promotions
+				if result.err != nil {
+					t.Fatal(result.err)
+				}
+				if result.promoted {
+					promotionCount++
+				}
+			}
+			if promotionCount != 1 {
+				t.Fatalf("concurrent relays promoted the same intent %d times, want one", promotionCount)
+			}
+			t.Log("the exact logout intent survived process death and a rejected retry")
 			notice, err := repo.ClaimQRLogoutNotification(ctx, receiptTestOwner, logoutClaimLease)
 			if err != nil || notice == nil || notice.InstanceID != id || notice.OnConnect == nil || *notice.OnConnect {
 				t.Fatalf("the process stopped without a durable notification while auth was unavailable: %v", err)
@@ -367,7 +431,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err := db.Exec("ALTER TABLE fixture_history_revocations RENAME TO qr_history_revocations").Error; err != nil {
 				t.Fatal(err)
 			}
-			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN notification_due_at TO fixture_due_at").Error; err != nil {
+			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN notification_due_at TO fixture_due_at; ALTER TABLE qr_logout_intents RENAME TO fixture_logout_intents").Error; err != nil {
 				t.Fatal(err)
 			}
 			recovery.retryDeferredHistoryRevocations(ctx)
@@ -392,7 +456,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatalf("the legacy current socket could not report logout before restarting for migration: %v", err)
 			}
 			newClient.run.pairingDevices = devices
-			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at").Error; err != nil {
+			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at; ALTER TABLE fixture_logout_intents RENAME TO qr_logout_intents").Error; err != nil {
 				t.Fatal(err)
 			}
 			recovery.retryDeferredHistoryRevocations(ctx)
@@ -595,24 +659,6 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	if err := legacyRecovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
 		t.Fatalf("the incomplete cutover blocked the legacy auth handoff: %v", err)
 	}
-	if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
-		t.Fatal(err)
-	}
-	allowNotificationUpdates := rejectQRHistoryNotificationUpdates(t, db)
-	makeDue()
-	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err == nil ||
-		!strings.Contains(err.Error(), "fixture notification update rejected") {
-		t.Fatalf("the fixture did not reject notification scheduling: %v", err)
-	}
-	allowNotificationUpdates()
-	if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
-		t.Fatalf("rejected notification scheduling rolled back the offline revocation: %v", err)
-	}
-	var recorded int64
-	if err := db.Model(&instance_model.QRHistoryRevocation{}).Where("instance_id = ? AND credential_fingerprint = ?", id, fingerprint).
-		Count(&recorded).Error; err != nil || recorded != 1 {
-		t.Fatalf("rejected notification scheduling rolled back the exact proof: %v", err)
-	}
 	var awaitingHandoff bool
 	if err := raw.QueryRowContext(ctx, "SELECT reconciled_at IS NULL FROM qr_auth_history_revocation_outbox WHERE instance_id = $1 AND credential_fingerprint = $2",
 		id, fingerprint).Scan(&awaitingHandoff); err != nil || !awaitingHandoff {
@@ -633,8 +679,30 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 		t.Fatalf("a second worker could claim an active lease: %v", err)
 	}
 	makeDue()
-	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+	if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
 		t.Fatal(err)
+	}
+	allowNotificationUpdates := rejectQRHistoryNotificationScheduling(t, db, false)
+	makeDue()
+	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+		t.Fatalf("the intent did not retain the handoff after scheduling was rejected: %v", err)
+	}
+	allowNotificationUpdates()
+	if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
+		t.Fatalf("rejected notification scheduling rolled back the offline revocation: %v", err)
+	}
+	var recorded int64
+	if err := db.Model(&instance_model.QRHistoryRevocation{}).Where("instance_id = ? AND credential_fingerprint = ?", id, fingerprint).
+		Count(&recorded).Error; err != nil || recorded != 1 {
+		t.Fatalf("rejected notification scheduling rolled back the exact proof: %v", err)
+	}
+	var handedOff bool
+	if err := raw.QueryRowContext(ctx, "SELECT reconciled_at IS NOT NULL FROM qr_auth_history_revocation_outbox WHERE instance_id = $1 AND credential_fingerprint = $2",
+		id, fingerprint).Scan(&handedOff); err != nil || !handedOff {
+		t.Fatalf("the auth outbox did not acknowledge the durable intent: %v", err)
+	}
+	if promoted, err := repo.PromoteQRLogoutIntent(ctx, receiptTestOwner); err != nil || !promoted {
+		t.Fatalf("the relay did not hand off the rejected notification: %v", err)
 	}
 	expireNotificationLease := func() {
 		t.Helper()
@@ -791,7 +859,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	t.Log("revocation and purge survived process death with the instance store unavailable and reconciled without altering a replacement credential")
 }
 
-func rejectQRHistoryNotificationUpdates(t *testing.T, db *gorm.DB) func() {
+func rejectQRHistoryNotificationScheduling(t *testing.T, db *gorm.DB, rejectInsert bool) func() {
 	t.Helper()
 	if err := db.Exec(`CREATE FUNCTION reject_fixture_notification() RETURNS trigger LANGUAGE plpgsql AS $$
 			BEGIN RAISE EXCEPTION 'fixture notification update rejected'; END;
@@ -800,8 +868,14 @@ func rejectQRHistoryNotificationUpdates(t *testing.T, db *gorm.DB) func() {
 		FOR EACH ROW EXECUTE FUNCTION reject_fixture_notification();`).Error; err != nil {
 		t.Fatal(err)
 	}
+	if rejectInsert {
+		if err := db.Exec(`CREATE TRIGGER reject_fixture_notification_insert BEFORE INSERT ON qr_history_revocations
+			FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_fixture_notification()`).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	return func() {
-		if err := db.Exec("DROP TRIGGER reject_fixture_notification ON qr_history_revocations; DROP FUNCTION reject_fixture_notification()").Error; err != nil {
+		if err := db.Exec("DROP TRIGGER IF EXISTS reject_fixture_notification_insert ON qr_history_revocations; DROP TRIGGER reject_fixture_notification ON qr_history_revocations; DROP FUNCTION reject_fixture_notification()").Error; err != nil {
 			t.Fatal(err)
 		}
 	}

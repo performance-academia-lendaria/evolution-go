@@ -199,6 +199,10 @@ type logoutDrainRepository struct {
 	slow      uuid.UUID
 }
 
+func (r logoutDrainRepository) PromoteQRLogoutIntent(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func (r logoutDrainRepository) ClaimQRLogoutNotification(context.Context, string, time.Duration) (*instance_model.QRLogoutNotification, error) {
 	select {
 	case job := <-r.jobs:

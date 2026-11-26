@@ -205,6 +205,11 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			restore: "ALTER TABLE fixture_instance_commands RENAME TO qr_instance_commands",
 		},
 		{
+			name:    "logout intent storage",
+			hide:    "ALTER TABLE qr_logout_intents RENAME TO fixture_logout_intents",
+			restore: "ALTER TABLE fixture_logout_intents RENAME TO qr_logout_intents",
+		},
+		{
 			name:    "logout column type",
 			hide:    "ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE text USING notification_due_at::text",
 			restore: "ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE timestamptz USING notification_due_at::timestamptz",
@@ -215,9 +220,11 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			restore: "ALTER TABLE qr_history_revocations RENAME COLUMN fixture_retry_at TO retry_at",
 		},
 		{
-			name:    "base cleanup key",
-			hide:    "ALTER TABLE qr_history_revocations DROP CONSTRAINT qr_history_revocations_pkey",
-			restore: "ALTER TABLE qr_history_revocations ADD PRIMARY KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)",
+			name: "base cleanup key",
+			hide: "ALTER TABLE qr_history_revocations DROP CONSTRAINT qr_history_revocations_pkey CASCADE",
+			restore: `ALTER TABLE qr_history_revocations ADD PRIMARY KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint);
+				ALTER TABLE qr_logout_intents ADD FOREIGN KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)
+				REFERENCES qr_history_revocations (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)`,
 		},
 		{
 			name:    "base cleanup default",
@@ -296,9 +303,19 @@ func recoverCommittedQRLogout(t *testing.T, db *gorm.DB, cfg *config.Config, bas
 		InstanceID: id, AuthStoreID: storeID, AuthGeneration: generation, JID: jid, CredentialFingerprint: fingerprint,
 		ClientName: cfg.ClientName, NotifyLogout: true, OnConnect: &onConnect,
 	}
+	if err := db.Exec(`CREATE FUNCTION reject_recovery_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'fixture rejected scheduling'; END $$;
+		CREATE TRIGGER reject_recovery_schedule BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_recovery_schedule()`).Error; err != nil {
+		t.Fatal(err)
+	}
 	if current, err := instances.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil || !current {
 		t.Fatalf("fixture could not commit a notice before restart: %v", err)
 	}
+	if err := db.Exec("DROP TRIGGER reject_recovery_schedule ON qr_history_revocations; DROP FUNCTION reject_recovery_schedule()").Error; err != nil {
+		t.Fatal(err)
+	}
+
 	cfg.LogDirectory = t.TempDir()
 	cfg.NatsUrl = "nats://127.0.0.1:0"
 	producers := newEventProducers(cfg, nil, true)

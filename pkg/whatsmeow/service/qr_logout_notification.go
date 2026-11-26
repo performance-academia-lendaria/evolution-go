@@ -57,13 +57,20 @@ func (w *whatsmeowService) resumeQRLogoutNotifications(ctx context.Context, owne
 
 func (w *whatsmeowService) resumeQRLogoutNotificationsUntil(ctx context.Context, owner string, stopClaims <-chan struct{}) {
 	var workers sync.WaitGroup
+	workers.Go(func() {
+		w.drainQRLogoutWork(ctx, owner, stopClaims, func(ctx context.Context, owner string) (bool, error) {
+			move, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+			defer stop()
+			return w.instanceRepository.PromoteQRLogoutIntent(move, owner)
+		})
+	})
 	for range logoutWorkerLimit {
-		workers.Go(func() { w.drainQRLogoutNotifications(ctx, owner, stopClaims) })
+		workers.Go(func() { w.drainQRLogoutWork(ctx, owner, stopClaims, w.deliverNextQRLogout) })
 	}
 	workers.Wait()
 }
 
-func (w *whatsmeowService) drainQRLogoutNotifications(ctx context.Context, owner string, stopClaims <-chan struct{}) {
+func (w *whatsmeowService) drainQRLogoutWork(ctx context.Context, owner string, stopClaims <-chan struct{}, next func(context.Context, string) (bool, error)) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -72,7 +79,7 @@ func (w *whatsmeowService) drainQRLogoutNotifications(ctx context.Context, owner
 			return
 		default:
 		}
-		claimed, err := w.deliverNextQRLogout(ctx, owner)
+		claimed, err := next(ctx, owner)
 		if err != nil && ctx.Err() == nil {
 			w.loggerWrapper.GetLogger(owner).LogWarn("QR logout notification remains pending")
 		}

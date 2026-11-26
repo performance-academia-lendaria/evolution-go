@@ -69,7 +69,10 @@ func (i *instanceRepository) CheckQRHistoryRevocations(ctx context.Context) erro
 	if err == nil && !available {
 		return ErrQRLogoutNotificationSchema
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return checkQRLogoutIntents(db)
 }
 
 func qrHistoryScope(db *gorm.DB, job *instance_model.QRHistoryRevocation) *gorm.DB {
@@ -135,7 +138,20 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 				return nil
 			}
 		}
-		return tx.Omit("OnConnect", "NotificationDueAt").Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error
+		if err := tx.Omit("OnConnect", "NotificationDueAt").Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error; err != nil {
+			return err
+		}
+		if notificationErr != nil {
+			intentErr := tx.Transaction(func(intent *gorm.DB) error {
+				return recordQRLogoutIntent(intent, job)
+			})
+			if intentErr == nil {
+				notificationErr = nil
+			} else if !errors.Is(intentErr, ErrQRLogoutIntentSchema) {
+				notificationErr = errors.Join(notificationErr, intentErr)
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return false, err
