@@ -26,7 +26,9 @@ type historyRevocationKey struct {
 }
 
 const historyRevocationReason = events.ConnectFailureLoggedOut
-const historyRevocationSaveTimeout = 8 * time.Second
+
+// Reserve time for the bounded intent write and transaction setup before the former eight-second proof budget.
+const historyRevocationSaveTimeout = 12 * time.Second
 
 func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, dispatch func() bool) (bool, error) {
 	if event.Reason != historyRevocationReason {

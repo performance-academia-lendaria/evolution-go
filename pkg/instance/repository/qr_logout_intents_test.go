@@ -982,6 +982,26 @@ func TestQRLogoutIntentLockDoesNotRepeatASlowProofInsert(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentTableLockStillAllowsFreshDirectScheduling(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err != nil {
+		t.Fatalf("the fresh notice relied on the locked intent table: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(ctx, proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("the direct path did not keep the known metadata: %v", err)
+	}
+}
+
 func TestQRLogoutIntentRevisitsOlderWorkWhileNewWorkArrives(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	owner := "intent-test-" + uuid.NewString()

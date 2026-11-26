@@ -109,6 +109,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	var updated bool
 	var pending bool
 	var notificationFields bool
+	var existing bool
 	var notificationErr error
 	err := i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
 		available, err := qrHistoryRevocationTable(tx)
@@ -126,7 +127,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil {
 			return err
 		}
-		existing, err := qrHistoryRevocationExists(tx, job)
+		existing, err = qrHistoryRevocationExists(tx, job)
 		if err != nil {
 			return err
 		}
@@ -159,7 +160,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	// The intent store could not accept the notice. Direct scheduling in a
 	// separate transaction preserves the proof even if that attempt also fails.
 	err = i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
-		return tryScheduleQRLogoutNotification(tx, job)
+		return tryScheduleQRLogoutNotification(tx, job, existing)
 	})
 	if err == nil {
 		return updated, nil

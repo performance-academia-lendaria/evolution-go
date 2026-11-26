@@ -86,7 +86,7 @@ func checkQRLogoutIntents(db *gorm.DB) error {
 func tryRecordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
 	var pending bool
 	// Leave room for timeout restoration, savepoint rollback and commit.
-	err := withQRLogoutSavepoint(tx, qrLogoutFallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
+	err := withQRLogoutSavepoint(tx, qrLogoutIntentWriteStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
 		var err error
 		pending, err = recordQRLogoutIntent(intent, proof)
 		return err

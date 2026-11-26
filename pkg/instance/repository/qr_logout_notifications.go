@@ -43,7 +43,7 @@ const qrLogoutRelayStatementLimit = 2 * time.Second
 const qrLogoutRelayRetryStatementLimit = 8 * time.Second
 const qrLogoutRevocationCommitReserve = 100 * time.Millisecond
 const qrLogoutFallbackBudgetDivisor = 5
-const qrLogoutFallbackStatementLimit = 8 * time.Second
+const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 
 func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitReserve time.Duration, work func(*gorm.DB) error) error {
 	deadline, bounded := db.Statement.Context.Deadline()
@@ -84,14 +84,16 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 	})
 }
 
-func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, mayHaveIntent bool) error {
 	return withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
 		completed, err := lockQRLogoutNotificationProof(schedule, proof)
 		if err != nil || completed {
 			return err
 		}
-		if err := restoreQRLogoutIntentMetadata(schedule, &proof); err != nil {
-			return err
+		if mayHaveIntent {
+			if err := restoreQRLogoutIntentMetadata(schedule, &proof); err != nil {
+				return err
+			}
 		}
 		if err := scheduleQRLogoutNotification(schedule, proof); err != nil {
 			return err

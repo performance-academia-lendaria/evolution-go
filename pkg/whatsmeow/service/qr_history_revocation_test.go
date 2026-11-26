@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
@@ -510,10 +511,11 @@ type revocationLookupFailure struct {
 
 type delayedRevocationWrite struct {
 	instance_repository.InstanceRepository
+	delay time.Duration
 }
 
 func (r delayedRevocationWrite) RecordQRHistoryRevocation(ctx context.Context, job instance_model.QRHistoryRevocation, reason string) (bool, error) {
-	timer := time.NewTimer(2100 * time.Millisecond)
+	timer := time.NewTimer(r.delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -521,6 +523,24 @@ func (r delayedRevocationWrite) RecordQRHistoryRevocation(ctx context.Context, j
 	case <-timer.C:
 		return r.InstanceRepository.RecordQRHistoryRevocation(ctx, job, reason)
 	}
+}
+
+type successfulRevocationWrite struct {
+	instance_repository.InstanceRepository
+}
+
+func (successfulRevocationWrite) RecordQRHistoryRevocation(context.Context, instance_model.QRHistoryRevocation, string) (bool, error) {
+	return true, nil
+}
+
+func TestHistoryRevocationBudgetCoversIntentAndProofWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		repo := delayedRevocationWrite{InstanceRepository: successfulRevocationWrite{}, delay: 8300 * time.Millisecond}
+		job := deferredHistoryRevocation{QRHistoryRevocation: instance_model.QRHistoryRevocation{NotifyLogout: true}}
+		if durable, _, err := persistHistoryRevocation(t.Context(), repo, job); !durable || err != nil {
+			t.Fatalf("the callback deadline could not cover both writes: %v", err)
+		}
+	})
 }
 
 func (revocationLookupFailure) WithQRLogoutAssignment(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance, *bool) error) error {
@@ -713,7 +733,7 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	}
 	allowNotificationUpdates := rejectQRHistoryNotificationScheduling(t, db)
 	makeDue()
-	recovery.instanceRepository = delayedRevocationWrite{repo}
+	recovery.instanceRepository = delayedRevocationWrite{InstanceRepository: repo, delay: 2100 * time.Millisecond}
 	if err := recovery.reconcileQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
 		t.Fatalf("the intent did not retain the handoff after scheduling was rejected: %v", err)
 	}
