@@ -447,6 +447,31 @@ Use uma troca sequencial para cada `CLIENT_NAME` que compartilha o armazenamento
 3. Execute o candidato com `-check-qr-cutover` usando o `CLIENT_NAME`, os bancos e o arquivo de autenticação do serviço. O comando confere o contrato na configuração existente e encerra. Em caso de falha, corrija a causa antes de iniciar o candidato.
 4. Suba o candidato com o mesmo armazenamento de autenticação. Se a reconexão estiver habilitada, confirme que as sessões válidas voltaram e que o envio e o recebimento funcionam.
 
+#### Reversão para uma versão anterior à fila de intenções de logout
+
+Use reversão manual para essa troca de versão. Suspenda a entrada de novos eventos
+de QR e mantenha a versão atual em execução para transferir as intenções e concluir
+os avisos. No banco de instâncias, consulte as duas filas para o `CLIENT_NAME` que
+vai voltar à versão anterior.
+
+```sql
+SELECT count(*) AS pending_intents
+FROM qr_logout_intents
+WHERE client_name = :'client_name';
+
+SELECT count(*) AS pending_notifications
+FROM qr_history_revocations
+WHERE client_name = :'client_name'
+  AND notification_due_at IS NOT NULL
+  AND notification_completed_at IS NULL;
+```
+
+Execute as consultas no `psql` com `-v client_name=VALOR`. Com ambas as filas
+zeradas, pare a versão atual, confirme as contagens novamente e inicie a versão
+anterior. Se restar trabalho, retome a versão atual para concluir a entrega.
+A versão anterior só conhece a fila de avisos agendados e usa o formato original
+de chave de idempotência.
+
 ---
 
 ## Deploy com Kubernetes

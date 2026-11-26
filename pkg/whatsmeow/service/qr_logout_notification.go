@@ -224,17 +224,12 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				if requestWrite && destination.webhook && !dispatched.Load() {
 					pinned, found := pinnedWebhookPayloads.Load(deliveryID)
 					if !found {
-						err := w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
+						saved, err := w.instanceRepository.PinQRLogoutWebhookPayload(send, job, deliveryID, string(attempt.body), func(current *instance_model.Instance, metadata *bool) error {
 							if err := checkRoute(current); err != nil {
 								return err
 							}
 							return checkPayload(metadata)
 						})
-						if err != nil {
-							return err
-						}
-						// Commit the payload before acquiring the route fence for the write.
-						saved, err := w.instanceRepository.PinQRLogoutWebhookPayload(send, job, deliveryID, string(attempt.body))
 						if err != nil {
 							return err
 						}
@@ -245,6 +240,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 						return qrLogoutPayloadChanged{pinnedBody: pinned.(string)}
 					}
 				}
+				// Revalidate the route after the snapshot transaction has committed.
 				return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
 					if err := checkRoute(current); err != nil {
 						return err

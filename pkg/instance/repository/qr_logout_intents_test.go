@@ -1094,6 +1094,12 @@ func TestQRLogoutIntentClaimsLegacyJSONNull(t *testing.T) {
 
 func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
+	peer := newQRLogoutIntentTestDB(t)
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.SetMaxOpenConns(1)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
 	repo := NewInstanceRepository(db)
 	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
@@ -1104,7 +1110,23 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 		t.Fatalf("claim: %v", err)
 	}
 	const body = `{"first":true}`
-	if saved, err := repo.PinQRLogoutWebhookPayload(t.Context(), notice, "key", body); err != nil || saved != body {
+	validate := func(_ *instance_model.Instance, metadata *bool) error {
+		if metadata == nil || !*metadata {
+			return errors.New("pin did not validate the assigned metadata")
+		}
+		var writerCanEnter bool
+		if err := peer.Raw("SELECT pg_try_advisory_xact_lock(hashtextextended(?::text, ?))",
+			proof.InstanceID.String(), qrInstanceLockNamespace).Scan(&writerCanEnter).Error; err != nil {
+			return err
+		}
+		if writerCanEnter {
+			return errors.New("a metadata writer could enter while the payload was being pinned")
+		}
+		return nil
+	}
+	pinContext, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if saved, err := repo.PinQRLogoutWebhookPayload(pinContext, notice, "key", body, validate); err != nil || saved != body {
 		t.Fatalf("pin: %v", err)
 	}
 	if err := repo.SaveQRLogoutProgress(t.Context(), notice, `{"one":true}`); err != nil {
@@ -1131,7 +1153,7 @@ func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
 	if err := json.Unmarshal([]byte(reclaimed.WebhookPayloads), &payloads); err != nil || payloads["key"] != body {
 		t.Fatalf("saved body did not survive reclaim: %v", err)
 	}
-	if saved, err := repo.PinQRLogoutWebhookPayload(t.Context(), reclaimed, "key", "{}"); err != nil || saved != body {
+	if saved, err := repo.PinQRLogoutWebhookPayload(pinContext, reclaimed, "key", "{}", validate); err != nil || saved != body {
 		t.Fatalf("retry replaced the pinned body: %v", err)
 	}
 }

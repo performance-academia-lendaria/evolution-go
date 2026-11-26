@@ -145,7 +145,14 @@ func (r logoutRetryRepository) SaveQRLogoutProgress(_ context.Context, _ *instan
 	return r.save(progress)
 }
 
-func (r logoutRetryRepository) PinQRLogoutWebhookPayload(_ context.Context, _ *instance_model.QRLogoutNotification, key, payload string) (string, error) {
+func (r logoutRetryRepository) PinQRLogoutWebhookPayload(_ context.Context, job *instance_model.QRLogoutNotification, key, payload string, validate func(*instance_model.Instance, *bool) error) (string, error) {
+	metadata := job.OnConnect
+	if r.metadata != nil {
+		metadata = r.metadata()
+	}
+	if err := validate(r.instance, metadata); err != nil {
+		return "", err
+	}
 	if r.pin != nil {
 		return r.pin(key, payload), nil
 	}

@@ -233,6 +233,12 @@ func qrLogoutClaim(tx *gorm.DB, job *instance_model.QRLogoutNotification) *gorm.
 }
 
 func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance, *bool) error) error {
+	return i.withQRLogoutAssignment(ctx, job, func(_ *gorm.DB, current *instance_model.Instance, metadata *bool) error {
+		return use(current, metadata)
+	})
+}
+
+func (i *instanceRepository) withQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*gorm.DB, *instance_model.Instance, *bool) error) error {
 	return i.withQRLogoutNotification(ctx, job, func(tx *gorm.DB, current *instance_model.Instance) error {
 		if current == nil {
 			return ErrQRLogoutAssignmentChanged
@@ -251,7 +257,7 @@ func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *in
 				}
 			}
 		}
-		return use(current, proof.OnConnect)
+		return use(tx, current, proof.OnConnect)
 	})
 }
 
@@ -288,13 +294,18 @@ func (i *instanceRepository) SaveQRLogoutProgress(ctx context.Context, job *inst
 			qrLogoutDestinationWebhookKeys, qrLogoutDestinationWebhookKeys)))
 }
 
-func (i *instanceRepository) PinQRLogoutWebhookPayload(ctx context.Context, job *instance_model.QRLogoutNotification, key, payload string) (string, error) {
+func (i *instanceRepository) PinQRLogoutWebhookPayload(ctx context.Context, job *instance_model.QRLogoutNotification, key, payload string, validate func(*instance_model.Instance, *bool) error) (string, error) {
 	var row struct{ NotificationWebhookPayloads string }
-	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
-	err := updateExistingInstance(qrLogoutClaim(db, job).Model(&row).Table("qr_history_revocations").
-		Clauses(clause.Returning{Columns: []clause.Column{{Name: "notification_webhook_payloads"}}}).
-		Update("notification_webhook_payloads", gorm.Expr(`jsonb_build_object(?::text, ?::text) ||
-			COALESCE(notification_webhook_payloads, '{}'::jsonb)`, key, payload)))
+	err := i.withQRLogoutAssignment(ctx, job, func(tx *gorm.DB, current *instance_model.Instance, metadata *bool) error {
+		if err := validate(current, metadata); err != nil {
+			return err
+		}
+		db := tx.Session(&gorm.Session{Logger: qrDBLogger})
+		return updateExistingInstance(qrLogoutClaim(db, job).Model(&row).Table("qr_history_revocations").
+			Clauses(clause.Returning{Columns: []clause.Column{{Name: "notification_webhook_payloads"}}}).
+			Update("notification_webhook_payloads", gorm.Expr(`jsonb_build_object(?::text, ?::text) ||
+				COALESCE(notification_webhook_payloads, '{}'::jsonb)`, key, payload)))
+	})
 	if err != nil {
 		return "", err
 	}
