@@ -133,7 +133,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		}
 		if job.NotifyLogout {
 			// Stage the intent before the proof can consume the remaining time.
-			pending, notificationErr = tryRecordQRLogoutIntent(tx, job)
+			pending, notificationErr = tryRecordQRLogoutIntent(tx, job, !existing)
 		}
 		if !existing {
 			if notificationFields && notificationErr != nil {

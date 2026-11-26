@@ -83,10 +83,17 @@ func checkQRLogoutIntents(db *gorm.DB) error {
 	return err
 }
 
-func tryRecordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
+func tryRecordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation, freshProof bool) (bool, error) {
 	var pending bool
+	limit := qrLogoutIntentWriteStatementLimit
+	if deadline, bounded := tx.Statement.Context.Deadline(); bounded && freshProof {
+		remaining := time.Until(deadline)
+		// Leave the former proof budget available. Short callers get only
+		// a quick staging attempt before writing the proof.
+		limit = min(limit, max(remaining-qrLogoutProofWriteReserve-2*qrLogoutRevocationCommitReserve, remaining/25))
+	}
 	// Leave room for timeout restoration, savepoint rollback and commit.
-	err := withQRLogoutSavepoint(tx, qrLogoutIntentWriteStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
+	err := withQRLogoutSavepoint(tx, limit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
 		var err error
 		pending, err = recordQRLogoutIntent(intent, proof)
 		return err
@@ -108,16 +115,6 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 	assignment := func() *gorm.DB {
 		return qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1")
 	}
-	if err := tx.Exec(`INSERT INTO qr_logout_intents (`+qrLogoutIntentColumns+`, created_at, retry_at)
-		SELECT ?, ?, ?, ?, ?, ?, ?, statement_timestamp(), statement_timestamp() WHERE EXISTS (?)
-		ON CONFLICT (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)
-		DO UPDATE SET on_connect = excluded.on_connect
-		WHERE qr_logout_intents.client_name = excluded.client_name AND qr_logout_intents.on_connect IS NULL
-			AND excluded.on_connect IS NOT NULL`,
-		proof.InstanceID, proof.AuthStoreID, proof.AuthGeneration, proof.JID, proof.CredentialFingerprint,
-		proof.ClientName, proof.OnConnect, assignment().Where("connected = false")).Error; err != nil {
-		return false, err
-	}
 	saved := qrHistoryScope(tx.Table(qrLogoutIntentTableName), &proof).
 		Select("1").Where("client_name = ? AND isfinite(created_at) AND isfinite(retry_at)", proof.ClientName)
 	if proof.OnConnect != nil {
@@ -127,7 +124,20 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 		Current  bool
 		Retained bool
 	}
-	err = tx.Raw("SELECT EXISTS (?) AS current, EXISTS (?) AS retained", assignment(), saved).Scan(&state).Error
+	err = tx.Raw(`WITH written AS (
+		INSERT INTO qr_logout_intents (`+qrLogoutIntentColumns+`, created_at, retry_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, statement_timestamp(), statement_timestamp() WHERE EXISTS (?)
+		ON CONFLICT (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)
+		DO UPDATE SET on_connect = excluded.on_connect
+		WHERE qr_logout_intents.client_name = excluded.client_name AND qr_logout_intents.on_connect IS NULL
+			AND excluded.on_connect IS NOT NULL
+		RETURNING client_name, on_connect, created_at, retry_at
+	) SELECT EXISTS (?) AS current, (EXISTS (
+		SELECT FROM written WHERE client_name = ? AND isfinite(created_at) AND isfinite(retry_at)
+			AND (NOT ? OR on_connect IS NOT NULL)
+	) OR EXISTS (?)) AS retained`, proof.InstanceID, proof.AuthStoreID, proof.AuthGeneration, proof.JID,
+		proof.CredentialFingerprint, proof.ClientName, proof.OnConnect, assignment().Where("connected = false"),
+		assignment(), proof.ClientName, proof.OnConnect != nil, saved).Scan(&state).Error
 	if err == nil && state.Current && !state.Retained {
 		return false, errors.New("QR logout intent was not persisted")
 	}
@@ -139,8 +149,29 @@ func restoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryR
 	if err != nil || !available {
 		return err
 	}
+	return readQRLogoutIntentMetadata(tx, proof)
+}
+
+func tryRestoreQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) (bool, error) {
+	available, err := qrLogoutIntentTable(tx)
+	if err != nil || !available {
+		return false, err
+	}
+	err = tx.Transaction(func(lookup *gorm.DB) error {
+		if err := lookup.Exec("LOCK TABLE qr_logout_intents IN ACCESS SHARE MODE NOWAIT").Error; err != nil {
+			return err
+		}
+		return readQRLogoutIntentMetadata(lookup, proof)
+	})
+	if qrLogoutIntentLockUnavailable(err) {
+		return true, nil
+	}
+	return false, err
+}
+
+func readQRLogoutIntentMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) error {
 	var saved bool
-	err = qrHistoryScope(tx.Table(qrLogoutIntentTableName), proof).
+	err := qrHistoryScope(tx.Table(qrLogoutIntentTableName), proof).
 		Where("client_name = ? AND on_connect IS NOT NULL", proof.ClientName).
 		Select("on_connect").Row().Scan(&saved)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -350,7 +381,8 @@ func transferQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocati
 	// Share one statement deadline across scheduling and removing the intent.
 	result := tx.Exec(`WITH scheduled AS (
 		UPDATE qr_history_revocations
-		SET on_connect = COALESCE(on_connect, ?),
+		SET on_connect = `+qrLogoutResolvedOnConnect+`,
+			notification_confirmed_destinations = notification_confirmed_destinations - ?::text,
 			notification_due_at = CASE WHEN isfinite(notification_due_at) THEN notification_due_at ELSE statement_timestamp() END
 		WHERE (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name) = (?, ?, ?, ?, ?, ?)
 			AND notification_completed_at IS NULL
@@ -358,7 +390,8 @@ func transferQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocati
 	) DELETE FROM qr_logout_intents
 	WHERE (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name) = (?, ?, ?, ?, ?, ?)
 		AND EXISTS (SELECT FROM scheduled WHERE isfinite(notification_due_at) AND (NOT ? OR on_connect IS NOT NULL))`,
-		intent.OnConnect, intent.InstanceID, intent.AuthStoreID, intent.AuthGeneration, intent.JID, intent.CredentialFingerprint, intent.ClientName,
+		qrLogoutIntentMetadataKey, intent.OnConnect, intent.OnConnect, qrLogoutIntentMetadataKey,
+		intent.InstanceID, intent.AuthStoreID, intent.AuthGeneration, intent.JID, intent.CredentialFingerprint, intent.ClientName,
 		intent.InstanceID, intent.AuthStoreID, intent.AuthGeneration, intent.JID, intent.CredentialFingerprint, intent.ClientName, intent.OnConnect != nil)
 	return updateExistingInstance(result)
 }

@@ -5,6 +5,7 @@ import "github.com/google/uuid"
 // QRLogoutNotification is the delivery state of a confirmed history revocation.
 type QRLogoutNotification struct {
 	QRHistoryRevocation
+	IntentMetadataPending             bool
 	NotificationClaimID               uuid.UUID
 	NotificationConfirmedDestinations string
 }

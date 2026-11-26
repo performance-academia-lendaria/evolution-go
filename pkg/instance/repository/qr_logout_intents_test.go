@@ -1005,6 +1005,127 @@ func TestQRLogoutIntentTableLockStillAllowsFreshDirectScheduling(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentExistingProofSchedulesWhileTableLocked(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	repo := NewInstanceRepository(db)
+	initial := proof
+	initial.NotifyLogout = false
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), initial, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	rejectQRLogoutIntentSchedule(t, db)
+	firstValue := false
+	earlier := proof
+	earlier.OnConnect = &firstValue
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), earlier, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DROP TRIGGER reject_test_intent_schedule ON qr_history_revocations").Error; err != nil {
+		t.Fatal(err)
+	}
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
+		t.Fatalf("the existing proof could not schedule while the intent table was locked: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(ctx, proof.ClientName, time.Minute)
+	if err != nil || notice == nil || !notice.IntentMetadataPending || notice.NotificationConfirmedDestinations != "{}" {
+		t.Fatalf("the direct notice was not persisted: %v", err)
+	}
+	if err := repo.SaveQRLogoutProgress(ctx, notice, `{"synthetic_destination":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.WithQRLogoutAssignment(ctx, notice, func(_ *instance_model.Instance, metadata *bool) error {
+		if metadata == nil || *metadata {
+			return errors.New("the earlier intent's false value was lost")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if promoted, err := repo.PromoteQRLogoutIntent(ctx, proof.ClientName, &QRLogoutIntentCursor{}); err != nil || !promoted {
+		t.Fatalf("the relay did not resolve the metadata after the lock was released: %v", err)
+	}
+	var resolved bool
+	if err := db.Raw(`SELECT on_connect IS FALSE AND NOT jsonb_exists(notification_confirmed_destinations, ?)
+		AND jsonb_exists(notification_confirmed_destinations, 'synthetic_destination')
+		FROM qr_history_revocations WHERE instance_id = ?`, qrLogoutIntentMetadataKey, proof.InstanceID).Scan(&resolved).Error; err != nil || !resolved {
+		t.Fatalf("the relay did not preserve the earlier metadata and delivery progress: %v", err)
+	}
+}
+
+func TestQRLogoutIntentDirectRetryAllowsSlowScheduling(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	repo := NewInstanceRepository(db)
+	initial := proof
+	initial.NotifyLogout = false
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), initial, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION reject_test_direct_intent() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'fixture rejects intent recording'; END $$;
+		CREATE TRIGGER reject_test_direct_intent BEFORE INSERT ON qr_logout_intents FOR EACH ROW EXECUTE FUNCTION reject_test_direct_intent();
+		CREATE FUNCTION delay_test_direct_retry() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(0.7); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_direct_retry BEFORE UPDATE OF on_connect ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION delay_test_direct_retry()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec(`DROP TRIGGER reject_test_direct_intent ON qr_logout_intents;
+			DROP TRIGGER delay_test_direct_retry ON qr_history_revocations;
+			DROP FUNCTION reject_test_direct_intent(); DROP FUNCTION delay_test_direct_retry()`).Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
+		t.Fatalf("the direct retry rejected a healthy 700 ms update: %v", err)
+	}
+}
+
+func TestQRLogoutIntentSlowCaptureLeavesTimeForTheProof(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION delay_test_early_intent() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_early_intent BEFORE INSERT ON qr_logout_intents FOR EACH ROW EXECUTE FUNCTION delay_test_early_intent();
+		CREATE FUNCTION delay_test_proof_after_intent() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(1.8); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_proof_after_intent BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION delay_test_proof_after_intent()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec(`DROP TRIGGER delay_test_early_intent ON qr_logout_intents;
+			DROP TRIGGER delay_test_proof_after_intent ON qr_history_revocations;
+			DROP FUNCTION delay_test_early_intent(); DROP FUNCTION delay_test_proof_after_intent()`).Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current {
+		t.Fatalf("the intent consumed the time needed to write the proof: %v", err)
+	}
+	var retained int64
+	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("the proof did not survive the slow intent write: %v", err)
+	}
+}
+
 func TestQRLogoutIntentDirectFallbackSurvivesInterruptionAfterProofCommit(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())

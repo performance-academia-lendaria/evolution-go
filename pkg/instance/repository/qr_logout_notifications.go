@@ -36,7 +36,6 @@ func qrRevokedAssignment(tx *gorm.DB, proof instance_model.QRHistoryRevocation) 
 			proof.AuthStoreID, proof.AuthGeneration, proof.CredentialFingerprint)
 }
 
-const qrLogoutShortBudgetDivisor = 12
 const qrLogoutWriteBudgetDivisor = 3
 const qrLogoutCallbackStatementLimit = 500 * time.Millisecond
 const qrLogoutRelayStatementLimit = 2 * time.Second
@@ -45,6 +44,9 @@ const qrLogoutRevocationCommitReserve = 100 * time.Millisecond
 const qrLogoutFallbackBudgetDivisor = 5
 const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 const qrLogoutProofWriteReserve = 8 * time.Second
+const qrLogoutIntentMetadataKey = "intent_metadata_pending"
+const qrLogoutResolvedOnConnect = `CASE WHEN jsonb_exists(notification_confirmed_destinations, ?)
+	THEN COALESCE(?, on_connect) ELSE COALESCE(on_connect, ?) END`
 
 func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitReserve time.Duration, work func(*gorm.DB) error) error {
 	deadline, bounded := db.Statement.Context.Deadline()
@@ -98,17 +100,19 @@ func tryScheduleNewQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHist
 }
 
 func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, mayHaveIntent bool) error {
-	return withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
+	return withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
 		completed, err := lockQRLogoutNotificationProof(schedule, proof)
 		if err != nil || completed {
 			return err
 		}
+		var metadataPending bool
 		if mayHaveIntent {
-			if err := restoreQRLogoutIntentMetadata(schedule, &proof); err != nil {
+			metadataPending, err = tryRestoreQRLogoutIntentMetadata(schedule, &proof)
+			if err != nil {
 				return err
 			}
 		}
-		if err := scheduleQRLogoutNotification(schedule, proof); err != nil {
+		if err := scheduleQRLogoutNotification(schedule, proof, metadataPending); err != nil {
 			return err
 		}
 		return verifyQRLogoutNotification(schedule, proof)
@@ -139,10 +143,17 @@ func verifyQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevoc
 	return err
 }
 
-func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, metadataPending bool) error {
 	query := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).Where("client_name = ?", proof.ClientName)
 	updates := map[string]any{
-		"on_connect": gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect),
+		"on_connect":                          gorm.Expr(qrLogoutResolvedOnConnect, qrLogoutIntentMetadataKey, proof.OnConnect, proof.OnConnect),
+		"notification_confirmed_destinations": gorm.Expr("notification_confirmed_destinations - ?::text", qrLogoutIntentMetadataKey),
+	}
+	if metadataPending {
+		updates["on_connect"] = gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect)
+		updates["notification_confirmed_destinations"] = gorm.Expr(`CASE WHEN on_connect IS NULL THEN
+			COALESCE(notification_confirmed_destinations, '{}'::jsonb) || jsonb_build_object(?::text, true)
+			ELSE notification_confirmed_destinations END`, qrLogoutIntentMetadataKey)
 	}
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 	updates["notification_due_at"] = gorm.Expr(`CASE WHEN notification_completed_at IS NULL AND EXISTS (?)
@@ -164,7 +175,9 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 		}
 		if err := tx.Table("qr_history_revocations").Select(`instance_id, auth_store_id, auth_generation, jid,
 			credential_fingerprint, client_name, on_connect,
-			COALESCE(notification_confirmed_destinations, '{}'::jsonb) AS notification_confirmed_destinations`).
+			COALESCE(notification_confirmed_destinations, '{}'::jsonb) - ?::text AS notification_confirmed_destinations,
+			COALESCE(jsonb_exists(notification_confirmed_destinations, ?), false) AS intent_metadata_pending`,
+			qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey).
 			Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("client_name = ? AND notification_completed_at IS NULL AND notification_due_at <= statement_timestamp()", owner).
 			Order("notification_due_at, instance_id").Take(&job).Error; err != nil {
@@ -198,12 +211,14 @@ func (i *instanceRepository) WithQRLogoutAssignment(ctx context.Context, job *in
 			return ErrQRLogoutAssignmentChanged
 		}
 		proof := job.QRHistoryRevocation
-		if proof.OnConnect == nil {
+		if proof.OnConnect == nil || job.IntentMetadataPending {
 			// A replay may have supplied metadata after this delivery was claimed.
-			if err := qrLogoutClaim(tx, job).Select("on_connect").Row().Scan(&proof.OnConnect); err != nil {
+			var pending bool
+			if err := qrLogoutClaim(tx, job).Select(`on_connect, COALESCE(jsonb_exists(notification_confirmed_destinations, ?), false)`,
+				qrLogoutIntentMetadataKey).Row().Scan(&proof.OnConnect, &pending); err != nil {
 				return err
 			}
-			if proof.OnConnect == nil {
+			if proof.OnConnect == nil || pending {
 				if err := restoreQRLogoutIntentMetadata(tx, &proof); err != nil {
 					return err
 				}
@@ -239,7 +254,9 @@ func (i *instanceRepository) withQRLogoutNotification(ctx context.Context, job *
 
 func (i *instanceRepository) SaveQRLogoutProgress(ctx context.Context, job *instance_model.QRLogoutNotification, confirmed string) error {
 	return updateExistingInstance(qrLogoutClaim(i.db.WithContext(ctx), job).
-		Update("notification_confirmed_destinations", gorm.Expr("?::jsonb", confirmed)))
+		Update("notification_confirmed_destinations", gorm.Expr(`(?::jsonb - ?::text) || CASE
+			WHEN jsonb_exists(notification_confirmed_destinations, ?) THEN jsonb_build_object(?::text, true)
+			ELSE '{}'::jsonb END`, confirmed, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey)))
 }
 
 func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
