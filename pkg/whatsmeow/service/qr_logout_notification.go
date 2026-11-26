@@ -112,10 +112,11 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 
 	work, cancel := context.WithTimeout(ctx, logoutWorkTimeout)
 	defer cancel()
-	err = w.deliverQRLogout(work, job)
+	var progressErr error
+	err = w.deliverQRLogout(work, job, &progressErr)
 	if errors.Is(err, errQRLogoutMetadataChanged) {
 		// The first known value is stable. Rebuild once within the same claim.
-		err = w.deliverQRLogout(work, job)
+		err = w.deliverQRLogout(work, job, &progressErr)
 	}
 	if !errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 		return true, err
@@ -128,7 +129,15 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 	})
 }
 
-func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_model.QRLogoutNotification) error {
+func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_model.QRLogoutNotification, progressErr *error) error {
+	storeProgress := func() error {
+		save, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+		defer stop()
+		return w.instanceRepository.SaveQRLogoutProgress(save, job, job.NotificationConfirmedDestinations)
+	}
+	if *progressErr != nil {
+		*progressErr = storeProgress()
+	}
 	var instance *instance_model.Instance
 	var onConnect *bool
 	read, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
@@ -169,16 +178,13 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		return nil
 	}
 	var deliveryErr error
-	var progressErr error
 	saveProgress := func() error {
 		progress, err := json.Marshal(confirmed)
 		if err != nil {
 			return err
 		}
 		job.NotificationConfirmedDestinations = string(progress)
-		save, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
-		defer stop()
-		return w.instanceRepository.SaveQRLogoutProgress(save, job, job.NotificationConfirmedDestinations)
+		return storeProgress()
 	}
 	for _, destination := range w.logoutDestinations(instance) {
 		if confirmed[destination.key] {
@@ -214,15 +220,15 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		// An accepted send stays accepted even if closing the read fence
 		// failed. Persist it before trying a different destination.
 		confirmed[destination.key] = true
-		progressErr = saveProgress()
-		if errors.Is(progressErr, gorm.ErrRecordNotFound) {
-			return progressErr
+		*progressErr = saveProgress()
+		if errors.Is(*progressErr, gorm.ErrRecordNotFound) {
+			return *progressErr
 		}
 	}
-	if progressErr != nil {
-		progressErr = saveProgress()
+	if *progressErr != nil {
+		*progressErr = saveProgress()
 	}
-	if err := errors.Join(deliveryErr, progressErr); err != nil {
+	if err := errors.Join(deliveryErr, *progressErr); err != nil {
 		return err
 	}
 	check, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)

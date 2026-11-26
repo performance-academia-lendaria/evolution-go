@@ -19,6 +19,7 @@ const qrLogoutIntentTableName = "qr_logout_intents"
 const qrLogoutIntentColumns = "instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name, on_connect"
 const qrLogoutIntentOrder = "retry_at, instance_id, auth_store_id, auth_generation, jid, credential_fingerprint"
 const maxQRLogoutIntentsPerPoll = 32
+const qrLogoutIntentRetryDelay = 5 * time.Second
 
 type qrLogoutIntentCandidate struct {
 	instance_model.QRHistoryRevocation `gorm:"embedded"`
@@ -231,7 +232,8 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 				if err := lockIntent(retry); err != nil {
 					return err
 				}
-				if err := updateExistingInstance(scope(retry).Update("retry_at", gorm.Expr("statement_timestamp() + interval '5 seconds'"))); err != nil {
+				if err := updateExistingInstance(scope(retry).Update("retry_at",
+					gorm.Expr("statement_timestamp() + ? * interval '1 millisecond'", qrLogoutIntentRetryDelay.Milliseconds()))); err != nil {
 					return err
 				}
 				var postponed instance_model.QRHistoryRevocation
@@ -243,7 +245,8 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 			Retrying                           bool
 		}
 		err = scope(tx).Where("retry_at <= statement_timestamp()").
-			Select(qrLogoutIntentColumns + ", retry_at > created_at AS retrying").Take(&intent).Error
+			Select(qrLogoutIntentColumns+`, (retry_at > created_at OR
+				created_at <= statement_timestamp() - ? * interval '1 millisecond') AS retrying`, qrLogoutIntentRetryDelay.Milliseconds()).Take(&intent).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -266,7 +269,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		}
 		statementLimit, deadlineDivisor, commitReserve := qrLogoutRelayStatementLimit, time.Duration(qrLogoutWriteBudgetDivisor), time.Duration(0)
 		if intent.Retrying {
-			// A durably postponed handoff can use the full former callback budget.
+			// Age also allows a longer handoff when a prior backoff could not be saved.
 			statementLimit, deadlineDivisor, commitReserve = qrLogoutRelayRetryStatementLimit, 1, time.Second
 		}
 		scheduleErr = withQRLogoutSavepoint(tx, statementLimit, deadlineDivisor, commitReserve, true, func(schedule *gorm.DB) error {

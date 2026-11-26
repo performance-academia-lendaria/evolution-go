@@ -165,10 +165,11 @@ func TestLogoutRebuildsThePayloadWhenMetadataArrivesBeforeSend(t *testing.T) {
 			return nil
 		}},
 	}
-	if err := worker.deliverQRLogout(t.Context(), job); !errors.Is(err, errQRLogoutMetadataChanged) || delivered != 0 {
+	var progressErr error
+	if err := worker.deliverQRLogout(t.Context(), job, &progressErr); !errors.Is(err, errQRLogoutMetadataChanged) || delivered != 0 {
 		t.Fatalf("the worker dispatched the payload prepared before the metadata arrived: %v", err)
 	}
-	if err := worker.deliverQRLogout(t.Context(), job); err != nil || delivered != 1 {
+	if err := worker.deliverQRLogout(t.Context(), job, &progressErr); err != nil || delivered != 1 {
 		t.Fatalf("the corrected payload was not dispatched: %v", err)
 	}
 }
@@ -211,6 +212,48 @@ func TestLogoutSavesAcceptedDestinationsBeforeRetryingMetadata(t *testing.T) {
 	worker.instanceRepository = repo
 	if claimed, err := worker.deliverNextQRLogout(t.Context(), "test-host"); !claimed || err != nil || first != 1 || second != 1 || saves != 3 {
 		t.Fatalf("the same claim did not resume with the remaining destination: first=%d second=%d saves=%d err=%v", first, second, saves, err)
+	}
+}
+
+func TestLogoutRetriesUnsavedProgressAfterRebuilding(t *testing.T) {
+	known := true
+	reads, saves, first := 0, 0, 0
+	remainingErr := errors.New("fixture remaining destination unavailable")
+	var persisted string
+	repo := logoutRetryRepository{
+		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}"},
+		instance: &instance_model.Instance{Events: "CONNECTION", RabbitmqEnable: "enabled", NatsEnable: "enabled"},
+		metadata: func() *bool {
+			reads++
+			if reads <= 2 {
+				return nil
+			}
+			return &known
+		},
+		save: func(progress string) error {
+			saves++
+			if saves <= 2 {
+				return errors.New("fixture progress write unavailable")
+			}
+			persisted = progress
+			return nil
+		},
+		complete: func() { t.Fatal("a failed delivery was marked complete") },
+	}
+	worker := &whatsmeowService{
+		instanceRepository: repo, config: &config.Config{},
+		rabbitmqProducer: logoutFixtureBroker{publish: func(context.Context, string, string) error {
+			first++
+			return nil
+		}},
+		natsProducer: logoutFixtureBroker{publish: func(context.Context, string, string) error { return remainingErr }},
+	}
+	if claimed, err := worker.deliverNextQRLogout(t.Context(), "test-host"); !claimed || !errors.Is(err, remainingErr) {
+		t.Fatalf("the rebuilt delivery did not reach the remaining destination: %v", err)
+	}
+	var confirmed map[string]bool
+	if err := json.Unmarshal([]byte(persisted), &confirmed); err != nil || len(confirmed) != 1 || first != 1 || saves != 3 {
+		t.Fatalf("accepted destination was not saved after rebuilding: first=%d saves=%d err=%v", first, saves, err)
 	}
 }
 

@@ -671,6 +671,40 @@ func TestQRLogoutIntentLetsASlowHandoffFinishOnRetry(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentCanRetryWhenBackoffWasNotSaved(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	// The previous attempt could not update retry_at. Only time has advanced.
+	if err := db.Exec(`UPDATE qr_logout_intents SET created_at = statement_timestamp() - interval '6 seconds',
+		retry_at = statement_timestamp() - interval '6 seconds' WHERE instance_id = ?`, proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION delay_test_unsaved_backoff() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(2.2); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_unsaved_backoff BEFORE UPDATE OF retry_at ON qr_logout_intents
+		FOR EACH ROW EXECUTE FUNCTION delay_test_unsaved_backoff();
+		CREATE TRIGGER delay_test_aged_handoff BEFORE UPDATE OF on_connect ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION delay_test_unsaved_backoff()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec(`DROP TRIGGER delay_test_unsaved_backoff ON qr_logout_intents;
+			DROP TRIGGER delay_test_aged_handoff ON qr_history_revocations; DROP FUNCTION delay_test_unsaved_backoff()`).Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	if advanced, err := repo.PromoteQRLogoutIntent(ctx, proof.ClientName, &QRLogoutIntentCursor{}); !advanced || err != nil {
+		t.Fatalf("the aged intent needed a saved backoff to finish a slow handoff: %v", err)
+	}
+}
+
 func TestQRLogoutIntentCommitsASlowRevocationProofOnlyOnce(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
