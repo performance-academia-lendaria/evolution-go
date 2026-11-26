@@ -346,6 +346,49 @@ func TestQRLogoutIntentSurvivesSchedulingStatementTimeout(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentPostponesASlowHandoff(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	owner := "intent-test-" + uuid.NewString()
+	slow := insertQRLogoutIntentFixture(t, db, owner)
+	ready := insertQRLogoutIntentFixture(t, db, owner)
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+	for _, proof := range []instance_model.QRHistoryRevocation{slow, ready} {
+		if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil || !current {
+			t.Fatalf("could not capture the test intent: %v", err)
+		}
+	}
+	if err := db.Exec("DROP TRIGGER reject_test_intent_schedule ON qr_history_revocations").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE qr_logout_intents SET retry_at = statement_timestamp() - interval '1 minute' WHERE instance_id = ?", slow.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(fmt.Sprintf(`CREATE FUNCTION stall_test_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$;
+		CREATE TRIGGER stall_test_handoff BEFORE UPDATE OF notification_due_at ON qr_history_revocations
+		FOR EACH ROW WHEN (OLD.instance_id = '%s') EXECUTE FUNCTION stall_test_handoff()`, slow.InstanceID)).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER stall_test_handoff ON qr_history_revocations; DROP FUNCTION stall_test_handoff()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if progressed, err := repo.PromoteQRLogoutIntent(ctx, owner); !progressed || err == nil || ctx.Err() != nil {
+		t.Fatalf("the slow handoff used the worker's entire deadline: %v", err)
+	}
+	if progressed, err := repo.PromoteQRLogoutIntent(ctx, owner); !progressed || err != nil {
+		t.Fatalf("the next intent was blocked by the slow handoff: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(ctx, owner, time.Minute)
+	if err != nil || notice == nil || notice.InstanceID != ready.InstanceID {
+		t.Fatalf("the worker did not offer the healthy intent: %v", err)
+	}
+}
+
 func TestQRLogoutIntentPreservesStateIfInstanceSchemaIsMissing(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())

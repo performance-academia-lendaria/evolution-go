@@ -124,9 +124,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			// Persist a new notice in the same insert as the revocation.
 			// The savepoint still lets cleanup commit if the notification
 			// schema is not ready or scheduling an existing row fails.
-			notificationErr = tx.Transaction(func(schedule *gorm.DB) error {
-				return tryScheduleQRLogoutNotification(schedule, job)
-			})
+			notificationErr = tryScheduleQRLogoutNotification(tx, job)
 			if notificationErr == nil {
 				return nil
 			}

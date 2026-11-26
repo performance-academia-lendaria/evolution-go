@@ -199,14 +199,16 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 				Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&row).Error
 		}
 		postpone := func() error {
-			if err := lockIntent(tx); err != nil {
-				return err
-			}
-			if err := updateExistingInstance(scope(tx).Update("retry_at", gorm.Expr("statement_timestamp() + interval '5 seconds'"))); err != nil {
-				return err
-			}
-			var postponed instance_model.QRHistoryRevocation
-			return scope(tx).Where("retry_at > statement_timestamp()").Select("instance_id").Take(&postponed).Error
+			return withQRLogoutSavepoint(tx, func(retry *gorm.DB) error {
+				if err := lockIntent(retry); err != nil {
+					return err
+				}
+				if err := updateExistingInstance(scope(retry).Update("retry_at", gorm.Expr("statement_timestamp() + interval '5 seconds'"))); err != nil {
+					return err
+				}
+				var postponed instance_model.QRHistoryRevocation
+				return scope(retry).Where("retry_at > statement_timestamp()").Select("instance_id").Take(&postponed).Error
+			})
 		}
 		var intent instance_model.QRHistoryRevocation
 		err = scope(tx).Where("retry_at <= statement_timestamp()").
@@ -231,7 +233,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		if hasAssignment && active.Connected {
 			return postpone()
 		}
-		scheduleErr = tx.Transaction(func(schedule *gorm.DB) error {
+		scheduleErr = withQRLogoutSavepoint(tx, func(schedule *gorm.DB) error {
 			if hasAssignment {
 				if err := handoffQRLogoutIntent(schedule, intent); err != nil {
 					return err
