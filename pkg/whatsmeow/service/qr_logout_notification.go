@@ -29,8 +29,9 @@ type confirmedLogoutWebhook interface {
 }
 
 type logoutDestination struct {
-	key  string
-	send func(context.Context, []byte, string, func(bool, func() error) error) error
+	key     string
+	webhook bool
+	send    func(context.Context, []byte, string, func(bool, func() error) error) error
 }
 
 // There are three instance transports, two webhook endpoints and two
@@ -184,6 +185,10 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		if confirmed[destination.key] {
 			continue
 		}
+		deliveryID := eventID
+		if destination.webhook && job.UseDestinationWebhookKeys {
+			deliveryID = fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+destination.key)))
+		}
 		sendDestination := func(attemptPayload []byte, attemptOnConnect *bool) error {
 			hold, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
 			defer cancel()
@@ -191,7 +196,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 			send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
 			defer stop()
 			var dispatched atomic.Bool
-			return destination.send(send, attemptPayload, eventID, func(requestWrite bool, dispatch func() error) error {
+			return destination.send(send, attemptPayload, deliveryID, func(requestWrite bool, dispatch func() error) error {
 				return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
 					if err := checkRoute(current); err != nil {
 						return err
@@ -264,7 +269,7 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 	var destinations []logoutDestination
 	add := func(kind, endpoint, address string, send func(context.Context, []byte, string, func(bool, func() error) error) error) {
 		key := fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+endpoint+"\x00"+address)))
-		destinations = append(destinations, logoutDestination{key: key, send: send})
+		destinations = append(destinations, logoutDestination{key: key, webhook: kind == "webhook", send: send})
 	}
 	publish := func(producer producer_interfaces.Producer, kind, endpoint, address string) {
 		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error) error {
@@ -306,12 +311,7 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 			} else {
 				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
 					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error) error {
-						key := eventID
-						if endpoint != instance.Webhook {
-							// A separate global delivery can redirect to the instance endpoint.
-							key = fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+endpoint)))
-						}
-						return webhook.DeliverLogoutWithRequestFence(ctx, payload, endpoint, key, authorize)
+						return webhook.DeliverLogoutWithRequestFence(ctx, payload, endpoint, eventID, authorize)
 					})
 				}
 			}

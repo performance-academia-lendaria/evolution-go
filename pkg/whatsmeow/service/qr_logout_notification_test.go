@@ -156,6 +156,9 @@ type redirectLogoutWebhook struct {
 }
 
 func (w redirectLogoutWebhook) HistoryDestinations(endpoint string) []string {
+	if len(w.destinations) == 1 && w.destinations[0] == endpoint {
+		return []string{endpoint}
+	}
 	return append(append([]string(nil), w.destinations...), endpoint)
 }
 
@@ -253,7 +256,7 @@ func TestLogoutWebhookDestinationsUseDistinctStableKeys(t *testing.T) {
 	known := true
 	var keys, bodies []string
 	repo := logoutRetryRepository{
-		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}"},
+		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}", UseDestinationWebhookKeys: true},
 		instance: &instance_model.Instance{Events: "CONNECTION", Webhook: "https://example.invalid/local"},
 		metadata: func() *bool {
 			if len(keys) > 0 {
@@ -276,13 +279,15 @@ func TestLogoutWebhookDestinationsUseDistinctStableKeys(t *testing.T) {
 			},
 		},
 	}
-	for range 2 {
-		repo.job.NotificationConfirmedDestinations = "{}"
-		if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
+		t.Fatal(err)
 	}
-	if len(keys) != 4 || keys[0] == keys[1] || keys[0] != keys[2] || keys[1] != keys[3] || bodies[0] == bodies[1] {
+	repo.job.NotificationConfirmedDestinations = "{}"
+	repo.instance.Webhook = "https://example.invalid/global"
+	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 3 || keys[0] == keys[1] || keys[0] != keys[2] || bodies[0] == bodies[1] {
 		t.Fatalf("webhooks did not keep distinct stable keys for their payloads: keys=%q bodies=%q", keys, bodies)
 	}
 }

@@ -405,7 +405,7 @@ func transferQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocati
 	result := tx.Exec(`WITH scheduled AS (
 		UPDATE qr_history_revocations
 		SET on_connect = `+qrLogoutResolvedOnConnect+`,
-			notification_confirmed_destinations = `+qrLogoutProgressWithoutMarker+`,
+			notification_confirmed_destinations = `+qrLogoutProgressWithoutMarker+` || `+qrLogoutNewWebhookKeyMode+`,
 			notification_due_at = CASE WHEN isfinite(notification_due_at) THEN notification_due_at ELSE statement_timestamp() END
 		WHERE (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name) = (?, ?, ?, ?, ?, ?)
 			AND notification_completed_at IS NULL
@@ -413,7 +413,7 @@ func transferQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocati
 	) DELETE FROM qr_logout_intents
 	WHERE (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name) = (?, ?, ?, ?, ?, ?)
 		AND EXISTS (SELECT FROM scheduled WHERE isfinite(notification_due_at) AND (NOT ? OR on_connect IS NOT NULL))`,
-		qrLogoutIntentMetadataKey, intent.OnConnect, intent.OnConnect, qrLogoutIntentMetadataKey,
+		qrLogoutIntentMetadataKey, intent.OnConnect, intent.OnConnect, qrLogoutIntentMetadataKey, qrLogoutDestinationWebhookKeys,
 		intent.InstanceID, intent.AuthStoreID, intent.AuthGeneration, intent.JID, intent.CredentialFingerprint, intent.ClientName,
 		intent.InstanceID, intent.AuthStoreID, intent.AuthGeneration, intent.JID, intent.CredentialFingerprint, intent.ClientName, intent.OnConnect != nil)
 	return updateExistingInstance(result)

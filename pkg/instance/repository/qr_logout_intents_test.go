@@ -1046,7 +1046,7 @@ func TestQRLogoutIntentExistingProofSchedulesWhileTableLocked(t *testing.T) {
 		t.Fatalf("the existing proof could not schedule while the intent table was locked: %v", err)
 	}
 	notice, err := repo.ClaimQRLogoutNotification(ctx, proof.ClientName, time.Minute)
-	if err != nil || notice == nil || !notice.IntentMetadataPending || notice.NotificationConfirmedDestinations != "{}" {
+	if err != nil || notice == nil || !notice.IntentMetadataPending || !notice.UseDestinationWebhookKeys || notice.NotificationConfirmedDestinations != "{}" {
 		t.Fatalf("the direct notice was not persisted: %v", err)
 	}
 	if err := repo.SaveQRLogoutProgress(ctx, notice, `{"synthetic_destination":true}`); err != nil {
@@ -1086,7 +1086,7 @@ func TestQRLogoutIntentClaimsLegacyJSONNull(t *testing.T) {
 		t.Fatal(err)
 	}
 	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
-	if err != nil || notice == nil || notice.NotificationConfirmedDestinations != "{}" {
+	if err != nil || notice == nil || notice.UseDestinationWebhookKeys || notice.NotificationConfirmedDestinations != "{}" {
 		t.Fatalf("legacy JSON null blocked the notice: %v", err)
 	}
 }

@@ -3,6 +3,7 @@ package whatsmeow_service
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -823,10 +824,12 @@ func checkRevocationWithUnavailableInstanceStore(t *testing.T, db *gorm.DB, repo
 	select {
 	case event := <-payloads:
 		data, _ := event["data"].(map[string]any)
+		destination := fmt.Sprintf("%x", sha256.Sum256([]byte("webhook\x00"+server.URL+"\x00")))
+		webhookKey := fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+destination)))
 		if event["event"] != "LoggedOut" || event["instanceId"] != id.String() ||
-			data["OnConnect"] != (dialect == "postgres") || eventID == "" || event["key"] != eventID {
+			data["OnConnect"] != (dialect == "postgres") || eventID == "" || event["key"] != webhookKey {
 			t.Fatalf("unexpected recovered connection event type=%v, OnConnect=%v, matching key=%v",
-				event["event"], data["OnConnect"], event["key"] == eventID)
+				event["event"], data["OnConnect"], event["key"] == webhookKey)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no LoggedOut notification after the instance database recovered")

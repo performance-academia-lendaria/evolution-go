@@ -219,6 +219,8 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		assignment := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 		values["on_connect"] = proof.OnConnect
 		values["notification_due_at"] = gorm.Expr("CASE WHEN EXISTS (?) THEN statement_timestamp() END", assignment)
+		values["notification_confirmed_destinations"] = gorm.Expr("CASE WHEN EXISTS (?) THEN jsonb_build_object(?::text, true) END",
+			assignment, qrLogoutDestinationWebhookKeys)
 	}
 	insert := tx.Table("qr_history_revocations").Clauses(clause.OnConflict{DoNothing: true}).Create(values)
 	if insert.Error != nil {
