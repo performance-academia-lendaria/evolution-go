@@ -182,11 +182,10 @@ func TestQRLogoutIntentBacksOffASuppressedDelete(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	var cursor QRLogoutIntentCursor
-	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &cursor); !promoted || !errors.Is(err, gorm.ErrRecordNotFound) {
+	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &QRLogoutIntentCursor{}); !promoted || !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("a suppressed delete falsely completed the stale intent: %v", err)
 	}
-	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &cursor); err != nil || promoted {
+	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &QRLogoutIntentCursor{}); err != nil || promoted {
 		t.Fatalf("a suppressed delete kept the same intent immediately eligible: %v", err)
 	}
 }
@@ -414,6 +413,34 @@ func TestQRLogoutIntentPreflightRejectsIncludedFingerprint(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentSchedulesNewRowsIndependentlyOfDefaults(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	if err := db.Exec(`ALTER TABLE qr_logout_intents ALTER COLUMN retry_at SET DEFAULT 'infinity',
+		ALTER COLUMN created_at SET DEFAULT 'infinity'`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec(`ALTER TABLE qr_logout_intents ALTER COLUMN retry_at SET DEFAULT statement_timestamp(),
+			ALTER COLUMN created_at SET DEFAULT statement_timestamp()`).Error; err != nil {
+			t.Error(err)
+		}
+	})
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	var eligible bool
+	if err := db.Raw(`SELECT created_at = retry_at AND retry_at <= statement_timestamp()
+		FROM qr_logout_intents WHERE instance_id = ?`, proof.InstanceID).Scan(&eligible).Error; err != nil || !eligible {
+		t.Fatalf("the committed intent inherited an ineligible timestamp: %v", err)
+	}
+	if promoted, err := repo.PromoteQRLogoutIntent(t.Context(), proof.ClientName, &QRLogoutIntentCursor{}); !promoted || err != nil {
+		t.Fatalf("the relay did not find the new intent: %v", err)
+	}
+}
+
 func checkQRLogoutIntentSuppliesMetadata(t *testing.T, claimFirst bool) {
 	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
@@ -627,6 +654,35 @@ func TestQRLogoutIntentPreservesRevocationWhenFallbackStalls(t *testing.T) {
 	var saved int64
 	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&saved).Error; err != nil || saved != 1 {
 		t.Fatalf("the fallback timeout did not preserve the revocation proof: %v", err)
+	}
+}
+
+func TestQRLogoutIntentUsesTheAvailableCallbackBudget(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION delay_test_intent_write() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(0.7); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_direct_schedule BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION delay_test_intent_write();
+		CREATE TRIGGER delay_test_fallback_write BEFORE INSERT ON qr_logout_intents
+		FOR EACH ROW EXECUTE FUNCTION delay_test_intent_write()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec(`DROP TRIGGER delay_test_direct_schedule ON qr_history_revocations;
+			DROP TRIGGER delay_test_fallback_write ON qr_logout_intents; DROP FUNCTION delay_test_intent_write()`).Error; err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err != nil {
+		t.Fatalf("the fallback rejected a 700 ms write within the callback deadline: %v", err)
+	}
+	var retained int64
+	if err := qrHistoryScope(db.Table(qrLogoutIntentTableName), &proof).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("the callback did not commit the recoverable intent: %v", err)
 	}
 }
 

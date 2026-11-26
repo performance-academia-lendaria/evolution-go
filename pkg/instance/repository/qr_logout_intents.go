@@ -93,8 +93,8 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 	assignment := func() *gorm.DB {
 		return qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1")
 	}
-	if err := tx.Exec(`INSERT INTO qr_logout_intents (`+qrLogoutIntentColumns+`)
-		SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (?)
+	if err := tx.Exec(`INSERT INTO qr_logout_intents (`+qrLogoutIntentColumns+`, created_at, retry_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, statement_timestamp(), statement_timestamp() WHERE EXISTS (?)
 		ON CONFLICT (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)
 		DO UPDATE SET on_connect = excluded.on_connect
 		WHERE qr_logout_intents.client_name = excluded.client_name AND qr_logout_intents.on_connect IS NULL
@@ -104,7 +104,7 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 		return err
 	}
 	saved := qrHistoryScope(tx.Table(qrLogoutIntentTableName), &proof).
-		Select("1").Where("client_name = ?", proof.ClientName)
+		Select("1").Where("client_name = ? AND isfinite(created_at) AND isfinite(retry_at)", proof.ClientName)
 	if proof.OnConnect != nil {
 		saved = saved.Where("on_connect IS NOT NULL")
 	}

@@ -43,6 +43,7 @@ const qrLogoutRelayStatementLimit = 2 * time.Second
 const qrLogoutRelayRetryStatementLimit = 8 * time.Second
 const qrLogoutFallbackCommitReserve = 100 * time.Millisecond
 const qrLogoutFallbackBudgetDivisor = 5
+const qrLogoutFallbackStatementLimit = 8 * time.Second
 
 func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitReserve time.Duration, work func(*gorm.DB) error) error {
 	deadline, bounded := db.Statement.Context.Deadline()
