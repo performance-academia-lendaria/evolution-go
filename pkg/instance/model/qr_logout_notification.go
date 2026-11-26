@@ -7,6 +7,7 @@ type QRLogoutNotification struct {
 	QRHistoryRevocation
 	IntentMetadataPending             bool
 	UseDestinationWebhookKeys         bool
+	WebhookPayloads                   string
 	NotificationClaimID               uuid.UUID
 	NotificationConfirmedDestinations string
 }

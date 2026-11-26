@@ -1,7 +1,6 @@
 package whatsmeow_service
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -46,14 +45,17 @@ const logoutWorkerLimit = 4
 // Leave room for an eight-second retried handoff, rollback and rescheduling.
 const logoutIntentPollTimeout = 12 * time.Second
 
-type qrLogoutMetadataChanged struct{ onConnect *bool }
+type qrLogoutPayloadChanged struct {
+	onConnect  *bool
+	pinnedBody string
+}
 
 type qrLogoutPayload struct {
 	body      []byte
 	onConnect *bool
 }
 
-func (qrLogoutMetadataChanged) Error() string { return "QR logout metadata changed before delivery" }
+func (qrLogoutPayloadChanged) Error() string { return "QR logout payload changed before delivery" }
 
 // RecoverQRLogoutNotifications only uses the instance ledger and event
 // producers. It can deliver committed notices before opening the device store.
@@ -187,13 +189,21 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		defer stop()
 		return w.instanceRepository.SaveQRLogoutProgress(save, job, job.NotificationConfirmedDestinations)
 	}
-	var legacyWebhookPayload atomic.Pointer[qrLogoutPayload]
+	var pinnedWebhookPayloads sync.Map
+	if job.WebhookPayloads != "" {
+		var saved map[string]string
+		if err := json.Unmarshal([]byte(job.WebhookPayloads), &saved); err != nil {
+			return err
+		}
+		for key, body := range saved {
+			pinnedWebhookPayloads.Store(key, body)
+		}
+	}
 	for _, destination := range w.logoutDestinations(instance) {
 		if confirmed[destination.key] {
 			continue
 		}
 		deliveryID := eventID
-		sharedWebhookKey := destination.webhook && !job.UseDestinationWebhookKeys
 		if destination.webhook && job.UseDestinationWebhookKeys {
 			deliveryID = fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+destination.key)))
 		}
@@ -210,18 +220,24 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 						return err
 					}
 					if requestWrite && !dispatched.Load() {
-						var frozen *qrLogoutPayload
-						if sharedWebhookKey {
-							frozen = legacyWebhookPayload.Load()
+						var pinned any
+						var found bool
+						if destination.webhook {
+							pinned, found = pinnedWebhookPayloads.Load(deliveryID)
 						}
-						if frozen == nil && metadata != nil && (attempt.onConnect == nil || *metadata != *attempt.onConnect) {
-							return qrLogoutMetadataChanged{onConnect: metadata}
+						if !found && metadata != nil && (attempt.onConnect == nil || *metadata != *attempt.onConnect) {
+							return qrLogoutPayloadChanged{onConnect: metadata}
 						}
-						if sharedWebhookKey && frozen == nil && !legacyWebhookPayload.CompareAndSwap(nil, &attempt) {
-							frozen = legacyWebhookPayload.Load()
+						if destination.webhook && !found {
+							saved, err := w.instanceRepository.PinQRLogoutWebhookPayload(send, job, deliveryID, string(attempt.body))
+							if err != nil {
+								return err
+							}
+							pinnedWebhookPayloads.Store(deliveryID, saved)
+							pinned, found = saved, true
 						}
-						if frozen != nil && !bytes.Equal(frozen.body, attempt.body) {
-							return qrLogoutMetadataChanged{onConnect: frozen.onConnect}
+						if found && pinned.(string) != string(attempt.body) {
+							return qrLogoutPayloadChanged{pinnedBody: pinned.(string)}
 						}
 						// Redirects recheck the route but keep the original body and key.
 						dispatched.Store(true)
@@ -231,25 +247,30 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 			})
 		}
 		attempt := qrLogoutPayload{body: payload, onConnect: onConnect}
-		if sharedWebhookKey {
-			if frozen := legacyWebhookPayload.Load(); frozen != nil {
-				attempt = *frozen
+		if destination.webhook {
+			if pinned, found := pinnedWebhookPayloads.Load(deliveryID); found {
+				attempt.body = []byte(pinned.(string))
 			}
 		}
 		err := sendDestination(attempt)
-		var changed qrLogoutMetadataChanged
+		var changed qrLogoutPayloadChanged
 		if errors.As(err, &changed) {
 			// Rebuild once for the current destination. Earlier timeouts must
 			// not spend the time reserved for destinations still to be tried.
 			if progressErr != nil {
 				progressErr = saveProgress()
 			}
-			onConnect = changed.onConnect
-			payload, err = logoutPayload(instance, onConnect)
-			if err != nil {
-				return err
+			if changed.pinnedBody != "" {
+				attempt.body = []byte(changed.pinnedBody)
+			} else {
+				onConnect = changed.onConnect
+				payload, err = logoutPayload(instance, onConnect)
+				if err != nil {
+					return err
+				}
+				attempt = qrLogoutPayload{body: payload, onConnect: onConnect}
 			}
-			err = sendDestination(qrLogoutPayload{body: payload, onConnect: onConnect})
+			err = sendDestination(attempt)
 		}
 		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 			return err

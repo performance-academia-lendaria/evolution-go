@@ -2,6 +2,7 @@ package instance_repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -1088,6 +1089,41 @@ func TestQRLogoutIntentClaimsLegacyJSONNull(t *testing.T) {
 	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
 	if err != nil || notice == nil || notice.UseDestinationWebhookKeys || notice.NotificationConfirmedDestinations != "{}" {
 		t.Fatalf("legacy JSON null blocked the notice: %v", err)
+	}
+}
+
+func TestQRLogoutWebhookPayloadSurvivesProgressAndReclaim(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil {
+		t.Fatalf("claim: %v", err)
+	}
+	const body = `{"first":true}`
+	if saved, err := repo.PinQRLogoutWebhookPayload(t.Context(), notice, "key", body); err != nil || saved != body {
+		t.Fatalf("pin: %v", err)
+	}
+	if err := repo.SaveQRLogoutProgress(t.Context(), notice, `{"one":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`UPDATE qr_history_revocations SET notification_due_at = statement_timestamp()
+		WHERE instance_id = ?`, proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	reclaimed, err := NewInstanceRepository(db).ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || reclaimed == nil || reclaimed.NotificationConfirmedDestinations != `{"one": true}` {
+		t.Fatalf("reclaim: %v", err)
+	}
+	var payloads map[string]string
+	if err := json.Unmarshal([]byte(reclaimed.WebhookPayloads), &payloads); err != nil || payloads["key"] != body {
+		t.Fatalf("saved body did not survive reclaim: %v", err)
+	}
+	if saved, err := repo.PinQRLogoutWebhookPayload(t.Context(), reclaimed, "key", "{}"); err != nil || saved != body {
+		t.Fatalf("retry replaced the pinned body: %v", err)
 	}
 }
 

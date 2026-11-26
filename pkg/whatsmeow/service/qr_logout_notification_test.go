@@ -115,6 +115,7 @@ type logoutRetryRepository struct {
 	instance *instance_model.Instance
 	metadata func() *bool
 	save     func(string) error
+	pin      func(string, string) string
 	complete func()
 }
 
@@ -137,6 +138,13 @@ func (r logoutRetryRepository) SaveQRLogoutProgress(_ context.Context, _ *instan
 		return nil
 	}
 	return r.save(progress)
+}
+
+func (r logoutRetryRepository) PinQRLogoutWebhookPayload(_ context.Context, _ *instance_model.QRLogoutNotification, key, payload string) (string, error) {
+	if r.pin != nil {
+		return r.pin(key, payload), nil
+	}
+	return payload, nil
 }
 
 func (r logoutRetryRepository) CompleteQRLogoutNotification(ctx context.Context, job *instance_model.QRLogoutNotification, check func(*instance_model.Instance) error) error {
@@ -255,6 +263,62 @@ func TestLogoutKeepsPayloadAfterFirstRedirectedWrite(t *testing.T) {
 func TestLogoutWebhookDestinationsUseDistinctStableKeys(t *testing.T) {
 	t.Run("destination keys", func(t *testing.T) { checkLogoutWebhookKeys(t, true) })
 	t.Run("legacy shared key", func(t *testing.T) { checkLogoutWebhookKeys(t, false) })
+}
+
+func TestLogoutWebhookRetriesReusePersistedBody(t *testing.T) {
+	for _, mode := range []struct {
+		name            string
+		destinationKeys bool
+	}{{"legacy", false}, {"destination keys", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			known := true
+			lostResponse := errors.New("receiver accepted the request but the response was lost")
+			var firstKey, firstBody string
+			stored := map[string]string{}
+			repo := logoutRetryRepository{
+				job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}", UseDestinationWebhookKeys: mode.destinationKeys},
+				instance: &instance_model.Instance{Events: "CONNECTION", Webhook: "https://example.invalid/logout"},
+				metadata: func() *bool {
+					if firstKey != "" {
+						return &known
+					}
+					return nil
+				},
+				pin: func(key, payload string) string {
+					if stored[key] == "" {
+						stored[key] = payload
+					}
+					return stored[key]
+				},
+				complete: func() {},
+			}
+			w := &whatsmeowService{config: &config.Config{}, instanceRepository: repo,
+				webhookProducer: redirectLogoutWebhook{deliver: func(payload []byte, key string, authorize func(func() error) error) error {
+					return authorize(func() error {
+						if firstKey == "" {
+							firstKey, firstBody = key, string(payload)
+							return lostResponse
+						}
+						if key != firstKey || string(payload) != firstBody {
+							return errors.New("receiver got a different key or body on retry")
+						}
+						return nil
+					})
+				}},
+			}
+			if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); !errors.Is(err, lostResponse) {
+				t.Fatalf("first claim: %v", err)
+			}
+			saved, err := json.Marshal(stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo.job.WebhookPayloads = string(saved)
+			if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
+				t.Fatalf("next claim: %v", err)
+			}
+		})
+	}
 }
 
 func checkLogoutWebhookKeys(t *testing.T, destinationKeys bool) {
