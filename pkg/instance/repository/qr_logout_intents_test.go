@@ -1064,6 +1064,16 @@ func TestQRLogoutIntentExistingProofSchedulesWhileTableLocked(t *testing.T) {
 }
 
 func TestQRLogoutIntentReplayPreservesMetadataSavedDuringTableLock(t *testing.T) {
+	t.Run("writable intent table", func(t *testing.T) {
+		checkQRLogoutIntentReplayPreservesMetadataSavedDuringTableLock(t, false)
+	})
+	t.Run("read only intent table", func(t *testing.T) {
+		checkQRLogoutIntentReplayPreservesMetadataSavedDuringTableLock(t, true)
+	})
+}
+
+func checkQRLogoutIntentReplayPreservesMetadataSavedDuringTableLock(t *testing.T, blockWrites bool) {
+	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
 	repo := NewInstanceRepository(db)
@@ -1090,6 +1100,13 @@ func TestQRLogoutIntentReplayPreservesMetadataSavedDuringTableLock(t *testing.T)
 	if err := lock.Commit().Error; err != nil {
 		t.Fatal(err)
 	}
+	if blockWrites {
+		readOnly := db.Begin()
+		defer readOnly.Rollback()
+		if err := readOnly.Exec("LOCK TABLE qr_logout_intents IN SHARE MODE").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
 		t.Fatal(err)
 	}
@@ -1112,7 +1129,7 @@ func TestQRLogoutIntentDirectRetryAllowsSlowScheduling(t *testing.T) {
 		BEGIN RAISE EXCEPTION 'fixture rejects intent recording'; END $$;
 		CREATE TRIGGER reject_test_direct_intent BEFORE INSERT ON qr_logout_intents FOR EACH ROW EXECUTE FUNCTION reject_test_direct_intent();
 		CREATE FUNCTION delay_test_direct_retry() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN PERFORM pg_sleep(0.7); RETURN NEW; END $$;
+		BEGIN PERFORM pg_sleep(3); RETURN NEW; END $$;
 		CREATE TRIGGER delay_test_direct_retry BEFORE UPDATE OF on_connect ON qr_history_revocations
 		FOR EACH ROW EXECUTE FUNCTION delay_test_direct_retry()`).Error; err != nil {
 		t.Fatal(err)
@@ -1124,10 +1141,10 @@ func TestQRLogoutIntentDirectRetryAllowsSlowScheduling(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
-		t.Fatalf("the direct retry rejected a healthy 700 ms update: %v", err)
+		t.Fatalf("the direct retry rejected a healthy three-second update: %v", err)
 	}
 }
 

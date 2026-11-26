@@ -96,19 +96,26 @@ func tryScheduleNewQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHist
 }
 
 func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, mayHaveIntent bool) error {
-	return withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
+	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
 		completed, err := lockQRLogoutNotificationProof(schedule, proof)
 		if err != nil || completed {
 			return err
 		}
 		var metadataPending bool
+		var savedIntentOnConnect *bool
 		if mayHaveIntent {
-			metadataPending, err = tryRestoreQRLogoutIntentMetadata(schedule, &proof)
+			intent := proof
+			intent.OnConnect = nil
+			metadataPending, err = tryRestoreQRLogoutIntentMetadata(schedule, &intent)
 			if err != nil {
 				return err
 			}
+			savedIntentOnConnect = intent.OnConnect
+			if savedIntentOnConnect != nil {
+				proof.OnConnect = savedIntentOnConnect
+			}
 		}
-		if err := scheduleQRLogoutNotification(schedule, proof, metadataPending); err != nil {
+		if err := scheduleQRLogoutNotification(schedule, proof, savedIntentOnConnect, metadataPending); err != nil {
 			return err
 		}
 		return verifyQRLogoutNotification(schedule, proof)
@@ -139,11 +146,14 @@ func verifyQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevoc
 	return err
 }
 
-func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, metadataPending bool) error {
+func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, savedIntentOnConnect *bool, metadataPending bool) error {
 	query := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).Where("client_name = ?", proof.ClientName)
 	updates := map[string]any{
-		"on_connect":                          gorm.Expr(qrLogoutResolvedOnConnect, qrLogoutIntentMetadataKey, proof.OnConnect, proof.OnConnect),
+		"on_connect":                          gorm.Expr(qrLogoutResolvedOnConnect, qrLogoutIntentMetadataKey, savedIntentOnConnect, proof.OnConnect),
 		"notification_confirmed_destinations": gorm.Expr("notification_confirmed_destinations - ?::text", qrLogoutIntentMetadataKey),
+	}
+	if savedIntentOnConnect == nil {
+		updates["on_connect"] = gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect)
 	}
 	if metadataPending {
 		updates["on_connect"] = gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect)
