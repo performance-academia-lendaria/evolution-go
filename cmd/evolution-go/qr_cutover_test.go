@@ -211,8 +211,8 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 		},
 		{
 			name:    "logout column type",
-			hide:    "ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE text USING notification_due_at::text",
-			restore: "ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE timestamptz USING notification_due_at::timestamptz",
+			hide:    "DROP INDEX idx_qr_logout_notifications_ready; ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE text USING notification_due_at::text",
+			restore: "ALTER TABLE qr_history_revocations ALTER COLUMN notification_due_at TYPE timestamptz USING notification_due_at::timestamptz; " + instance_repository.QRHistoryRevocationSchema,
 		},
 		{
 			name:    "base cleanup column",

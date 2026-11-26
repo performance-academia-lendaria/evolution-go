@@ -109,6 +109,25 @@ func tryScheduleNewQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHist
 	})
 }
 
+func stagePendingQRLogoutProofNotice(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	// The proof is already inserted. Keep time to commit it if this optional
+	// status update is rejected or times out.
+	return withQRLogoutSavepoint(tx, 50*time.Millisecond, 1, 5*time.Millisecond, func(stage *gorm.DB) error {
+		scope := func() *gorm.DB {
+			return qrHistoryScope(stage.Model(&instance_model.QRHistoryRevocation{}), &proof).
+				Where("client_name = ?", proof.ClientName)
+		}
+		if err := updateExistingInstance(scope().Updates(map[string]any{
+			"on_connect":              proof.OnConnect,
+			"notification_pending_at": gorm.Expr("statement_timestamp()"),
+		})); err != nil {
+			return err
+		}
+		var retained instance_model.QRHistoryRevocation
+		return scope().Where("isfinite(notification_pending_at)").Select("instance_id").Take(&retained).Error
+	})
+}
+
 func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, waitForProof bool) error {
 	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
 		completed, err := lockQRLogoutNotificationProof(schedule, proof, waitForProof)

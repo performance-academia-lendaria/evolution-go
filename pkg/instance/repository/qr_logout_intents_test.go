@@ -138,15 +138,30 @@ func TestQRLogoutIntentFallsBackToAProofNoticeWhenBothWritesAreSuppressed(t *tes
 }
 
 func TestQRLogoutIntentPreservesProofWhenPendingNoticeIsRejected(t *testing.T) {
+	t.Run("constraint", func(t *testing.T) { checkProofSurvivesPendingNoticeFailure(t, false) })
+	t.Run("timeout", func(t *testing.T) { checkProofSurvivesPendingNoticeFailure(t, true) })
+}
+
+func checkProofSurvivesPendingNoticeFailure(t *testing.T, stall bool) {
+	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
 	rejectQRLogoutIntentSchedule(t, db)
-	if err := db.Exec(`ALTER TABLE qr_history_revocations ADD CONSTRAINT reject_test_pending_notice
-		CHECK (notification_pending_at IS NULL) NOT VALID`).Error; err != nil {
+	create := `ALTER TABLE qr_history_revocations ADD CONSTRAINT reject_test_pending_notice
+		CHECK (notification_pending_at IS NULL) NOT VALID`
+	cleanup := "ALTER TABLE qr_history_revocations DROP CONSTRAINT reject_test_pending_notice"
+	if stall {
+		create = `CREATE FUNCTION stall_test_pending_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN PERFORM pg_sleep(1); RETURN NEW; END $$;
+			CREATE TRIGGER stall_test_pending_notice BEFORE UPDATE OF notification_pending_at ON qr_history_revocations
+			FOR EACH ROW WHEN (NEW.notification_pending_at IS NOT NULL) EXECUTE FUNCTION stall_test_pending_notice()`
+		cleanup = "DROP TRIGGER stall_test_pending_notice ON qr_history_revocations; DROP FUNCTION stall_test_pending_notice()"
+	}
+	if err := db.Exec(create).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := db.Exec("ALTER TABLE qr_history_revocations DROP CONSTRAINT reject_test_pending_notice").Error; err != nil {
+		if err := db.Exec(cleanup).Error; err != nil {
 			t.Error(err)
 		}
 	})
@@ -157,7 +172,9 @@ func TestQRLogoutIntentPreservesProofWhenPendingNoticeIsRejected(t *testing.T) {
 	if err := block.Exec("LOCK TABLE qr_logout_intents IN SHARE MODE").Error; err != nil {
 		t.Fatal(err)
 	}
-	if current, err := NewInstanceRepository(db).RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err == nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if current, err := NewInstanceRepository(db).RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err == nil || ctx.Err() != nil {
 		t.Fatalf("pending notice rejection prevented a proof-only commit: %v", err)
 	}
 	var retained int64

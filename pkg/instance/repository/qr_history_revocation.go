@@ -3,6 +3,7 @@ package instance_repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
@@ -148,16 +149,28 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 				}
 			}
 			if notificationFields && notificationErr != nil {
-				err := tx.Transaction(func(fallback *gorm.DB) error {
-					return insertQRHistoryRevocation(fallback, job, true, false, true)
-				})
-				if err == nil {
-					proofNotice = true
-					return nil
+				if deadline, bounded := ctx.Deadline(); bounded && time.Until(deadline) <= 2*qrLogoutRevocationCommitReserve {
+					// A slow proof may use the remaining time. Store the pending
+					// notice in that same insert when there is no time for an update.
+					err := tx.Transaction(func(fallback *gorm.DB) error {
+						return insertQRHistoryRevocation(fallback, job, true, false, true)
+					})
+					if err == nil {
+						proofNotice = true
+						return nil
+					}
+					notificationErr = errors.Join(notificationErr, err)
 				}
+			}
+			if err := insertQRHistoryRevocation(tx, job, notificationFields, false, false); err != nil {
+				return err
+			}
+			if notificationFields && notificationErr != nil {
+				err := stagePendingQRLogoutProofNotice(tx, job)
+				proofNotice = err == nil
 				notificationErr = errors.Join(notificationErr, err)
 			}
-			return insertQRHistoryRevocation(tx, job, notificationFields, false, false)
+			return nil
 		}
 		if notificationFields && notificationErr != nil {
 			// Try to make the notice durable with the offline change while the
@@ -248,8 +261,7 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 	if pendingNotice {
 		var retained instance_model.QRHistoryRevocation
 		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
-			Where("isfinite(notification_pending_at)").
-			Select("instance_id").Take(&retained).Error
+			Where("isfinite(notification_pending_at)").Select("instance_id").Take(&retained).Error
 	}
 	retained, err := qrHistoryRevocationExists(tx, proof)
 	if err != nil {
