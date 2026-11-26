@@ -25,12 +25,12 @@ type logoutPublisher interface {
 
 type confirmedLogoutWebhook interface {
 	HistoryDestinations(string) []string
-	DeliverLogout(context.Context, []byte, string, string, func(func() error) error) error
+	DeliverLogoutWithRequestFence(context.Context, []byte, string, string, func(bool, func() error) error) error
 }
 
 type logoutDestination struct {
 	key  string
-	send func(context.Context, []byte, string, func(func() error) error) error
+	send func(context.Context, []byte, string, func(bool, func() error) error) error
 }
 
 // There are three instance transports, two webhook endpoints and two
@@ -191,16 +191,18 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 			send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
 			defer stop()
 			var dispatched atomic.Bool
-			return destination.send(send, payload, eventID, func(dispatch func() error) error {
+			return destination.send(send, payload, eventID, func(requestWrite bool, dispatch func() error) error {
 				return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
 					if err := checkRoute(current); err != nil {
 						return err
 					}
-					if !dispatched.Load() && metadata != nil && (onConnect == nil || *metadata != *onConnect) {
-						return qrLogoutMetadataChanged{onConnect: *metadata}
+					if requestWrite {
+						if !dispatched.Load() && metadata != nil && (onConnect == nil || *metadata != *onConnect) {
+							return qrLogoutMetadataChanged{onConnect: *metadata}
+						}
+						// Redirects recheck the route but keep the original body and key.
+						dispatched.Store(true)
 					}
-					// Redirects recheck the route but keep the original body and key.
-					dispatched.Store(true)
 					return dispatch()
 				})
 			})
@@ -260,18 +262,18 @@ func logoutPayload(instance *instance_model.Instance, onConnect *bool) ([]byte, 
 
 func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance) []logoutDestination {
 	var destinations []logoutDestination
-	add := func(kind, endpoint, address string, send func(context.Context, []byte, string, func(func() error) error) error) {
+	add := func(kind, endpoint, address string, send func(context.Context, []byte, string, func(bool, func() error) error) error) {
 		key := fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+endpoint+"\x00"+address)))
 		destinations = append(destinations, logoutDestination{key: key, send: send})
 	}
 	publish := func(producer producer_interfaces.Producer, kind, endpoint, address string) {
-		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string, authorize func(func() error) error) error {
+		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error) error {
 			target, ok := producer.(logoutPublisher)
 			if !ok {
 				return errors.New("configured producer cannot confirm a logout")
 			}
 			accepted := false
-			err := authorize(func() error {
+			err := authorize(true, func() error {
 				err := target.PublishLogout(ctx, address, payload, eventID)
 				accepted = err == nil
 				return err
@@ -298,13 +300,13 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 		if instance.Webhook != "" && instance.Webhook != "disabled" {
 			webhook, ok := w.webhookProducer.(confirmedLogoutWebhook)
 			if !ok {
-				add("webhook", instance.Webhook, "", func(context.Context, []byte, string, func(func() error) error) error {
+				add("webhook", instance.Webhook, "", func(context.Context, []byte, string, func(bool, func() error) error) error {
 					return errors.New("configured webhook cannot confirm a logout")
 				})
 			} else {
 				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
-					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string, authorize func(func() error) error) error {
-						return webhook.DeliverLogout(ctx, payload, endpoint, eventID, authorize)
+					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error) error {
+						return webhook.DeliverLogoutWithRequestFence(ctx, payload, endpoint, eventID, authorize)
 					})
 				}
 			}

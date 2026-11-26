@@ -2,14 +2,21 @@ package whatsmeow_service
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
@@ -151,8 +158,57 @@ func (w redirectLogoutWebhook) HistoryDestinations(endpoint string) []string {
 	return []string{endpoint}
 }
 
-func (w redirectLogoutWebhook) DeliverLogout(_ context.Context, payload []byte, _, _ string, authorize func(func() error) error) error {
-	return w.deliver(payload, authorize)
+func (w redirectLogoutWebhook) DeliverLogoutWithRequestFence(_ context.Context, payload []byte, _, _ string, authorize func(bool, func() error) error) error {
+	return w.deliver(payload, func(send func() error) error { return authorize(true, send) })
+}
+
+func TestLogoutRefreshesMetadataThatArrivesDuringTLSHandshake(t *testing.T) {
+	known := true
+	var metadataAvailable atomic.Bool
+	bodies := make(chan string, 2)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read body", http.StatusBadRequest)
+			return
+		}
+		bodies <- string(body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		metadataAvailable.Store(true)
+		return nil, nil
+	}}
+	server.StartTLS()
+	defer server.Close()
+	transport := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	defer func() { http.DefaultTransport = transport }()
+
+	repo := logoutRetryRepository{
+		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}"},
+		instance: &instance_model.Instance{Events: "CONNECTION", Webhook: server.URL},
+		metadata: func() *bool {
+			if metadataAvailable.Load() {
+				return &known
+			}
+			return nil
+		},
+		complete: func() {},
+	}
+	w := &whatsmeowService{
+		config: &config.Config{}, instanceRepository: repo,
+		webhookProducer: webhook_producer.NewWebhookProducer("", nil),
+	}
+	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 1 {
+		t.Fatalf("expected one POST, got %d", len(bodies))
+	}
+	if body := <-bodies; !strings.Contains(body, `"OnConnect":true`) {
+		t.Fatalf("POST omitted metadata from the TLS handshake: %s", body)
+	}
 }
 
 func TestLogoutKeepsPayloadAfterFirstRedirectedWrite(t *testing.T) {
@@ -307,8 +363,8 @@ func (timeoutLogoutWebhook) HistoryDestinations(local string) []string {
 	return []string{"https://global.fixture.invalid", local}
 }
 
-func (timeoutLogoutWebhook) DeliverLogout(ctx context.Context, _ []byte, _, _ string, authorize func(func() error) error) error {
-	return authorize(func() error {
+func (timeoutLogoutWebhook) DeliverLogoutWithRequestFence(ctx context.Context, _ []byte, _, _ string, authorize func(bool, func() error) error) error {
+	return authorize(true, func() error {
 		<-ctx.Done()
 		return ctx.Err()
 	})

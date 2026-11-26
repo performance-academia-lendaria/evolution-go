@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
@@ -66,7 +68,19 @@ func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, en
 }
 
 func (p *webhookProducer) DeliverLogout(ctx context.Context, payload []byte, endpoint, key string, authorize func(func() error) error) error {
-	transport := logoutHTTPTransport(ctx, http.DefaultTransport.(*http.Transport), authorize)
+	return p.DeliverLogoutWithRequestFence(ctx, payload, endpoint, key, func(_ bool, send func() error) error {
+		return authorize(send)
+	})
+}
+
+func (p *webhookProducer) DeliverLogoutWithRequestFence(ctx context.Context, payload []byte, endpoint, key string, authorize func(bool, func() error) error) error {
+	var requestReady atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { requestReady.Store(true) },
+	})
+	transport := logoutHTTPTransport(ctx, http.DefaultTransport.(*http.Transport), func(send func() error) error {
+		return authorize(requestReady.Load(), send)
+	})
 	defer transport.CloseIdleConnections()
 	return deliverConfirmedWebhook(ctx, payload, endpoint, key, transport, true)
 }
