@@ -1,6 +1,7 @@
 package whatsmeow_service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -45,7 +46,12 @@ const logoutWorkerLimit = 4
 // Leave room for an eight-second retried handoff, rollback and rescheduling.
 const logoutIntentPollTimeout = 12 * time.Second
 
-type qrLogoutMetadataChanged struct{ onConnect bool }
+type qrLogoutMetadataChanged struct{ onConnect *bool }
+
+type qrLogoutPayload struct {
+	body      []byte
+	onConnect *bool
+}
 
 func (qrLogoutMetadataChanged) Error() string { return "QR logout metadata changed before delivery" }
 
@@ -181,29 +187,41 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		defer stop()
 		return w.instanceRepository.SaveQRLogoutProgress(save, job, job.NotificationConfirmedDestinations)
 	}
+	var legacyWebhookPayload atomic.Pointer[qrLogoutPayload]
 	for _, destination := range w.logoutDestinations(instance) {
 		if confirmed[destination.key] {
 			continue
 		}
 		deliveryID := eventID
+		sharedWebhookKey := destination.webhook && !job.UseDestinationWebhookKeys
 		if destination.webhook && job.UseDestinationWebhookKeys {
 			deliveryID = fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+destination.key)))
 		}
-		sendDestination := func(attemptPayload []byte, attemptOnConnect *bool) error {
+		sendDestination := func(attempt qrLogoutPayload) error {
 			hold, cancel := context.WithTimeout(ctx, historyDeliveryTimeout+time.Second)
 			defer cancel()
 			deadline, _ := hold.Deadline()
 			send, stop := context.WithDeadline(hold, deadline.Add(-time.Second))
 			defer stop()
 			var dispatched atomic.Bool
-			return destination.send(send, attemptPayload, deliveryID, func(requestWrite bool, dispatch func() error) error {
+			return destination.send(send, attempt.body, deliveryID, func(requestWrite bool, dispatch func() error) error {
 				return w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
 					if err := checkRoute(current); err != nil {
 						return err
 					}
-					if requestWrite {
-						if !dispatched.Load() && metadata != nil && (attemptOnConnect == nil || *metadata != *attemptOnConnect) {
-							return qrLogoutMetadataChanged{onConnect: *metadata}
+					if requestWrite && !dispatched.Load() {
+						var frozen *qrLogoutPayload
+						if sharedWebhookKey {
+							frozen = legacyWebhookPayload.Load()
+						}
+						if frozen == nil && metadata != nil && (attempt.onConnect == nil || *metadata != *attempt.onConnect) {
+							return qrLogoutMetadataChanged{onConnect: metadata}
+						}
+						if sharedWebhookKey && frozen == nil && !legacyWebhookPayload.CompareAndSwap(nil, &attempt) {
+							frozen = legacyWebhookPayload.Load()
+						}
+						if frozen != nil && !bytes.Equal(frozen.body, attempt.body) {
+							return qrLogoutMetadataChanged{onConnect: frozen.onConnect}
 						}
 						// Redirects recheck the route but keep the original body and key.
 						dispatched.Store(true)
@@ -212,7 +230,13 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				})
 			})
 		}
-		err := sendDestination(payload, onConnect)
+		attempt := qrLogoutPayload{body: payload, onConnect: onConnect}
+		if sharedWebhookKey {
+			if frozen := legacyWebhookPayload.Load(); frozen != nil {
+				attempt = *frozen
+			}
+		}
+		err := sendDestination(attempt)
 		var changed qrLogoutMetadataChanged
 		if errors.As(err, &changed) {
 			// Rebuild once for the current destination. Earlier timeouts must
@@ -220,12 +244,12 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 			if progressErr != nil {
 				progressErr = saveProgress()
 			}
-			onConnect = &changed.onConnect
+			onConnect = changed.onConnect
 			payload, err = logoutPayload(instance, onConnect)
 			if err != nil {
 				return err
 			}
-			err = sendDestination(payload, onConnect)
+			err = sendDestination(qrLogoutPayload{body: payload, onConnect: onConnect})
 		}
 		if errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 			return err

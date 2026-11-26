@@ -253,10 +253,16 @@ func TestLogoutKeepsPayloadAfterFirstRedirectedWrite(t *testing.T) {
 }
 
 func TestLogoutWebhookDestinationsUseDistinctStableKeys(t *testing.T) {
+	t.Run("destination keys", func(t *testing.T) { checkLogoutWebhookKeys(t, true) })
+	t.Run("legacy shared key", func(t *testing.T) { checkLogoutWebhookKeys(t, false) })
+}
+
+func checkLogoutWebhookKeys(t *testing.T, destinationKeys bool) {
+	t.Helper()
 	known := true
 	var keys, bodies []string
 	repo := logoutRetryRepository{
-		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}", UseDestinationWebhookKeys: true},
+		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}", UseDestinationWebhookKeys: destinationKeys},
 		instance: &instance_model.Instance{Events: "CONNECTION", Webhook: "https://example.invalid/local"},
 		metadata: func() *bool {
 			if len(keys) > 0 {
@@ -281,6 +287,12 @@ func TestLogoutWebhookDestinationsUseDistinctStableKeys(t *testing.T) {
 	}
 	if _, err := w.deliverNextQRLogout(t.Context(), receiptTestOwner); err != nil {
 		t.Fatal(err)
+	}
+	if !destinationKeys {
+		if len(keys) != 2 || keys[0] != keys[1] || bodies[0] != bodies[1] {
+			t.Fatalf("legacy webhooks sent different payloads under the same key: keys=%q bodies=%q", keys, bodies)
+		}
+		return
 	}
 	repo.job.NotificationConfirmedDestinations = "{}"
 	repo.instance.Webhook = "https://example.invalid/global"
