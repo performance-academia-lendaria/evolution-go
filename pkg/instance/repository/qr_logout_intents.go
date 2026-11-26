@@ -23,7 +23,8 @@ func qrLogoutIntentTable(db *gorm.DB) (bool, error) {
 		SELECT 1 FROM pg_catalog.pg_class AS intent
 		JOIN pg_catalog.pg_class AS revocation ON revocation.relnamespace = intent.relnamespace
 		WHERE intent.oid = pg_catalog.to_regclass('qr_logout_intents') AND intent.relkind = 'r' AND intent.relpersistence = 'p'
-		AND revocation.oid = pg_catalog.to_regclass('qr_history_revocations'))`).Scan(&present).Error
+		AND revocation.oid = pg_catalog.to_regclass('qr_history_revocations')
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint WHERE conrelid = intent.oid AND contype = 'f'))`).Scan(&present).Error
 	return present, err
 }
 
@@ -123,13 +124,17 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 	if err != nil || !available {
 		return false, err
 	}
-	var skipped []uuid.UUID
+	var skippedInstances []uuid.UUID
+	var skippedIntents [][]any
 	var earlierFailure error
 	for {
 		query := db.Table(qrLogoutIntentTableName).Select(qrLogoutIntentColumns).
 			Where("client_name = ? AND retry_at <= statement_timestamp()", owner)
-		if len(skipped) != 0 {
-			query = query.Where("instance_id NOT IN ?", skipped)
+		if len(skippedInstances) != 0 {
+			query = query.Where("instance_id NOT IN ?", skippedInstances)
+		}
+		if len(skippedIntents) != 0 {
+			query = query.Where("(instance_id, auth_store_id, auth_generation, jid, credential_fingerprint) NOT IN ?", skippedIntents)
 		}
 		var candidate instance_model.QRHistoryRevocation
 		err := query.Order("retry_at, instance_id").Take(&candidate).Error
@@ -143,10 +148,18 @@ func (i *instanceRepository) PromoteQRLogoutIntent(ctx context.Context, owner st
 		if processed {
 			return true, errors.Join(earlierFailure, err)
 		}
+		if errors.Is(err, ErrQRHistoryRevocationSchema) {
+			return false, err
+		}
 		if earlierFailure == nil && !qrLogoutIntentLockUnavailable(err) {
 			earlierFailure = err
 		}
-		skipped = append(skipped, candidate.InstanceID)
+		if errors.Is(err, errQRLogoutIntentBusy) {
+			skippedInstances = append(skippedInstances, candidate.InstanceID)
+		} else {
+			skippedIntents = append(skippedIntents, []any{candidate.InstanceID, candidate.AuthStoreID,
+				candidate.AuthGeneration, candidate.JID, candidate.CredentialFingerprint})
+		}
 	}
 }
 
@@ -169,6 +182,13 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		if !locked {
 			return errQRLogoutIntentBusy
 		}
+		colocated, err := qrHistoryRevocationTable(tx)
+		if err != nil {
+			return err
+		}
+		if !colocated {
+			return ErrQRHistoryRevocationSchema
+		}
 		scope := func(db *gorm.DB) *gorm.DB {
 			return qrHistoryScope(db.Table(qrLogoutIntentTableName), &candidate).
 				Where("client_name = ?", candidate.ClientName)
@@ -189,7 +209,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 			return scope(tx).Where("retry_at > statement_timestamp()").Select("instance_id").Take(&postponed).Error
 		}
 		var intent instance_model.QRHistoryRevocation
-		err := scope(tx).Where("retry_at <= statement_timestamp()").
+		err = scope(tx).Where("retry_at <= statement_timestamp()").
 			Select(qrLogoutIntentColumns).Take(&intent).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
@@ -201,6 +221,9 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		var active instance_model.Instance
 		err = qrRevokedAssignment(tx, intent).Select("id", "connected").
 			Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&active).Error
+		if qrLogoutIntentLockUnavailable(err) {
+			return errQRLogoutIntentBusy
+		}
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
@@ -239,10 +262,7 @@ func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocatio
 	if !available {
 		return ErrQRLogoutNotificationSchema
 	}
-	var proof instance_model.QRHistoryRevocation
-	if err := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &intent).
-		Where("client_name = ?", intent.ClientName).Select("instance_id").
-		Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&proof).Error; err != nil {
+	if err := lockQRLogoutNotificationProof(tx, intent); err != nil {
 		return err
 	}
 	if err := scheduleQRLogoutNotification(tx, intent); err != nil {

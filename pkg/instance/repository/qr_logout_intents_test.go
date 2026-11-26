@@ -213,26 +213,44 @@ func TestQRLogoutIntentCapturesASilentlySuppressedSchedule(t *testing.T) {
 }
 
 func TestQRLogoutIntentSkipsAnItemThatCannotBePostponed(t *testing.T) {
+	t.Run("another instance", func(t *testing.T) { checkQRLogoutIntentSkipsAnItemThatCannotBePostponed(t, false) })
+	t.Run("another credential on the same instance", func(t *testing.T) { checkQRLogoutIntentSkipsAnItemThatCannotBePostponed(t, true) })
+}
+
+func checkQRLogoutIntentSkipsAnItemThatCannotBePostponed(t *testing.T, sameInstance bool) {
+	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
 	owner := "intent-test-" + uuid.NewString()
 	broken := insertQRLogoutIntentFixture(t, db, owner)
-	ready := insertQRLogoutIntentFixture(t, db, owner)
 	rejectQRLogoutIntentSchedule(t, db)
 	repo := NewInstanceRepository(db)
-	for _, proof := range []instance_model.QRHistoryRevocation{broken, ready} {
-		if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil || !current {
-			t.Fatalf("could not capture the intent: %v", err)
+	if current, err := repo.RecordQRHistoryRevocation(t.Context(), broken, "LoggedOut"); err != nil || !current {
+		t.Fatalf("could not capture the first intent: %v", err)
+	}
+	var ready instance_model.QRHistoryRevocation
+	if sameInstance {
+		ready = broken
+		ready.AuthGeneration = uuid.New()
+		ready.CredentialFingerprint = strings.Repeat("b", 64)
+		if err := db.Exec(`UPDATE instances SET qr_auth_generation = ?, qr_credential_fingerprint = ?, connected = true
+			WHERE id = ?`, ready.AuthGeneration, ready.CredentialFingerprint, ready.InstanceID).Error; err != nil {
+			t.Fatal(err)
 		}
+	} else {
+		ready = insertQRLogoutIntentFixture(t, db, owner)
+	}
+	if current, err := repo.RecordQRHistoryRevocation(t.Context(), ready, "LoggedOut"); err != nil || !current {
+		t.Fatalf("could not capture the second intent: %v", err)
 	}
 	if err := db.Exec("DROP TRIGGER reject_test_intent_schedule ON qr_history_revocations").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec("UPDATE qr_logout_intents SET retry_at = statement_timestamp() - interval '1 minute' WHERE instance_id = ?", broken.InstanceID).Error; err != nil {
+	if err := db.Exec("UPDATE qr_logout_intents SET retry_at = statement_timestamp() - interval '1 minute' WHERE auth_generation = ?", broken.AuthGeneration).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec(fmt.Sprintf(`CREATE FUNCTION suppress_test_intent_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
 		CREATE TRIGGER suppress_test_intent_change BEFORE UPDATE OR DELETE ON qr_logout_intents
-		FOR EACH ROW WHEN (OLD.instance_id = '%s') EXECUTE FUNCTION suppress_test_intent_change()`, broken.InstanceID)).Error; err != nil {
+		FOR EACH ROW WHEN (OLD.auth_generation = '%s') EXECUTE FUNCTION suppress_test_intent_change()`, broken.AuthGeneration)).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -244,7 +262,7 @@ func TestQRLogoutIntentSkipsAnItemThatCannotBePostponed(t *testing.T) {
 		t.Fatalf("the blocked update prevented the next intent or went unreported: %v", err)
 	}
 	notice, err := repo.ClaimQRLogoutNotification(t.Context(), owner, time.Minute)
-	if err != nil || notice == nil || notice.InstanceID != ready.InstanceID {
+	if err != nil || notice == nil || notice.InstanceID != ready.InstanceID || notice.AuthGeneration != ready.AuthGeneration {
 		t.Fatalf("the worker did not skip the intent with a failed retry write: %v", err)
 	}
 }
@@ -271,5 +289,95 @@ func TestQRLogoutIntentRejectsUnloggedStorage(t *testing.T) {
 	}
 	if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err == nil {
 		t.Fatalf("revocation acknowledged an intent in storage without crash durability: %v", err)
+	}
+}
+
+func TestQRLogoutIntentSurvivesLockedNotificationRow(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	repo := NewInstanceRepository(db)
+	proof.NotifyLogout = false
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	block := db.Begin()
+	defer block.Rollback()
+	if err := block.Exec("SELECT instance_id FROM qr_history_revocations WHERE instance_id = ? FOR UPDATE", proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	proof.NotifyLogout = true
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil || !current {
+		t.Fatalf("a lock on the delivery row prevented saving the offline intent: %v", err)
+	}
+	var saved int64
+	if err := qrHistoryScope(db.Table(qrLogoutIntentTableName), &proof).Count(&saved).Error; err != nil || saved != 1 {
+		t.Fatalf("the callback did not durably capture the intent while scheduling was locked: %v", err)
+	}
+}
+
+func TestQRLogoutIntentSurvivesSchedulingStatementTimeout(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION stall_test_schedule() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$;
+		CREATE TRIGGER stall_test_schedule BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION stall_test_schedule()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER stall_test_schedule ON qr_history_revocations; DROP FUNCTION stall_test_schedule()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	repo := NewInstanceRepository(db)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil || !current {
+		t.Fatalf("the scheduling statement exhausted the whole transaction: %v", err)
+	}
+	var saved int64
+	if err := qrHistoryScope(db.Table(qrLogoutIntentTableName), &proof).Count(&saved).Error; err != nil || saved != 1 {
+		t.Fatalf("the canceled statement lost the durable intent: %v", err)
+	}
+}
+
+func TestQRLogoutIntentPreservesStateIfInstanceSchemaIsMissing(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Connection(func(conn *gorm.DB) error {
+		other := "unrelated_" + uuid.NewString()[:8]
+		if err := conn.Exec("CREATE SCHEMA " + other + "; CREATE TABLE " + other + ".instances (LIKE public.instances INCLUDING ALL)").Error; err != nil {
+			return err
+		}
+		defer conn.Exec("DROP SCHEMA " + other + " CASCADE")
+		if err := conn.Exec("SET search_path TO public, " + other).Error; err != nil {
+			return err
+		}
+		defer conn.Exec("RESET search_path")
+		if err := conn.Exec("ALTER TABLE public.instances RENAME TO fixture_instances").Error; err != nil {
+			return err
+		}
+		defer conn.Exec("ALTER TABLE public.fixture_instances RENAME TO instances")
+		relay := NewInstanceRepository(conn)
+		if promoted, err := relay.PromoteQRLogoutIntent(t.Context(), proof.ClientName); promoted || !errors.Is(err, ErrQRHistoryRevocationSchema) {
+			t.Errorf("the relay used instances from another schema: %v", err)
+		}
+		var saved int64
+		if err := qrHistoryScope(conn.Table(qrLogoutIntentTableName), &proof).Count(&saved).Error; err != nil || saved != 1 {
+			t.Errorf("the relay discarded the existing intent without its assignment schema: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

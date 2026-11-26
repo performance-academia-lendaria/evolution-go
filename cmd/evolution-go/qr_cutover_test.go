@@ -220,11 +220,9 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			restore: "ALTER TABLE qr_history_revocations RENAME COLUMN fixture_retry_at TO retry_at",
 		},
 		{
-			name: "base cleanup key",
-			hide: "ALTER TABLE qr_history_revocations DROP CONSTRAINT qr_history_revocations_pkey CASCADE",
-			restore: `ALTER TABLE qr_history_revocations ADD PRIMARY KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint);
-				ALTER TABLE qr_logout_intents ADD FOREIGN KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)
-				REFERENCES qr_history_revocations (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)`,
+			name:    "base cleanup key",
+			hide:    "ALTER TABLE qr_history_revocations DROP CONSTRAINT qr_history_revocations_pkey",
+			restore: "ALTER TABLE qr_history_revocations ADD PRIMARY KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)",
 		},
 		{
 			name:    "base cleanup default",

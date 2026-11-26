@@ -125,20 +125,13 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			// The savepoint still lets cleanup commit if the notification
 			// schema is not ready or scheduling an existing row fails.
 			notificationErr = tx.Transaction(func(schedule *gorm.DB) error {
-				available, err := qrLogoutSchemaPresent(schedule)
-				if err != nil {
-					return err
-				}
-				if !available {
-					return ErrQRLogoutNotificationSchema
-				}
-				return insertQRLogoutNotification(schedule, job)
+				return tryScheduleQRLogoutNotification(schedule, job)
 			})
 			if notificationErr == nil {
 				return nil
 			}
 		}
-		if err := tx.Omit("OnConnect", "NotificationDueAt").Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error; err != nil {
+		if err := retainQRHistoryRevocation(tx, job); err != nil {
 			return err
 		}
 		if notificationErr != nil {
@@ -157,6 +150,30 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		return false, err
 	}
 	return updated, notificationErr
+}
+
+func retainQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	var retained bool
+	check := func() error {
+		row := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).Select("1")
+		return tx.Raw("SELECT EXISTS (?)", row).Scan(&retained).Error
+	}
+	if err := check(); err != nil || retained {
+		// The proof can already exist even when a notification worker is
+		// holding its row lock. A plain read avoids waiting on that queue.
+		return err
+	}
+	if err := tx.Omit("OnConnect", "NotificationDueAt").
+		Clauses(clause.OnConflict{DoNothing: true}).Create(&proof).Error; err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if !retained {
+		return errors.New("QR history revocation was not retained")
+	}
+	return nil
 }
 
 func markQRHistoryRevocationOffline(tx *gorm.DB, job instance_model.QRHistoryRevocation, reason string) (bool, error) {

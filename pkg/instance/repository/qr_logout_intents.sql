@@ -13,6 +13,13 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'QR logout intents in % must use a permanent logged table', target_schema;
     END IF;
+    IF EXISTS (
+        SELECT FROM pg_catalog.pg_constraint
+        WHERE conrelid = to_regclass(format('%I.qr_logout_intents', target_schema))
+          AND contype = 'f'
+    ) THEN
+        RAISE EXCEPTION 'QR logout intents in % must be independent of delivery row locks', target_schema;
+    END IF;
     PERFORM set_config('search_path', quote_ident(target_schema), true);
 
     CREATE TABLE IF NOT EXISTS qr_logout_intents (
@@ -25,9 +32,7 @@ BEGIN
         on_connect boolean,
         created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
         retry_at timestamptz NOT NULL DEFAULT statement_timestamp(),
-        PRIMARY KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint),
-        FOREIGN KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)
-            REFERENCES qr_history_revocations (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)
+        PRIMARY KEY (instance_id, auth_store_id, auth_generation, jid, credential_fingerprint)
     );
     CREATE INDEX IF NOT EXISTS idx_qr_logout_intents_pending
         ON qr_logout_intents (client_name, retry_at, instance_id);

@@ -3,6 +3,7 @@ package instance_repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -35,7 +36,54 @@ func qrRevokedAssignment(tx *gorm.DB, proof instance_model.QRHistoryRevocation) 
 			proof.AuthStoreID, proof.AuthGeneration, proof.CredentialFingerprint)
 }
 
+func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	budget := 500 * time.Millisecond
+	if deadline, ok := tx.Statement.Context.Deadline(); ok {
+		// Leave time for the fallback and commit after the scheduling statements.
+		budget = min(budget, time.Until(deadline)/12)
+	}
+	if budget < time.Millisecond {
+		return context.DeadlineExceeded
+	}
+	var previous struct {
+		Value        string
+		Milliseconds int64
+	}
+	if err := tx.Raw(`SELECT current_setting('statement_timeout') AS value, setting::bigint AS milliseconds
+		FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'`).Scan(&previous).Error; err != nil {
+		return err
+	}
+	if previous.Milliseconds > 0 {
+		budget = min(budget, time.Duration(previous.Milliseconds)*time.Millisecond)
+	}
+	if err := tx.Exec("SELECT set_config('statement_timeout', ?, true)", fmt.Sprintf("%dms", budget.Milliseconds())).Error; err != nil {
+		return err
+	}
+	// Use the server timeout so a canceled scheduling statement can roll
+	// back to the savepoint without canceling the transaction's context.
+	available, err := qrLogoutSchemaPresent(tx)
+	if err != nil {
+		return err
+	}
+	if !available {
+		return ErrQRLogoutNotificationSchema
+	}
+	if err := insertQRLogoutNotification(tx, proof); err != nil {
+		return err
+	}
+	return tx.Exec("SELECT set_config('statement_timeout', ?, true)", previous.Value).Error
+}
+
+func lockQRLogoutNotificationProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	var saved instance_model.QRHistoryRevocation
+	return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
+		Select("instance_id").Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&saved).Error
+}
+
 func insertQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	if err := lockQRLogoutNotificationProof(tx, proof); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 	if err := tx.Raw(`SELECT CASE WHEN EXISTS (?) THEN statement_timestamp() END`, current).
 		Row().Scan(&proof.NotificationDueAt); err != nil {
