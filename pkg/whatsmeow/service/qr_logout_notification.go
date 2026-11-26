@@ -261,7 +261,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 						return qrLogoutPayloadChanged{pinnedBody: *pinned}
 					}
 				}
-				// Revalidate the route after the snapshot transaction has committed.
+				// Finalization fixes the body for this key. Later fences revalidate the route.
 				if destination.webhook {
 					write := func(current *instance_model.Instance) error {
 						if err := checkRoute(current); err != nil {

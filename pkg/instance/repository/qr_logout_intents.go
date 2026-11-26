@@ -90,7 +90,7 @@ func tryRecordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocati
 		remaining := time.Until(deadline)
 		// Leave the former proof budget available. Short callers get only
 		// a quick staging attempt before writing the proof.
-		limit = min(limit, max(remaining-qrLogoutProofWriteReserve-2*qrLogoutRevocationCommitReserve, remaining/25))
+		limit = min(limit, max(remaining-qrLogoutProofWriteReserve-2*qrLogoutRevocationCommitReserve, remaining/50))
 	}
 	// Leave room for timeout restoration, savepoint rollback and commit.
 	err := withQRLogoutSavepoint(tx, limit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
