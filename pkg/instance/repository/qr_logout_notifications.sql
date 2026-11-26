@@ -10,3 +10,8 @@ ALTER TABLE qr_history_revocations
 CREATE INDEX IF NOT EXISTS idx_qr_logout_notifications_pending
     ON qr_history_revocations (client_name, notification_due_at, instance_id)
     WHERE notification_due_at IS NOT NULL AND notification_completed_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_qr_logout_notifications_proof_pending
+    ON qr_history_revocations (client_name, confirmed_at, instance_id)
+    WHERE notification_due_at IS NULL AND notification_completed_at IS NULL
+        AND jsonb_exists(notification_confirmed_destinations, 'pending_proof_notice');

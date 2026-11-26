@@ -108,6 +108,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	// status of a replacement connection.
 	var updated bool
 	var pending bool
+	var proofNotice bool
 	var notificationFields bool
 	var existing bool
 	var notificationErr error
@@ -146,7 +147,8 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 					notificationErr = errors.Join(notificationErr, err)
 				}
 			}
-			return insertQRHistoryRevocation(tx, job, notificationFields, false)
+			proofNotice = notificationFields && notificationErr != nil
+			return insertQRHistoryRevocation(tx, job, notificationFields, false, proofNotice)
 		}
 		if notificationFields && notificationErr != nil {
 			// Try to make the notice durable with the offline change while the
@@ -181,7 +183,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	err = i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
 		return tryScheduleQRLogoutNotification(tx, job, true)
 	})
-	if err == nil {
+	if err == nil || proofNotice {
 		return updated, nil
 	}
 	return updated, errors.Join(err, notificationErr)
@@ -195,7 +197,7 @@ func qrHistoryRevocationExists(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 	return retained, err
 }
 
-func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevocation, notificationFields, schedule bool) error {
+func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevocation, notificationFields, schedule, pendingNotice bool) error {
 	values := map[string]any{
 		"instance_id": proof.InstanceID, "auth_store_id": proof.AuthStoreID, "auth_generation": proof.AuthGeneration,
 		"jid": proof.JID, "credential_fingerprint": proof.CredentialFingerprint, "client_name": proof.ClientName,
@@ -222,12 +224,23 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		values["on_connect"] = proof.OnConnect
 		values["notification_due_at"] = gorm.Expr("CASE WHEN EXISTS (?) THEN statement_timestamp() END", assignment)
 	}
+	if pendingNotice {
+		values["on_connect"] = proof.OnConnect
+		values["notification_confirmed_destinations"] = gorm.Expr("jsonb_build_object(?::text, true, ?::text, true)",
+			qrLogoutPendingProofNoticeKey, qrLogoutIntentMetadataKey)
+	}
 	insert := tx.Table("qr_history_revocations").Clauses(clause.OnConflict{DoNothing: true}).Create(values)
 	if insert.Error != nil {
 		return insert.Error
 	}
 	if schedule {
 		return verifyQRLogoutNotification(tx, proof)
+	}
+	if pendingNotice {
+		var retained instance_model.QRHistoryRevocation
+		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
+			Where("jsonb_exists(notification_confirmed_destinations, ?)", qrLogoutPendingProofNoticeKey).
+			Select("instance_id").Take(&retained).Error
 	}
 	retained, err := qrHistoryRevocationExists(tx, proof)
 	if err != nil {

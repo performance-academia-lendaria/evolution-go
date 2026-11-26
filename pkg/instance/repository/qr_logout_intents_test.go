@@ -105,7 +105,7 @@ func rejectQRLogoutIntentSchedule(t *testing.T, db *gorm.DB) {
 	})
 }
 
-func TestQRLogoutIntentRequiresDurableFallback(t *testing.T) {
+func TestQRLogoutIntentFallsBackToAProofNoticeWhenBothWritesAreSuppressed(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
 	rejectQRLogoutIntentSchedule(t, db)
@@ -120,8 +120,8 @@ func TestQRLogoutIntentRequiresDurableFallback(t *testing.T) {
 		}
 	})
 	repo := NewInstanceRepository(db)
-	if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err == nil {
-		t.Fatalf("revocation acknowledged an intent that PostgreSQL suppressed: %v", err)
+	if current, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !current || err != nil {
+		t.Fatalf("revocation did not fall back to a notice on its proof: %v", err)
 	}
 	current, err := repo.GetInstanceByID(proof.InstanceID.String())
 	if err != nil || current.Connected {
@@ -130,6 +130,10 @@ func TestQRLogoutIntentRequiresDurableFallback(t *testing.T) {
 	var proofCount int64
 	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&proofCount).Error; err != nil || proofCount != 1 {
 		t.Fatalf("failed intent capture rolled back the revocation proof: %v", err)
+	}
+	notice, err := NewInstanceRepository(db).ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("a new worker could not recover the fallback notice: %v", err)
 	}
 }
 
@@ -1443,6 +1447,7 @@ func TestQRLogoutIntentDirectRetryWaitsForTransientProofLock(t *testing.T) {
 func TestQRLogoutIntentDirectRetryReadsIntentCommittedAfterProof(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	proof.OnConnect = nil
 	if err := db.Exec(`CREATE FUNCTION reject_test_combined_logout_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION 'fixture rejects the combined insert'; END $$;
 		CREATE TRIGGER reject_test_combined_logout_insert BEFORE INSERT ON qr_history_revocations
@@ -1563,6 +1568,10 @@ func TestQRLogoutIntentVeryShortDeadlineLeavesTheProofTimeToCommit(t *testing.T)
 	var retained int64
 	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&retained).Error; err != nil || retained != 1 {
 		t.Fatalf("the database did not retain the proof: %v", err)
+	}
+	notice, err := NewInstanceRepository(db).ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
+		t.Fatalf("the committed proof did not leave a recoverable notice: %v", err)
 	}
 }
 

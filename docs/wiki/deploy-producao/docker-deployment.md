@@ -462,7 +462,8 @@ WHERE client_name = :'client_name';
 SELECT count(*) AS pending_notifications
 FROM qr_history_revocations
 WHERE client_name = :'client_name'
-  AND notification_due_at IS NOT NULL
+  AND (notification_due_at IS NOT NULL
+       OR jsonb_exists(notification_confirmed_destinations, 'pending_proof_notice'))
   AND notification_completed_at IS NULL;
 ```
 
