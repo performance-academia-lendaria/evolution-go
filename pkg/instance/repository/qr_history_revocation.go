@@ -133,7 +133,9 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			return err
 		}
 		if notificationErr != nil {
-			intentErr := withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutWriteBudgetDivisor, func(intent *gorm.DB) error {
+			// The fallback issues three statements. Leave room for timeout restoration,
+			// savepoint rollback if needed, and the outer revocation commit.
+			intentErr := withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutFallbackBudgetDivisor, qrLogoutFallbackCommitReserve, func(intent *gorm.DB) error {
 				return recordQRLogoutIntent(intent, job)
 			})
 			if intentErr == nil {

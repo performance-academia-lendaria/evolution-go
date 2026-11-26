@@ -591,6 +591,45 @@ func TestQRLogoutIntentPreservesRevocationWhenFallbackStalls(t *testing.T) {
 	}
 }
 
+func TestQRLogoutIntentReservesTimeToCommitTheRevocation(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	if err := db.Exec(`CREATE FUNCTION delay_test_revocation_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(0.47); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_revocation_proof BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NULL) EXECUTE FUNCTION delay_test_revocation_proof()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER delay_test_revocation_proof ON qr_history_revocations; DROP FUNCTION delay_test_revocation_proof()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	// The proof can still commit. Another savepoint would spend the remaining time on the connection.
+	savepoints := 0
+	if err := db.Callback().Raw().Before("gorm:raw").Register("test:delay_second_savepoint", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SAVEPOINT ") {
+			savepoints++
+			if savepoints == 2 {
+				<-tx.Statement.Context.Done()
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 620*time.Millisecond)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if current, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err == nil || ctx.Err() != nil {
+		t.Fatalf("the fallback used the time reserved to commit the revocation: %v", err)
+	}
+	var saved int64
+	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&saved).Error; err != nil || saved != 1 {
+		t.Fatalf("the proof was not committed: %v", err)
+	}
+}
+
 func TestQRLogoutIntentRevisitsOlderWorkWhileNewWorkArrives(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	owner := "intent-test-" + uuid.NewString()

@@ -187,12 +187,11 @@ func TestLogoutSavesAcceptedDestinationsBeforeRetryingMetadata(t *testing.T) {
 			}
 			return &known
 		},
-		save: func(progress string) error {
+		save: func(string) error {
 			saves++
 			if saves == 1 {
 				return errors.New("temporary progress write failure")
 			}
-			job.NotificationConfirmedDestinations = progress
 			return nil
 		},
 		complete: func() {},
@@ -208,11 +207,10 @@ func TestLogoutSavesAcceptedDestinationsBeforeRetryingMetadata(t *testing.T) {
 			return nil
 		}},
 	}
-	if err := worker.deliverQRLogout(t.Context(), job); !errors.Is(err, errQRLogoutMetadataChanged) || first != 1 || second != 0 || saves != 2 {
-		t.Fatalf("accepted delivery was not persisted before retry: first=%d second=%d saves=%d err=%v", first, second, saves, err)
-	}
-	if err := worker.deliverQRLogout(t.Context(), job); err != nil || first != 1 || second != 1 {
-		t.Fatalf("retry did not resume with the remaining destination: first=%d second=%d err=%v", first, second, err)
+	repo.job = job
+	worker.instanceRepository = repo
+	if claimed, err := worker.deliverNextQRLogout(t.Context(), "test-host"); !claimed || err != nil || first != 1 || second != 1 || saves != 3 {
+		t.Fatalf("the same claim did not resume with the remaining destination: first=%d second=%d saves=%d err=%v", first, second, saves, err)
 	}
 }
 

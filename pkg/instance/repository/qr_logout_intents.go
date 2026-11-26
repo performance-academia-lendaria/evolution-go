@@ -227,7 +227,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 				Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Take(&row).Error
 		}
 		postpone := func() error {
-			return withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, func(retry *gorm.DB) error {
+			return withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutShortBudgetDivisor, 0, func(retry *gorm.DB) error {
 				if err := lockIntent(retry); err != nil {
 					return err
 				}
@@ -261,7 +261,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		if hasAssignment && active.Connected {
 			return postpone()
 		}
-		scheduleErr = withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, qrLogoutWriteBudgetDivisor, func(schedule *gorm.DB) error {
+		scheduleErr = withQRLogoutSavepoint(tx, qrLogoutRelayStatementLimit, qrLogoutWriteBudgetDivisor, 0, func(schedule *gorm.DB) error {
 			if hasAssignment {
 				if err := handoffQRLogoutIntent(schedule, intent); err != nil {
 					return err

@@ -113,6 +113,10 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 	work, cancel := context.WithTimeout(ctx, logoutWorkTimeout)
 	defer cancel()
 	err = w.deliverQRLogout(work, job)
+	if errors.Is(err, errQRLogoutMetadataChanged) {
+		// The first known value is stable. Rebuild once within the same claim.
+		err = w.deliverQRLogout(work, job)
+	}
 	if !errors.Is(err, instance_repository.ErrQRLogoutAssignmentChanged) {
 		return true, err
 	}
@@ -171,9 +175,10 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		if err != nil {
 			return err
 		}
+		job.NotificationConfirmedDestinations = string(progress)
 		save, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 		defer stop()
-		return w.instanceRepository.SaveQRLogoutProgress(save, job, string(progress))
+		return w.instanceRepository.SaveQRLogoutProgress(save, job, job.NotificationConfirmedDestinations)
 	}
 	for _, destination := range w.logoutDestinations(instance) {
 		if confirmed[destination.key] {
