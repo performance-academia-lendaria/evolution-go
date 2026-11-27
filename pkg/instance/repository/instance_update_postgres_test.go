@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -113,7 +114,9 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if err != nil || current.Webhook != winner || current.Jid != jid || current.Proxy != "synthetic-proxy" {
 		t.Fatal("a stale pairing callback must preserve the claimed webhook")
 	}
-	if _, _, err := repository.Delete(context.Background(), current); err != nil {
+	if _, _, err := repository.Delete(context.Background(), current, func(context.Context, string) (string, error) {
+		return strings.Repeat("c", 64), nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := repository.Create(*current); !errors.Is(err, ErrQRInstanceRetired) {

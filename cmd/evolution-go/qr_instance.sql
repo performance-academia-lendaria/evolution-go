@@ -37,6 +37,7 @@ BEGIN
 
     ALTER TABLE qr_instance_commands
         ADD COLUMN IF NOT EXISTS unlink_jid text,
+        ADD COLUMN IF NOT EXISTS unlink_credential_fingerprint text,
         ADD COLUMN IF NOT EXISTS unlink_proxy text,
         ADD COLUMN IF NOT EXISTS unlink_due_at timestamptz,
         ADD COLUMN IF NOT EXISTS unlink_completed_at timestamptz;

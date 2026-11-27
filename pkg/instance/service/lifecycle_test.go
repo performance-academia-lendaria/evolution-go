@@ -25,7 +25,7 @@ type lifecycleRepository struct {
 func (*lifecycleRepository) GetInstanceByID(id string) (*instance_model.Instance, error) {
 	return &instance_model.Instance{Id: id}, nil
 }
-func (*lifecycleRepository) Delete(context.Context, *instance_model.Instance) (string, *instance_model.Instance, error) {
+func (*lifecycleRepository) Delete(context.Context, *instance_model.Instance, instance_repository.QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
 	return instance_repository.QRDeleted, nil, nil
 }
 

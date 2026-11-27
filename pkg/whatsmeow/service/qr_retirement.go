@@ -380,7 +380,7 @@ func (run *clientRun) stopPairingWrites() {
 	run.pairingWrite.Unlock()
 }
 
-func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid string) error {
+func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid, credentialFingerprint string) error {
 	run.pairingWrite.Lock()
 	defer run.pairingWrite.Unlock()
 	saved := run.pairedJID.Load()
@@ -394,7 +394,7 @@ func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid string) er
 	if !established && run.pairingWriteJID != jid {
 		return nil
 	}
-	err := w.instanceRepository.UpdateLoggedOut(id, jid, "")
+	err := w.instanceRepository.UpdateLoggedOut(id, jid, "", credentialFingerprint)
 	if errors.Is(err, gorm.ErrRecordNotFound) && !established && pending == nil {
 		return nil
 	}

@@ -55,7 +55,7 @@ type InstanceRepository interface {
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
-	UpdateLoggedOut(id, jid, reason string) error
+	UpdateLoggedOut(id, jid, reason, credentialFingerprint string) error
 	UpdateConnectionSettings(context.Context, *instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
@@ -76,7 +76,7 @@ type InstanceRepository interface {
 	UpdateJid(userId string, jid string) error
 	GetInstancesToRestore(clientName string) ([]*instance_model.Instance, error)
 	GetAll(clientName string) ([]*instance_model.Instance, error)
-	Delete(ctx context.Context, instance *instance_model.Instance) (string, *instance_model.Instance, error)
+	Delete(ctx context.Context, instance *instance_model.Instance, lookup QRUnlinkCredentialLookup) (string, *instance_model.Instance, error)
 	GetAdvancedSettings(instanceId string) (*instance_model.AdvancedSettings, error)
 	UpdateAdvancedSettings(instanceId string, settings *instance_model.AdvancedSettings) error
 }
@@ -204,7 +204,7 @@ func (i *instanceRepository) UpdateDisconnected(id string, clearEvents bool) err
 	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
 }
 
-func (i *instanceRepository) UpdateLoggedOut(id, jid, reason string) error {
+func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerprint string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
@@ -227,7 +227,7 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason string) error {
 			if err := lockQRDevice(tx, jid); err != nil {
 				return err
 			}
-			if err := acknowledgeQRDeviceUnlinks(tx, instance.ClientName, jid); err != nil {
+			if err := acknowledgeQRDeviceUnlinks(tx, instance.ClientName, jid, credentialFingerprint); err != nil {
 				return err
 			}
 		}
@@ -349,7 +349,7 @@ func (i *instanceRepository) GetAll(clientName string) ([]*instance_model.Instan
 	return instances, nil
 }
 
-func (i *instanceRepository) Delete(ctx context.Context, instance *instance_model.Instance) (string, *instance_model.Instance, error) {
+func (i *instanceRepository) Delete(ctx context.Context, instance *instance_model.Instance, lookup QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
 	// Use a separate deterministic command ID for the legacy endpoint. A
 	// durable tombstone prevents an old runtime from writing into a reused ID.
 	commandID := LegacyQRDeleteOperationID(instance.Id)
@@ -357,7 +357,7 @@ func (i *instanceRepository) Delete(ctx context.Context, instance *instance_mode
 	digest := hex.EncodeToString(sum[:])
 	command := QRDelete{
 		InstanceID: instance.Id, OperationID: commandID, ClientName: instance.ClientName,
-		Agent: instance.Name, Fingerprint: digest, Force: true,
+		Agent: instance.Name, Fingerprint: digest, Force: true, LookupUnlinkCredential: lookup,
 	}
 	return i.DeleteQR(ctx, command, nil)
 }

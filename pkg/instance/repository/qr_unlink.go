@@ -16,7 +16,7 @@ func (i *instanceRepository) ClaimQRUnlink(ctx context.Context, owner string, no
 	var job instance_model.QRCommand
 	err := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where("client_name = ? AND unlink_due_at <= ?", owner, now).
+			Where("client_name = ? AND unlink_due_at <= ? AND unlink_credential_fingerprint IS NOT NULL", owner, now).
 			Order("unlink_due_at, instance_id").Take(&job).Error; err != nil {
 			return err
 		}
@@ -40,7 +40,7 @@ func qrUnlinkPending(db *gorm.DB, job *instance_model.QRCommand) *gorm.DB {
 }
 
 func (i *instanceRepository) AcknowledgeQRUnlink(ctx context.Context, job *instance_model.QRCommand) error {
-	if job.UnlinkJID == nil {
+	if job.UnlinkJID == nil || job.UnlinkCredentialFingerprint == nil {
 		return gorm.ErrRecordNotFound
 	}
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
@@ -49,25 +49,26 @@ func (i *instanceRepository) AcknowledgeQRUnlink(ctx context.Context, job *insta
 			return err
 		}
 		var pending instance_model.QRCommand
-		if err := qrUnlinkPending(tx, job).Where("unlink_jid = ?", *job.UnlinkJID).Take(&pending).Error; err != nil {
+		if err := qrUnlinkPending(tx, job).Where("unlink_jid = ? AND unlink_credential_fingerprint = ?",
+			*job.UnlinkJID, *job.UnlinkCredentialFingerprint).Take(&pending).Error; err != nil {
 			return err
 		}
 		// The same host can have more than one pending receipt for the
 		// same saved companion. Persist the shared proof before erasing it.
-		return acknowledgeQRDeviceUnlinks(tx, job.ClientName, *job.UnlinkJID)
+		return acknowledgeQRDeviceUnlinks(tx, job.ClientName, *job.UnlinkJID, *job.UnlinkCredentialFingerprint)
 	})
 }
 
-func acknowledgeQRDeviceUnlinks(tx *gorm.DB, owner, jid string) error {
+func acknowledgeQRDeviceUnlinks(tx *gorm.DB, owner, jid, credentialFingerprint string) error {
 	return tx.Model(&instance_model.QRCommand{}).
-		Where("client_name = ? AND unlink_jid = ? AND unlink_due_at IS NOT NULL", owner, jid).
+		Where("client_name = ? AND unlink_jid = ? AND unlink_credential_fingerprint = ? AND unlink_due_at IS NOT NULL", owner, jid, credentialFingerprint).
 		Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)")).Error
 }
 
 func (i *instanceRepository) CompleteQRUnlink(ctx context.Context, job *instance_model.QRCommand) error {
 	return qrUnlinkPending(i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx), job).
-		Where("unlink_completed_at IS NOT NULL").
-		Updates(map[string]any{"unlink_due_at": nil, "unlink_jid": nil, "unlink_proxy": nil}).Error
+		Where("unlink_completed_at IS NOT NULL AND unlink_credential_fingerprint = ?", job.UnlinkCredentialFingerprint).
+		Updates(map[string]any{"unlink_due_at": nil, "unlink_jid": nil, "unlink_proxy": nil, "unlink_credential_fingerprint": nil}).Error
 }
 
 func (i *instanceRepository) IsQRDeviceAssigned(ctx context.Context, jid string) (bool, error) {

@@ -39,15 +39,19 @@ func (e *UncertainQRDelete) Error() string { return e.Err.Error() }
 func (e *UncertainQRDelete) Unwrap() error { return e.Err }
 
 type QRDelete struct {
-	InstanceID  string
-	OperationID string
-	ClientName  string
-	Agent       string
-	Fingerprint string
-	Force       bool
-	Cancel      bool
-	AbsentOnly  bool
+	InstanceID             string
+	OperationID            string
+	ClientName             string
+	Agent                  string
+	Fingerprint            string
+	Force                  bool
+	Cancel                 bool
+	AbsentOnly             bool
+	LookupUnlinkCredential QRUnlinkCredentialLookup
 }
+
+// QRUnlinkCredentialLookup reads the saved credential while its instance and JID are locked.
+type QRUnlinkCredentialLookup func(context.Context, string) (string, error)
 
 var qrDBLogger = gorm_logger.New(log.New(os.Stderr, "", log.LstdFlags), gorm_logger.Config{
 	LogLevel: gorm_logger.Error, IgnoreRecordNotFoundError: true, ParameterizedQueries: true,
@@ -264,6 +268,7 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 	var outcome string
 	var removed *instance_model.Instance
 	var unlinkJID string
+	var unlinkCredential string
 	var committing bool
 	err := i.withQRInstance(ctx, command.InstanceID, func(tx *gorm.DB) error {
 		receipt, err := qrReceipt(tx, command.InstanceID, "delete", command.OperationID)
@@ -315,6 +320,16 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 					if err := lockQRDevice(tx, unlinkJID); err != nil {
 						return err
 					}
+					if command.LookupUnlinkCredential == nil {
+						return ErrQRPairingCredentialUncertain
+					}
+					unlinkCredential, err = command.LookupUnlinkCredential(ctx, unlinkJID)
+					if err != nil {
+						return err
+					}
+					if unlinkCredential == "" {
+						return ErrQRPairingCredentialUncertain
+					}
 				}
 				if err := deleteInstance(tx, command.InstanceID); err != nil {
 					return err
@@ -346,6 +361,7 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 		if command.Force && removed != nil && unlinkJID != "" {
 			now := time.Now().UTC()
 			receipt.UnlinkJID = &unlinkJID
+			receipt.UnlinkCredentialFingerprint = &unlinkCredential
 			if removed.Proxy != "" && removed.Proxy != "null" {
 				receipt.UnlinkProxy = &removed.Proxy
 			}

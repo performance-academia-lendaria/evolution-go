@@ -1077,7 +1077,7 @@ type confirmedLogoutTestRepository struct {
 	err   error
 }
 
-func (r *confirmedLogoutTestRepository) UpdateLoggedOut(string, string, string) error {
+func (r *confirmedLogoutTestRepository) UpdateLoggedOut(string, string, string, string) error {
 	r.calls++
 	return r.err
 }
@@ -1088,11 +1088,11 @@ func TestFailedFirstPairingRollbackDoesNotRequireInstanceDatabase(t *testing.T) 
 	w := &whatsmeowService{instanceRepository: repo}
 	run := &clientRun{}
 	const jid = "15551234567:42@s.whatsapp.net"
-	if err := w.recordClientLogout(run, "fixture", jid); err != nil || repo.calls != 0 {
+	if err := w.recordClientLogout(run, "fixture", jid, ""); err != nil || repo.calls != 0 {
 		t.Fatalf("first pairing rollback unexpectedly needed the instance database: %v", err)
 	}
 	run.pairingWriteJID = jid
-	if err := w.recordClientLogout(run, "fixture", jid); !errors.Is(err, dbUnavailable) || repo.calls != 1 {
+	if err := w.recordClientLogout(run, "fixture", jid, ""); !errors.Is(err, dbUnavailable) || repo.calls != 1 {
 		t.Fatalf("ambiguous pairing write did not preserve credentials: %v", err)
 	}
 }

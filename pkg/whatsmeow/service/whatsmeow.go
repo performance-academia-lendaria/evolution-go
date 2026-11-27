@@ -71,6 +71,7 @@ type WhatsmeowService interface {
 	LogoutClient(context.Context, string, *whatsmeow.Client) error
 	ClearInstanceCache(instanceId string, token string) error
 	RemoveQRInstance(context.Context, string, bool, func(func() bool) (string, *instance_model.Instance, error)) error
+	QRUnlinkCredentialFingerprint(context.Context, string) (string, error)
 	CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte)
 	SendToGlobalQueues(event string, jsonData []byte, userId string)
 	ForceUpdateJid(instanceId string, number string) error
@@ -709,7 +710,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		containerGuard := confirmedLogoutStore{
 			DeviceContainer: container,
 			beforeDelete: func(_ context.Context, device *store.Device) error {
-				return w.recordClientLogout(run, id, device.GetJID().String())
+				return w.recordClientLogout(run, id, device.GetJID().String(), qrauth.Fingerprint(device))
 			},
 		}
 		if receiptIdentity != nil || recoveredProof != nil {

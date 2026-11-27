@@ -112,7 +112,23 @@ func (w *whatsmeowService) effectiveProxy(proxy ProxyConfig) ProxyConfig {
 	return proxy
 }
 
+func (w *whatsmeowService) QRUnlinkCredentialFingerprint(ctx context.Context, savedJID string) (string, error) {
+	jid, ok := utils.ParseJID(savedJID)
+	if !ok || jid.Device == 0 {
+		return "", qrauth.ErrPairingProof
+	}
+	container, err := w.openDeviceStore(ctx)
+	if err != nil {
+		return "", err
+	}
+	device, err := container.GetDevice(ctx, jid)
+	return qrauth.Fingerprint(device), err
+}
+
 func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance_model.QRCommand) error {
+	if job.UnlinkJID == nil || job.UnlinkCredentialFingerprint == nil || *job.UnlinkCredentialFingerprint == "" {
+		return qrauth.ErrPairingProof
+	}
 	jid, ok := utils.ParseJID(*job.UnlinkJID)
 	if !ok || jid.Device == 0 {
 		return errors.New("invalid saved companion device")
@@ -125,15 +141,26 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	if err != nil {
 		return err
 	}
-	device, err := container.GetDevice(ctx, jid)
-	if err != nil {
-		return err
+	loadCredential := func() (*store.Device, error) {
+		device, err := container.GetDevice(ctx, jid)
+		if err == nil && device != nil && qrauth.Fingerprint(device) != *job.UnlinkCredentialFingerprint {
+			return nil, qrauth.ErrPairingProof
+		}
+		return device, err
 	}
-	if job.UnlinkCompletedAt != nil {
-		if device == nil {
-			return nil
+	eraseCredential := func() error {
+		device, err := loadCredential()
+		if err != nil || device == nil {
+			return err
 		}
 		return container.DeleteDevice(ctx, device)
+	}
+	if job.UnlinkCompletedAt != nil {
+		return eraseCredential()
+	}
+	device, err := loadCredential()
+	if err != nil {
+		return err
 	}
 	if device == nil {
 		// A lookup on a different auth store can also return no credentials.
@@ -148,11 +175,7 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		if err := acknowledge(ctx); err != nil {
 			return err
 		}
-		saved, err := container.GetDevice(ctx, jid)
-		if err != nil || saved == nil {
-			return err
-		}
-		return container.DeleteDevice(ctx, saved)
+		return eraseCredential()
 	}
 	// This dedicated client also emits LoggedOut for locks and bans. Leave
 	// its durable credentials alone until we've classified the remote result.
@@ -216,6 +239,9 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	assigned, err = w.instanceRepository.IsQRDeviceAssigned(ctx, jid.String())
 	if err != nil || assigned {
 		return errors.New("companion device assignment changed")
+	}
+	if saved, err := loadCredential(); err != nil || saved == nil {
+		return errors.Join(qrauth.ErrPairingProof, err)
 	}
 	if err := client.Logout(ctx); err != nil {
 		return err

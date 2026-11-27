@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
@@ -23,6 +26,64 @@ type logoutFixtureRepository struct {
 
 func (r logoutFixtureRepository) GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error) {
 	return r.instance, nil
+}
+
+func (r logoutFixtureRepository) IsQRDeviceAssigned(context.Context, string) (bool, error) {
+	return false, nil
+}
+
+func TestQueuedUnlinkChecksTheOriginalCredential(t *testing.T) {
+	ctx := t.Context()
+	_, devices, _ := openReceiptFixtureStore(t, "sqlite", t.TempDir(), "", true)
+	jid := types.JID{User: "15551234567", Device: 46, Server: types.DefaultUserServer}
+	original := devices.NewDevice()
+	original.ID = &jid
+	saveHistoryTestDevice(t, original)
+	service := whatsmeowService{
+		config:             &config.Config{},
+		instanceRepository: logoutFixtureRepository{},
+		deviceStore:        deviceStoreInitializer{store: devices},
+	}
+	savedJID := jid.String()
+	fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, savedJID)
+	if err != nil || fingerprint != qrauth.Fingerprint(original) {
+		t.Fatalf("could not identify the original credential: %v", err)
+	}
+	if err := devices.DeleteDevice(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	replacement := devices.NewDevice()
+	replacement.ID = &jid
+	saveHistoryTestDevice(t, replacement)
+	confirmed := time.Now()
+	for _, tc := range []struct {
+		name        string
+		fingerprint *string
+		confirmed   *time.Time
+	}{
+		{"queued", &fingerprint, nil},
+		{"acknowledged", &fingerprint, &confirmed},
+		{"legacy receipt", nil, &confirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := instance_model.QRCommand{UnlinkJID: &savedJID, UnlinkCredentialFingerprint: tc.fingerprint, UnlinkCompletedAt: tc.confirmed}
+			if err := service.unlinkStoredDevice(t.Context(), &job); !errors.Is(err, qrauth.ErrPairingProof) {
+				t.Fatalf("unlink accepted a receipt without proof of the current credential: %v", err)
+			}
+			saved, err := devices.GetDevice(t.Context(), jid)
+			if err != nil || qrauth.Fingerprint(saved) != qrauth.Fingerprint(replacement) {
+				t.Fatalf("unlink changed the replacement credential: %v", err)
+			}
+		})
+	}
+	currentFingerprint := qrauth.Fingerprint(replacement)
+	job := instance_model.QRCommand{UnlinkJID: &savedJID, UnlinkCredentialFingerprint: &currentFingerprint, UnlinkCompletedAt: &confirmed}
+	if err := service.unlinkStoredDevice(ctx, &job); err != nil {
+		t.Fatalf("could not clean up the acknowledged credential: %v", err)
+	}
+	if saved, err := devices.GetDevice(ctx, jid); err != nil || saved != nil {
+		t.Fatalf("the acknowledged credential remained in storage: %v", err)
+	}
 }
 
 func TestLegacyLogoutFinishesDeviceCleanupAfterDeadline(t *testing.T) {
