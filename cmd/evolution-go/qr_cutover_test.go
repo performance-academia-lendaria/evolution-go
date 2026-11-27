@@ -85,18 +85,33 @@ func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
 	}
 	t.Run("unverified pending unlink", func(t *testing.T) {
 		due := time.Now()
-		if err := db.Create(&instance_model.QRCommand{
+		legacy := instance_model.QRCommand{
 			InstanceID: uuid.NewString(), OperationID: uuid.NewString(), Action: "delete", ClientName: host,
 			Fingerprint: strings.Repeat("a", 64), Outcome: "deleted", UnlinkJID: &jid, UnlinkDueAt: &due,
-		}).Error; err != nil {
+		}
+		if err := db.Create(&legacy).Error; err != nil {
 			t.Fatal(err)
 		}
 		err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema)
 		if err == nil || !strings.Contains(err.Error(), "pending device unlinks without credential proof") {
 			t.Fatalf("offline migration accepted a pending unlink that cannot be retried safely: %v", err)
 		}
-		if err := migrate(db); err == nil || !strings.Contains(err.Error(), "pending device unlinks without credential proof") {
+		if err := migrate(db); err != nil {
+			t.Fatalf("the shared startup migration rejected another host's unlink: %v", err)
+		}
+		basePath := t.TempDir()
+		cfg := &config.Config{ClientName: host}
+		if err := configureQRHost(t.Context(), db, cfg, basePath); err == nil || !strings.Contains(err.Error(), "pending device unlinks without credential proof") {
 			t.Fatalf("server startup accepted a pending unlink that cannot be retried safely: %v", err)
+		}
+		if err := configureQRHost(t.Context(), db, &config.Config{ClientName: "other-host"}, basePath); err != nil {
+			t.Fatalf("another host's unlink stopped startup: %v", err)
+		}
+		if err := db.Model(&legacy).Update("unlink_reconciliation_required", true).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := configureQRHost(t.Context(), db, cfg, basePath); err != nil {
+			t.Fatalf("a receipt waiting for reconciliation stopped startup: %v", err)
 		}
 	})
 }

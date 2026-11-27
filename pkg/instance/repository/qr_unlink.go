@@ -16,7 +16,7 @@ func (i *instanceRepository) ClaimQRUnlink(ctx context.Context, owner string, no
 	var job instance_model.QRCommand
 	err := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where("client_name = ? AND unlink_due_at <= ? AND unlink_credential_fingerprint IS NOT NULL", owner, now).
+			Where("client_name = ? AND unlink_due_at <= ? AND unlink_credential_fingerprint IS NOT NULL AND NOT unlink_reconciliation_required", owner, now).
 			Order("unlink_due_at, instance_id").Take(&job).Error; err != nil {
 			return err
 		}

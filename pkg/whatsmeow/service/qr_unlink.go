@@ -17,17 +17,13 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
-func (w *whatsmeowService) openDeviceStore(ctx context.Context) (*qrauth.DeviceStore, error) {
-	return w.openCredentialStore(ctx, false)
-}
-
 func (w *whatsmeowService) openCredentialStore(ctx context.Context, receipts bool) (*qrauth.DeviceStore, error) {
 	dialect, dsn := qrauth.DeviceStoreConnection(w.config.PostgresAuthDB, w.exPath)
 	receiptPostgres := receipts && dialect == "postgres"
 	if receipts && dialect == "sqlite" {
 		dsn = qrauth.ReceiptSQLiteStoreDSN(w.exPath)
 	}
-	return w.deviceStore.get(ctx, receipts, func() (*qrauth.DeviceStore, error) {
+	return w.deviceStore.get(receipts, func() (*qrauth.DeviceStore, error) {
 		var logger waLog.Logger
 		if w.config.WaDebug != "" {
 			logger = waLog.Stdout("Database", w.config.WaDebug, true)
@@ -117,10 +113,11 @@ func (w *whatsmeowService) QRUnlinkCredentialFingerprint(ctx context.Context, sa
 	if !ok || jid.Device == 0 {
 		return "", qrauth.ErrPairingProof
 	}
-	container, err := w.openDeviceStore(ctx)
+	container, err := qrauth.OpenDeviceStoreForRevocation(w.config.PostgresAuthDB, w.exPath)
 	if err != nil {
 		return "", err
 	}
+	defer container.Close()
 	device, err := container.GetDevice(ctx, jid)
 	if err != nil || device == nil {
 		return "", err
@@ -144,10 +141,11 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	if err != nil || assigned {
 		return errors.New("companion device assignment not confirmed absent")
 	}
-	container, err := w.openDeviceStore(ctx)
+	container, err := qrauth.OpenDeviceStoreForRevocation(w.config.PostgresAuthDB, w.exPath)
 	if err != nil {
 		return err
 	}
+	defer container.Close()
 	loadCredential := func() (*store.Device, error) {
 		device, err := container.GetDevice(ctx, jid)
 		if err == nil && qrauth.Fingerprint(device) != *job.UnlinkCredentialFingerprint {

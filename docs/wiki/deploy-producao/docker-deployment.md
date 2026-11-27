@@ -442,7 +442,13 @@ docker stack rm evolution
 
 Use uma troca sequencial para cada `CLIENT_NAME` que compartilha o armazenamento de autenticação. Confirme a saída do processo anterior antes de iniciar o candidato com essa identidade.
 
-Antes de atualizar um banco que já possui `qr_instance_commands`, confira se existem recibos com `unlink_due_at` preenchido e `unlink_credential_fingerprint` ausente. Em versões anteriores à coluna de impressão digital, todos os recibos com `unlink_due_at` preenchido precisam dessa verificação. Conclua ou reconcilie essas tarefas com prova da credencial original antes de rodar a migração. A migração e o startup recusam tarefas pendentes sem essa prova. O JID sozinho não permite identificar a credencial que a tarefa deveria desvincular.
+Antes de atualizar um banco que já possui `qr_instance_commands`, conclua ou
+reconcilie as desvinculações pendentes da versão anterior com prova da credencial
+original. O JID sozinho não permite identificar a credencial. A migração offline
+verifica todos os hosts do banco. O startup e o preflight verificam o host atual.
+Recibos novos que aguardam reconciliação ficam marcados com
+`unlink_reconciliation_required`. Eles aparecem como pendentes e o worker só
+trata tarefas com prova da credencial.
 
 1. Prepare a autenticação PostgreSQL com `-migrate-qr-auth-schema`. Para SQLite, pare os processos que usam o arquivo antes de rodar o mesmo comando com `-qr-store-offline`.
 2. Pare os processos que servem o banco de instâncias antes de rodar `-migrate-qr-instance-schema -qr-store-offline`.

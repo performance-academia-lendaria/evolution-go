@@ -311,9 +311,6 @@ func migrate(db *gorm.DB) error {
 		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
 			return err
 		}
-		if err := checkPendingLegacyQRUnlinks(tx); err != nil {
-			return err
-		}
 		return installPairingCheckpointGuard(tx)
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted}); err != nil {
 		return err
@@ -321,10 +318,11 @@ func migrate(db *gorm.DB) error {
 	return db.AutoMigrate(&message_model.Message{}, &label_model.Label{})
 }
 
-func checkPendingLegacyQRUnlinks(db *gorm.DB) error {
+func checkPendingLegacyQRUnlinks(ctx context.Context, db *gorm.DB, clientName string) error {
 	var pending bool
-	err := db.Raw(`SELECT EXISTS (SELECT 1 FROM qr_instance_commands
-		WHERE unlink_due_at IS NOT NULL AND unlink_credential_fingerprint IS NULL)`).Scan(&pending).Error
+	err := db.WithContext(ctx).Raw(`SELECT EXISTS (SELECT 1 FROM qr_instance_commands
+		WHERE client_name = ? AND unlink_due_at IS NOT NULL AND unlink_credential_fingerprint IS NULL
+		AND NOT unlink_reconciliation_required)`, clientName).Scan(&pending).Error
 	if err == nil && pending {
 		return errors.New("pending device unlinks without credential proof must be reconciled before upgrading")
 	}
@@ -469,9 +467,6 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 	if err := instance_repository.CheckQRPairingReceiptSchema(ctx, db); err != nil {
 		return fmt.Errorf("QR cutover instance database check: %w", err)
 	}
-	if err := checkPendingLegacyQRUnlinks(db.WithContext(ctx)); err != nil {
-		return fmt.Errorf("QR cutover instance database check: %w", err)
-	}
 	devices, err := qrauth.OpenDeviceStoreForRevocation(postgresAuthDSN, exPath)
 	if err != nil {
 		return qrCutoverAuthError{stage: "could not open the configured store", cause: err}
@@ -521,6 +516,9 @@ func preflightQRCutover(ctx context.Context, instanceDSN, postgresAuthDSN, clien
 	if err != nil {
 		return err
 	}
+	if err := checkPendingLegacyQRUnlinks(ctx, db, clientName); err != nil {
+		return fmt.Errorf("QR cutover instance database check: %w", err)
+	}
 	stores, err := readSavedQRAuthStores(ctx, db, clientName)
 	if err != nil {
 		return err
@@ -530,6 +528,9 @@ func preflightQRCutover(ctx context.Context, instanceDSN, postgresAuthDSN, clien
 
 func configureQRHost(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath string) error {
 	cfg.QRReceiptSchemasUnavailable = true
+	if err := checkPendingLegacyQRUnlinks(ctx, db, cfg.ClientName); err != nil {
+		return fmt.Errorf("QR cutover instance database check: %w", err)
+	}
 	if strings.TrimSpace(cfg.ClientName) == "" {
 		if cfg.QRPairingReceipts {
 			return fmt.Errorf("QR cutover requires CLIENT_NAME")

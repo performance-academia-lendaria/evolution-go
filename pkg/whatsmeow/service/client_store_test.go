@@ -1,7 +1,6 @@
 package whatsmeow_service
 
 import (
-	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -21,7 +20,7 @@ func TestDeviceStoreUpgradeRunsOnceAcrossConcurrentStarts(t *testing.T) {
 	for range 20 {
 		wg.Go(func() {
 			<-start
-			got, err := initializer.get(t.Context(), false, func() (*qrauth.DeviceStore, error) {
+			got, err := initializer.get(false, func() (*qrauth.DeviceStore, error) {
 				opened.Add(1)
 				return container, nil
 			})
@@ -51,7 +50,7 @@ func TestDeviceStoreUpgradesAreSerializedAcrossDrivers(t *testing.T) {
 			if receipts {
 				want = receipt
 			}
-			got, err := initializer.get(t.Context(), receipts, func() (*qrauth.DeviceStore, error) {
+			got, err := initializer.get(receipts, func() (*qrauth.DeviceStore, error) {
 				if active.Add(1) != 1 {
 					t.Error("different auth pools upgraded the SDK concurrently")
 				}
@@ -78,48 +77,13 @@ func TestDeviceStoreUpgradesAreSerializedAcrossDrivers(t *testing.T) {
 func TestDeviceStoreInitializationCanRetryAfterFailure(t *testing.T) {
 	var initializer deviceStoreInitializer
 	wantErr := errors.New("temporary database failure")
-	if _, err := initializer.get(t.Context(), false, func() (*qrauth.DeviceStore, error) { return nil, wantErr }); !errors.Is(err, wantErr) {
+	if _, err := initializer.get(false, func() (*qrauth.DeviceStore, error) { return nil, wantErr }); !errors.Is(err, wantErr) {
 		t.Fatal("initialization error was lost")
 	}
 	container := &qrauth.DeviceStore{}
-	got, err := initializer.get(t.Context(), false, func() (*qrauth.DeviceStore, error) { return container, nil })
+	got, err := initializer.get(false, func() (*qrauth.DeviceStore, error) { return container, nil })
 	if err != nil || got != container {
 		t.Fatal("a transient failure permanently disabled device storage")
-	}
-}
-
-func TestDeviceStoreWaitHonorsTheCallerDeadline(t *testing.T) {
-	var initializer deviceStoreInitializer
-	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(finished)
-		_, err := initializer.get(t.Context(), true, func() (*qrauth.DeviceStore, error) {
-			close(entered)
-			<-release
-			return &qrauth.DeviceStore{}, nil
-		})
-		if err != nil {
-			t.Error(err)
-		}
-	}()
-	defer func() { close(release); <-finished }()
-	<-entered
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
-	defer cancel()
-	result := make(chan error, 1)
-	go func() {
-		_, err := initializer.get(ctx, false, func() (*qrauth.DeviceStore, error) {
-			return nil, errors.New("expired caller tried to open another pool")
-		})
-		result <- err
-	}()
-	select {
-	case err := <-result:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("the waiting caller got %v, want deadline exceeded", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("waiting for storage initialization ignored the caller's deadline")
 	}
 }
 
@@ -128,7 +92,7 @@ func TestDeviceStoreIsReusedAcrossSequentialReconnects(t *testing.T) {
 	opened := 0
 	var first *qrauth.DeviceStore
 	for cycle := range 21 { // Initial connection, then twenty reconnects.
-		got, err := initializer.get(t.Context(), false, func() (*qrauth.DeviceStore, error) {
+		got, err := initializer.get(false, func() (*qrauth.DeviceStore, error) {
 			opened++
 			return &qrauth.DeviceStore{}, nil
 		})

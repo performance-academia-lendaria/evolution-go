@@ -394,7 +394,8 @@ func TestConfirmedUnlinkSurvivesRestartForCompanionAliasesOnSameHost(t *testing.
 }
 
 func TestQRForceRemovalRetiresInstanceWithoutSavedDevice(t *testing.T) {
-	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	db := newQRPostgresTestDB(t)
+	repo := NewInstanceRepository(db)
 	id, owner, operation := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	ctx := t.Context()
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner,
@@ -407,8 +408,16 @@ func TestQRForceRemovalRetiresInstanceWithoutSavedDevice(t *testing.T) {
 	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
 		t.Fatalf("a stale instance could not be retired after a successful credential lookup: %s %v", outcome, err)
 	}
-	if status, err := repo.ReadQRDeleteReceipt(ctx, id, operation, owner, ""); err != nil || status.UnlinkPending {
-		t.Fatalf("retiring the stale instance scheduled an unverified unlink: %+v %v", status, err)
+	if status, err := repo.ReadQRDeleteReceipt(ctx, id, operation, owner, ""); err != nil || !status.UnlinkPending {
+		t.Fatalf("retiring the stale instance lost the unverified unlink: %+v %v", status, err)
+	}
+	var receipt instance_model.QRCommand
+	if err := db.Where("instance_id = ? AND operation_id = ?", id, operation).Take(&receipt).Error; err != nil ||
+		!receipt.UnlinkReconciliationRequired || receipt.UnlinkCredentialFingerprint != nil {
+		t.Fatalf("the unverified unlink was not marked for reconciliation: %v", err)
+	}
+	if job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().Add(time.Second)); err != nil || job != nil {
+		t.Fatalf("a receipt marked for reconciliation could be claimed: %v", err)
 	}
 }
 

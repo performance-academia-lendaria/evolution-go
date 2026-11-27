@@ -356,12 +356,16 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 			InstanceID: command.InstanceID, OperationID: command.OperationID, Action: "delete",
 			ClientName: command.ClientName, Fingerprint: command.Fingerprint, Outcome: outcome,
 		}
-		if unlinkCredential != "" {
+		if command.Force && removed != nil && unlinkJID != "" {
 			now := time.Now().UTC()
 			receipt.UnlinkJID = &unlinkJID
-			receipt.UnlinkCredentialFingerprint = &unlinkCredential
-			if removed.Proxy != "" && removed.Proxy != "null" {
-				receipt.UnlinkProxy = &removed.Proxy
+			if unlinkCredential == "" {
+				receipt.UnlinkReconciliationRequired = true
+			} else {
+				receipt.UnlinkCredentialFingerprint = &unlinkCredential
+				if removed.Proxy != "" && removed.Proxy != "null" {
+					receipt.UnlinkProxy = &removed.Proxy
+				}
 			}
 			receipt.UnlinkDueAt = &now
 		}

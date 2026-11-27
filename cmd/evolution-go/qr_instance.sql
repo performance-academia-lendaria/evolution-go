@@ -38,6 +38,7 @@ BEGIN
     ALTER TABLE qr_instance_commands
         ADD COLUMN IF NOT EXISTS unlink_jid text,
         ADD COLUMN IF NOT EXISTS unlink_credential_fingerprint text,
+        ADD COLUMN IF NOT EXISTS unlink_reconciliation_required boolean NOT NULL DEFAULT false,
         ADD COLUMN IF NOT EXISTS unlink_proxy text,
         ADD COLUMN IF NOT EXISTS unlink_due_at timestamptz,
         ADD COLUMN IF NOT EXISTS unlink_completed_at timestamptz;
@@ -48,6 +49,7 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM qr_instance_commands
         WHERE unlink_due_at IS NOT NULL AND unlink_credential_fingerprint IS NULL
+            AND NOT unlink_reconciliation_required
     ) THEN
         RAISE EXCEPTION 'pending device unlinks without credential proof must be reconciled before upgrading';
     END IF;

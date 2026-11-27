@@ -2,7 +2,10 @@ package whatsmeow_service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -32,9 +35,28 @@ func (r logoutFixtureRepository) IsQRDeviceAssigned(context.Context, string) (bo
 	return false, nil
 }
 
+func newQRUnlinkFixtureStore(t *testing.T) (string, *sql.DB, *qrauth.DeviceStore) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "dbdata"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	driver, dsn := qrauth.DeviceStoreConnection("", dir)
+	raw, err := sql.Open(driver, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	devices, err := qrauth.NewDeviceStore(t.Context(), raw, driver, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir, raw, devices
+}
+
 func TestQueuedUnlinkChecksTheOriginalCredential(t *testing.T) {
 	ctx := t.Context()
-	_, devices, _ := openReceiptFixtureStore(t, "sqlite", t.TempDir(), "", true)
+	dir, _, devices := newQRUnlinkFixtureStore(t)
 	jid := types.JID{User: "15551234567", Device: 46, Server: types.DefaultUserServer}
 	original := devices.NewDevice()
 	original.ID = &jid
@@ -42,7 +64,7 @@ func TestQueuedUnlinkChecksTheOriginalCredential(t *testing.T) {
 	service := whatsmeowService{
 		config:             &config.Config{},
 		instanceRepository: logoutFixtureRepository{},
-		deviceStore:        deviceStoreInitializer{store: devices},
+		exPath:             dir,
 	}
 	savedJID := jid.String()
 	fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, savedJID)
@@ -89,6 +111,41 @@ func TestQueuedUnlinkChecksTheOriginalCredential(t *testing.T) {
 	}
 	if saved, err := devices.GetDevice(ctx, jid); err != nil || saved != nil {
 		t.Fatalf("the acknowledged credential remained in storage: %v", err)
+	}
+}
+
+func TestQRUnlinkCredentialLookupHonorsDeadlineDuringSQLiteWrite(t *testing.T) {
+	dir, raw, devices := newQRUnlinkFixtureStore(t)
+	jid := types.JID{User: "15551234567", Device: 46, Server: types.DefaultUserServer}
+	device := devices.NewDevice()
+	device.ID = &jid
+	saveHistoryTestDevice(t, device)
+	tx, err := raw.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(t.Context(), "UPDATE whatsmeow_device SET noise_key = noise_key WHERE jid = ?", jid.String()); err != nil {
+		t.Fatal(err)
+	}
+	service := whatsmeowService{config: &config.Config{}, exPath: dir, deviceStore: deviceStoreInitializer{store: devices}}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, jid.String())
+		if err == nil && fingerprint != qrauth.Fingerprint(device) {
+			err = errors.New("the lookup did not return the expected credential")
+		}
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the lookup waited for a SQLite writer after its deadline")
 	}
 }
 
