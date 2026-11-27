@@ -43,6 +43,7 @@ const qrLogoutCallbackStatementLimit = 500 * time.Millisecond
 const qrLogoutRelayStatementLimit = 2 * time.Second
 const qrLogoutRelayRetryStatementLimit = 8 * time.Second
 const qrLogoutRevocationCommitReserve = 100 * time.Millisecond
+const qrLogoutScheduledFallbackReserve = 85 * time.Millisecond
 const qrLogoutFallbackBudgetDivisor = 5
 const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 const qrLogoutProofWriteReserve = 8 * time.Second
@@ -96,9 +97,11 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 func tryInsertPendingQRLogoutProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
 	// Both forms insert the same proof. Give the common write most of the
 	// deadline, with time for a scheduled insert if only the pending form stalls.
-	reserve := 25 * time.Millisecond
+	reserve := qrLogoutScheduledFallbackReserve
 	if deadline, bounded := tx.Statement.Context.Deadline(); bounded {
-		reserve = max(time.Millisecond, min(reserve, time.Until(deadline)/20))
+		// Keep the pending insert viable on short deadlines and give the
+		// scheduled fallback a larger share when the deadline allows it.
+		reserve = max(5*time.Millisecond, min(reserve, (time.Until(deadline)-150*time.Millisecond)/3))
 	}
 	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, reserve, func(pending *gorm.DB) error {
 		return insertQRHistoryRevocation(pending, proof, true, qrProofPendingNotice)

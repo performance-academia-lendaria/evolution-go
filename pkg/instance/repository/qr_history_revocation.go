@@ -117,13 +117,17 @@ func checkQRHistoryNotRevoked(tx *gorm.DB, instance *instance_model.Instance, re
 	return nil
 }
 
+const (
+	qrHistoryRevocationsReadLock  = "LOCK TABLE qr_history_revocations IN ACCESS SHARE MODE NOWAIT"
+	qrHistoryRevocationsWriteLock = "LOCK TABLE qr_history_revocations IN ROW EXCLUSIVE MODE"
+	qrHistoryRevocationsRelayLock = "LOCK TABLE qr_history_revocations IN ROW EXCLUSIVE MODE NOWAIT"
+)
+
 // Caller must already hold the instance lock and establish that the table exists.
-func lockLoggedQRHistoryRevocations(tx *gorm.DB, write bool) error {
-	lock := "LOCK TABLE qr_history_revocations IN ACCESS SHARE MODE NOWAIT"
-	if write {
-		lock = "LOCK TABLE qr_history_revocations IN ROW EXCLUSIVE MODE NOWAIT"
-	}
-	if err := tx.Exec(lock).Error; err != nil {
+func lockLoggedQRHistoryRevocations(tx *gorm.DB, lockSQL string) error {
+	lockCtx, cancel := context.WithTimeout(tx.Statement.Context, qrLogoutProofWriteReserve)
+	defer cancel()
+	if err := tx.WithContext(lockCtx).Exec(lockSQL).Error; err != nil {
 		return err
 	}
 	logged, err := qrHistoryRevocationTable(tx, true)
@@ -149,7 +153,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if !available {
 			return ErrQRHistoryRevocationSchema
 		}
-		if err := lockLoggedQRHistoryRevocations(tx, false); err != nil {
+		if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsReadLock); err != nil {
 			return err
 		}
 		updated, err = markQRHistoryRevocationOffline(tx, job, reason)
@@ -169,7 +173,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			pending, notificationErr = tryRecordQRLogoutIntent(tx, job, !existing)
 		}
 		if !existing {
-			if err := lockLoggedQRHistoryRevocations(tx, true); err != nil {
+			if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsWriteLock); err != nil {
 				return err
 			}
 			// A failed intent write makes the proof itself the outbox. The
@@ -193,7 +197,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		}
 		if notificationFields && notificationErr != nil {
 			// A proof recorded previously may still need its first notice.
-			if err := lockLoggedQRHistoryRevocations(tx, true); err != nil {
+			if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsWriteLock); err != nil {
 				return err
 			}
 			if err := tryScheduleQRLogoutNotification(tx, job); err != nil {

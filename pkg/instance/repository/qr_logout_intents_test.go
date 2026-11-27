@@ -175,11 +175,16 @@ func TestQRLogoutOutboxSchedulesAtomicallyWhenPendingInsertStalls(t *testing.T) 
 	if err := db.Exec(`CREATE FUNCTION stall_test_pending_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN PERFORM pg_sleep(1); RETURN NEW; END $$;
 		CREATE TRIGGER stall_test_pending_insert BEFORE INSERT ON qr_history_revocations
-		FOR EACH ROW WHEN (NEW.notification_pending_at IS NOT NULL) EXECUTE FUNCTION stall_test_pending_insert()`).Error; err != nil {
+		FOR EACH ROW WHEN (NEW.notification_pending_at IS NOT NULL) EXECUTE FUNCTION stall_test_pending_insert();
+		CREATE FUNCTION delay_test_scheduled_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(0.05); RETURN NEW; END $$;
+		CREATE TRIGGER delay_test_scheduled_insert BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION delay_test_scheduled_insert()`).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := db.Exec("DROP TRIGGER stall_test_pending_insert ON qr_history_revocations; DROP FUNCTION stall_test_pending_insert()").Error; err != nil {
+		if err := db.Exec(`DROP TRIGGER stall_test_pending_insert ON qr_history_revocations; DROP FUNCTION stall_test_pending_insert();
+			DROP TRIGGER delay_test_scheduled_insert ON qr_history_revocations; DROP FUNCTION delay_test_scheduled_insert()`).Error; err != nil {
 			t.Error(err)
 		}
 	})
@@ -197,6 +202,32 @@ func TestQRLogoutOutboxSchedulesAtomicallyWhenPendingInsertStalls(t *testing.T) 
 	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
 	if err != nil || notice == nil {
 		t.Fatalf("the scheduled fallback did not commit a recoverable notice: %v", err)
+	}
+}
+
+func TestQRLogoutOutboxWaitsForBriefIndexMaintenanceOnFreshProof(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	maintenance := db.Begin()
+	if err := maintenance.Exec("LOCK TABLE qr_history_revocations IN SHARE MODE").Error; err != nil {
+		maintenance.Rollback()
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(100*time.Millisecond, func() { released <- maintenance.Commit().Error })
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	changed, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut")
+	if releaseErr := <-released; releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
+	if !changed || err != nil {
+		t.Fatalf("brief index maintenance prevented a fresh revocation: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil {
+		t.Fatalf("the proof commit did not retain a notice: %v", err)
 	}
 }
 
@@ -490,6 +521,36 @@ func TestQRLogoutIntentRejectsUnloggedStorage(t *testing.T) {
 	notice, err := NewInstanceRepository(db).ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
 	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
 		t.Fatalf("the notice was lost when the intent table was unlogged: %v", err)
+	}
+}
+
+func TestQRLogoutOutboxRechecksIntentDurabilityUnderTableLock(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	converted := false
+	if err := db.Callback().Raw().Before("gorm:raw").Register("test:convert_before_intent_table_lock", func(tx *gorm.DB) {
+		if converted || tx.Statement.SQL.String() != "LOCK TABLE qr_logout_intents IN ROW EXCLUSIVE MODE NOWAIT" {
+			return
+		}
+		converted = true
+		if err := db.Exec("ALTER TABLE qr_logout_intents SET UNLOGGED").Error; err != nil {
+			tx.AddError(err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("ALTER TABLE qr_logout_intents SET LOGGED").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	repo := NewInstanceRepository(db)
+	if changed, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !converted || !changed || err != nil {
+		t.Fatalf("the callback did not fall back to the logged proof outbox: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil {
+		t.Fatalf("an unlogged intent was the only copy of the notice: %v", err)
 	}
 }
 

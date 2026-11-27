@@ -90,7 +90,7 @@ func tryRecordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocati
 		remaining := time.Until(deadline)
 		// Leave the former proof budget available. Short callers get only
 		// a quick staging attempt before writing the proof.
-		limit = min(limit, max(remaining-qrLogoutProofWriteReserve-2*qrLogoutRevocationCommitReserve, remaining/50))
+		limit = min(limit, max(remaining-qrLogoutProofWriteReserve-2*qrLogoutRevocationCommitReserve, remaining/100))
 	}
 	// Leave room for timeout restoration, savepoint rollback and commit.
 	err := withQRLogoutSavepoint(tx, limit, qrLogoutFallbackBudgetDivisor, qrLogoutRevocationCommitReserve, func(intent *gorm.DB) error {
@@ -111,6 +111,14 @@ func recordQRLogoutIntent(tx *gorm.DB, proof instance_model.QRHistoryRevocation)
 	}
 	if err := tx.Exec("LOCK TABLE qr_logout_intents IN ROW EXCLUSIVE MODE NOWAIT").Error; err != nil {
 		return false, err
+	}
+	// Recheck under the lock before relying on this table as the durable copy.
+	available, err = qrLogoutIntentTable(tx)
+	if err != nil {
+		return false, err
+	}
+	if !available {
+		return false, ErrQRLogoutIntentSchema
 	}
 	assignment := func() *gorm.DB {
 		return qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1")
@@ -391,7 +399,7 @@ func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocatio
 	if !available {
 		return false, ErrQRLogoutNotificationSchema
 	}
-	if err := lockLoggedQRHistoryRevocations(tx, true); err != nil {
+	if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsRelayLock); err != nil {
 		return false, err
 	}
 	completed, err := lockQRLogoutNotificationProof(tx, intent, false)
