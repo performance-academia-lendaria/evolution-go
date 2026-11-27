@@ -252,10 +252,21 @@ func TestRejectedPairingWithoutReservationRetiresDisconnectedClient(t *testing.T
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	run := &clientRun{ctx: ctx, cancel: cancel}
-	client := MyClient{run: run}
+	const id = "rejected-pairing"
+	ceremonies := ceremony.NewStore()
+	oldToken := ceremonies.Start(id, nil)
+	client := MyClient{run: run, userID: id, passkeyCeremony: ceremonies}
 	client.handleQRPairingError(&events.PairError{Error: whatsmeow.ErrPairRejectedLocally})
 	if ctx.Err() == nil {
 		t.Fatal("the rejected pairing left the disconnected client registered")
+	}
+	if _, _, alive := ceremonies.Lookup(oldToken); alive {
+		t.Fatal("a rejected pairing left the old ceremony active")
+	}
+	newToken := ceremonies.Start(id, nil)
+	client.handleQRPairingError(&events.PairError{Error: whatsmeow.ErrPairRejectedLocally})
+	if _, _, alive := ceremonies.Lookup(newToken); !alive {
+		t.Fatal("an old callback invalidated the replacement ceremony")
 	}
 }
 

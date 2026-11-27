@@ -127,8 +127,7 @@ func (w *whatsmeowService) ResetRejectedPairing(ctx context.Context, id string) 
 				return err
 			}
 		}
-		return w.instanceRepository.ResetRejectedPairing(ctx, id, w.config.ClientName,
-			events.ConnectFailureMainDeviceGone.String(), events.ConnectFailureUnknownLogout.String())
+		return w.instanceRepository.ResetRejectedPairing(ctx, id, w.config.ClientName)
 	})
 }
 

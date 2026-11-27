@@ -58,7 +58,7 @@ type InstanceRepository interface {
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
 	UpdateLoggedOut(id, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) (string, error)
-	ResetRejectedPairing(ctx context.Context, instanceID, owner string, reasons ...string) error
+	ResetRejectedPairing(ctx context.Context, instanceID, owner string) error
 	UpdateConnectionSettings(context.Context, *instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
@@ -284,7 +284,12 @@ func (i *instanceRepository) UpdateConnectionSettings(ctx context.Context, insta
 }
 
 func (i *instanceRepository) UpdateConnected(userId string, status bool, disconnectReason string) error {
-	return i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).Update("connected", status).Update("disconnect_reason", disconnectReason).Error
+	var reason any = disconnectReason
+	if !status && disconnectReason == "Reconnecting" {
+		reason = gorm.Expr("CASE WHEN disconnect_reason IN ? THEN disconnect_reason ELSE ? END", qrPairingRejections[:], disconnectReason)
+	}
+	return i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).
+		Updates(map[string]any{"connected": status, "disconnect_reason": reason}).Error
 }
 
 func (i *instanceRepository) UpdateQrcode(userId string, qr string) error {

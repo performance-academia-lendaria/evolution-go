@@ -166,14 +166,14 @@ func TestQRResetRequiresTheExactRevocationToBeComplete(t *testing.T) {
 	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ResetRejectedPairing(ctx, id, proof.ClientName, "403 fixture", "406 fixture"); !errors.Is(err, ErrQRCommandConflict) {
+	if err := repo.ResetRejectedPairing(ctx, id, proof.ClientName); !errors.Is(err, ErrQRCommandConflict) {
 		t.Fatalf("reset accepted an unfinished revocation: %v", err)
 	}
 	row := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof)
 	if err := row.Updates(map[string]any{"completed_at": time.Now(), "notification_completed_at": time.Now()}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ResetRejectedPairing(ctx, id, proof.ClientName, "403 fixture", "406 fixture"); err != nil {
+	if err := repo.ResetRejectedPairing(ctx, id, proof.ClientName); err != nil {
 		t.Fatalf("reset rejected a completed revocation: %v", err)
 	}
 	instance, err := repo.GetInstanceByID(id)

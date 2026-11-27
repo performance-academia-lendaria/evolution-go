@@ -41,7 +41,7 @@ func TestResetRejectedPairingDetachesWithoutConfirmingUnlink(t *testing.T) {
 	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
 		t.Fatalf("could not retain the alias's pending unlink: %v", err)
 	}
-	if err := repo.ResetRejectedPairing(ctx, id, owner, reason); !errors.Is(err, ErrQRCommandConflict) {
+	if err := repo.ResetRejectedPairing(ctx, id, owner); !errors.Is(err, ErrQRCommandConflict) {
 		t.Fatalf("the reset accepted a connected instance: %v", err)
 	}
 	if err := db.Exec(`UPDATE instances SET connected = false, qr_auth_store_id = ?,
@@ -49,19 +49,28 @@ func TestResetRejectedPairingDetachesWithoutConfirmingUnlink(t *testing.T) {
 		uuid.New(), uuid.New(), fingerprint, uuid.New(), time.Now().Add(time.Minute), id).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ResetRejectedPairing(ctx, id, owner, reason); !errors.Is(err, ErrQRCommandConflict) {
+	if err := repo.ResetRejectedPairing(ctx, id, owner); !errors.Is(err, ErrQRCommandConflict) {
 		t.Fatalf("the reset detached an active lease: %v", err)
 	}
 	if err := db.Exec("UPDATE instances SET qr_lease_owner = NULL WHERE id = ?", id).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ResetRejectedPairing(ctx, id, "different-host", reason); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repo.ResetRejectedPairing(ctx, id, "different-host"); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("the reset allowed a foreign host: %v", err)
 	}
-	if err := repo.ResetRejectedPairing(ctx, id, owner, "ambiguous failure"); !errors.Is(err, ErrQRCommandConflict) {
+	if err := repo.UpdateConnected(id, false, "unclassified pairing failure"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, owner); !errors.Is(err, ErrQRCommandConflict) {
 		t.Fatalf("the reset accepted a different reason: %v", err)
 	}
-	if err := repo.ResetRejectedPairing(ctx, id, owner, reason); err != nil {
+	if err := repo.UpdateConnected(id, false, reason); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateConnected(id, false, "Reconnecting"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, owner); err != nil {
 		t.Fatal(err)
 	}
 	current, err := repo.GetInstanceByID(id)
@@ -76,7 +85,7 @@ func TestResetRejectedPairingDetachesWithoutConfirmingUnlink(t *testing.T) {
 	if err := repo.ReserveQRPairing(ctx, id, owner, "", nextJID, attempt); err != nil {
 		t.Fatalf("a new companion could not reserve pairing: %v", err)
 	}
-	if err := repo.ResetRejectedPairing(ctx, id, owner, reason); !errors.Is(err, ErrQRCommandConflict) {
+	if err := repo.ResetRejectedPairing(ctx, id, owner); !errors.Is(err, ErrQRCommandConflict) {
 		t.Fatalf("the reset cleared a still-unverified reservation: %v", err)
 	}
 	if err := repo.BeginQRPairingCredential(ctx, id, owner, nextJID, attempt, fingerprint); err != nil {
@@ -89,7 +98,10 @@ func TestResetRejectedPairingDetachesWithoutConfirmingUnlink(t *testing.T) {
 	if err := repo.UpdateConnected(id, false, unknownLogout); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.ResetRejectedPairing(ctx, id, owner, reason, unknownLogout); err != nil {
+	if err := repo.UpdateConnected(id, false, "Reconnecting"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, owner); err != nil {
 		t.Fatalf("the 406 rejection could not detach the recovered assignment: %v", err)
 	}
 	current, err = repo.GetInstanceByID(id)

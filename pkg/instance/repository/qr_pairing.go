@@ -9,6 +9,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
+	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -106,7 +107,9 @@ func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected 
 	return i.withQRPromotedDevice(ctx, expected, false, func(*gorm.DB, *instance_model.Instance) error { return read() })
 }
 
-func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceID, owner string, reasons ...string) error {
+var qrPairingRejections = [...]string{events.ConnectFailureMainDeviceGone.String(), events.ConnectFailureUnknownLogout.String()}
+
+func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceID, owner string) error {
 	return i.withQRInstance(ctx, instanceID, func(tx *gorm.DB) error {
 		var current instance_model.Instance
 		if err := tx.Where("id = ? AND (COALESCE(client_name, '') = '' OR client_name = ?)", instanceID, owner).
@@ -134,7 +137,7 @@ func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceI
 		if err := lockQRDevice(tx, jid); err != nil {
 			return err
 		}
-		allowReset := slices.Contains(reasons, current.DisconnectReason)
+		allowReset := slices.Contains(qrPairingRejections[:], current.DisconnectReason)
 		promoted := current.QRAuthStoreID != nil || current.QRAuthGeneration != nil || current.QRCredentialFingerprint != nil
 		if promoted {
 			err := checkQRHistoryNotRevoked(tx, &current, false)

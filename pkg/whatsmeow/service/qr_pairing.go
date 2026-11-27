@@ -212,8 +212,11 @@ func (mycli *MyClient) handleQRPairingError(event *events.PairError) {
 		if run := mycli.run; run != nil {
 			run.pairingGate.Lock()
 			defer run.pairingGate.Unlock()
-			if run.pendingPairing.Load() == nil && run.pairedJID.Load() == nil && !run.pairingCommit.Load() {
+			if run.ctx.Err() == nil && run.pendingPairing.Load() == nil && run.pairedJID.Load() == nil && !run.pairingCommit.Load() {
 				// The SDK disconnected without posting a Disconnected event.
+				if mycli.passkeyCeremony != nil {
+					mycli.passkeyCeremony.Clear(mycli.userID)
+				}
 				run.cancel()
 			}
 		}

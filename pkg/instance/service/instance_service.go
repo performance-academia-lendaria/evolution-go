@@ -222,7 +222,13 @@ func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) 
 	if err != nil {
 		return nil, err
 	}
-	return i.instanceRepository.Create(instance)
+	created, err := i.instanceRepository.Create(instance)
+	if err != nil || created == nil || data.Proxy != nil {
+		return created, err
+	}
+	response := *created
+	response.Proxy = "null"
+	return &response, nil
 }
 
 func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error) {

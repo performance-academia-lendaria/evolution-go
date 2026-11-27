@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,6 +34,30 @@ func (*lifecycleRepository) Delete(context.Context, *instance_model.Instance, in
 }
 func (*lifecycleRepository) ReadQRDeleteReceipt(context.Context, string, string, string, string) (instance_model.QRDeleteReceipt, error) {
 	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted}, nil
+}
+
+type createResponseRepository struct {
+	instance_repository.InstanceRepository
+	stored instance_model.Instance
+}
+
+func (r *createResponseRepository) Create(instance instance_model.Instance) (*instance_model.Instance, error) {
+	r.stored = instance
+	return &r.stored, nil
+}
+
+func TestLegacyCreateKeepsDefaultProxyCredentialsOnTheHost(t *testing.T) {
+	repo := &createResponseRepository{}
+	service := instances{instanceRepository: repo, config: &config.Config{
+		ProxyHost: "proxy.fixture.test", ProxyPort: "1080", ProxyUsername: "fixture-user", ProxyPassword: "fixture-password",
+	}}
+	created, err := service.Create(&CreateStruct{Name: "fixture", Token: "fixture"})
+	if err != nil || created.Proxy != "null" {
+		t.Fatalf("legacy create exposed an inherited proxy: %v", err)
+	}
+	if !strings.Contains(repo.stored.Proxy, "fixture-password") {
+		t.Fatal("the runtime lost the configured default proxy")
+	}
 }
 
 func TestLegacyDeleteReceiptCanBeReadWithoutAHostName(t *testing.T) {
