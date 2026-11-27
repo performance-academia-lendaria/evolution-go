@@ -229,9 +229,8 @@ func (i *instanceRepository) ReadQRDeleteReceipt(ctx context.Context, instanceID
 		}
 		status.Outcome = receipt.Outcome
 		status.UnlinkPending = receipt.UnlinkDueAt != nil
-		if status.Outcome == QRAbsent && !status.UnlinkPending {
-			// An absence check can race a force command. The UUID belongs to
-			// the same host and cannot be recreated after a terminal receipt.
+		if (status.Outcome == QRAbsent || status.Outcome == QRDeleted) && !status.UnlinkPending {
+			// Another receipt on the same host can still own the cleanup.
 			return tx.Raw(`SELECT EXISTS (SELECT 1 FROM qr_instance_commands
 				WHERE instance_id = ? AND client_name = ? AND unlink_due_at IS NOT NULL)`, instanceID, clientName).
 				Scan(&status.UnlinkPending).Error

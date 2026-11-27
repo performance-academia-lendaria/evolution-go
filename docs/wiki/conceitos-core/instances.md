@@ -336,6 +336,10 @@ Essa operação remove a associação local com a credencial anterior e preserva
 a credencial no armazenamento de autenticação. Depois, solicite um novo QR em
 `GET /instance/qr`.
 
+A mesma opção permite um novo pareamento após uma revogação confirmada
+com código 401. Nesse caso, o reset fica disponível depois de concluídas
+a limpeza da credencial e a entrega de `LoggedOut`.
+
 ### 8. Deletar
 
 **Endpoint**: `DELETE /instance/delete/:id`

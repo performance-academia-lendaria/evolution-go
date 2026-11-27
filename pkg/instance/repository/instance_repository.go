@@ -23,7 +23,7 @@ import (
 
 type InstanceRepository interface {
 	CheckQRHistoryRevocations(context.Context) error
-	WithQRActiveHistory(context.Context, *instance_model.Instance, func() error) error
+	WithQRActiveHistory(context.Context, *instance_model.Instance, func(*instance_model.Instance) error) error
 	RecordQRHistoryRevocation(context.Context, instance_model.QRHistoryRevocation, string) (bool, error)
 	MarkQRHistoryRevocationOffline(context.Context, instance_model.QRHistoryRevocation, string) (bool, error)
 	ClaimQRHistoryRevocation(context.Context, string) (*instance_model.QRHistoryRevocation, error)

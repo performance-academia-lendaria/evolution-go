@@ -185,7 +185,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			fence, release := context.WithCancel(ctx)
 			defer release()
 			go func() {
-				result <- repo.WithQRActiveHistory(fence, opened, func() error {
+				result <- repo.WithQRActiveHistory(fence, opened, func(*instance_model.Instance) error {
 					close(sending)
 					select {
 					case <-fence.Done():
@@ -302,7 +302,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if current, err := repo.GetInstanceByID(id.String()); err != nil || current.Connected {
 				t.Fatalf("same commit did not mark the revoked credential offline: %v", err)
 			}
-			if err := repo.WithQRActiveHistory(ctx, opened, func() error {
+			if err := repo.WithQRActiveHistory(ctx, opened, func(*instance_model.Instance) error {
 				t.Fatal("a stale session could use history after revocation")
 				return nil
 			}); !errors.Is(err, instance_repository.ErrQRHistoryRevoked) {
@@ -482,7 +482,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := repo.WithQRActiveHistory(ctx, assignment, func() error {
+			if err := repo.WithQRActiveHistory(ctx, assignment, func(*instance_model.Instance) error {
 				t.Fatal("the retained credential could get through the revocation fence")
 				return nil
 			}); !errors.Is(err, instance_repository.ErrQRHistoryRevoked) {

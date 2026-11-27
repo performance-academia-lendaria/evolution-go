@@ -74,12 +74,16 @@ func (r historyFixtureRepository) GetInstanceByIDContext(context.Context, string
 	return r.instance, nil
 }
 
-func (r historyFixtureRepository) WithQRActiveHistory(_ context.Context, _ *instance_model.Instance, read func() error) error {
+func (r historyFixtureRepository) WithQRActiveHistory(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
 	if r.historyFence != nil {
 		r.historyFence.Store(true)
 		defer r.historyFence.Store(false)
 	}
-	if err := read(); err != nil {
+	current, err := r.GetInstanceByIDContext(ctx, expected.Id)
+	if err != nil {
+		return err
+	}
+	if err := read(current); err != nil {
 		return err
 	}
 	if r.afterHistoryCheck != nil {

@@ -515,10 +515,22 @@ func TestLegacyLogoutRetainsCredentialCleanupAfterRestart(t *testing.T) {
 		job.UnlinkJID == nil || *job.UnlinkJID != jid || job.UnlinkCredentialFingerprint == nil || *job.UnlinkCredentialFingerprint != credential {
 		t.Fatalf("restart lost the confirmed cleanup for the original credential: %+v, %v", job, err)
 	}
+	instance.ClientName = owner
+	if outcome, _, err := restarted.Delete(ctx, instance, nil); err != nil || outcome != QRDeleted {
+		t.Fatalf("could not retire the disconnected instance: %v", err)
+	}
+	status, err := restarted.ReadQRDeleteReceipt(ctx, id, LegacyQRDeleteOperationID(id), owner, "")
+	if err != nil || !status.UnlinkPending {
+		t.Fatalf("the deletion receipt hid the outstanding logout cleanup: %v", err)
+	}
 	if err := restarted.CompleteQRUnlink(ctx, job); err != nil {
 		t.Fatal(err)
 	}
 	if job, err := restarted.ClaimQRUnlink(ctx, owner, time.Now().Add(2*time.Minute)); err != nil || job != nil {
 		t.Fatalf("the completed cleanup was left pending: %+v, %v", job, err)
+	}
+	status, err = restarted.ReadQRDeleteReceipt(ctx, id, LegacyQRDeleteOperationID(id), owner, "")
+	if err != nil || status.UnlinkPending {
+		t.Fatalf("the deletion receipt did not reflect completion of the earlier cleanup: %v", err)
 	}
 }

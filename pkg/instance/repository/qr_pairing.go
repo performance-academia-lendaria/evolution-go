@@ -103,7 +103,7 @@ func (i *instanceRepository) WithQRAuthStore(ctx context.Context, storeID, gener
 }
 
 func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func() error) error {
-	return i.withQRPromotedDevice(ctx, expected, false, func(*gorm.DB) error { return read() })
+	return i.withQRPromotedDevice(ctx, expected, false, func(*gorm.DB, *instance_model.Instance) error { return read() })
 }
 
 func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceID, owner string, reasons ...string) error {
@@ -128,18 +128,32 @@ func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceI
 		if jid == "" && !current.HasQRAuthProof() {
 			return nil
 		}
-		if jid == "" || !slices.Contains(reasons, current.DisconnectReason) {
+		if jid == "" {
 			return ErrQRCommandConflict
 		}
 		if err := lockQRDevice(tx, jid); err != nil {
 			return err
+		}
+		allowReset := slices.Contains(reasons, current.DisconnectReason)
+		promoted := current.QRAuthStoreID != nil || current.QRAuthGeneration != nil || current.QRCredentialFingerprint != nil
+		if promoted {
+			err := checkQRHistoryNotRevoked(tx, &current, false)
+			if errors.Is(err, ErrQRHistoryRevoked) {
+				allowReset, err = qrReceiptRevocationComplete(tx, &current)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if !allowReset {
+			return ErrQRCommandConflict
 		}
 		// This operator action detaches the assignment. Only a confirmed
 		// revocation is allowed to erase or acknowledge the old credential.
 		updates := map[string]any{"jid": "", "qrcode": "", "disconnect_reason": "",
 			"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}
 		target := tx.Table("instances").Where("id = ?", instanceID)
-		if current.QRAuthStoreID != nil || current.QRAuthGeneration != nil || current.QRCredentialFingerprint != nil {
+		if promoted {
 			target = target.Where("qr_lease_owner IS NULL OR qr_lease_expires_at <= statement_timestamp()")
 			updates["qr_auth_store_id"] = nil
 			updates["qr_auth_generation"] = nil
@@ -155,12 +169,12 @@ func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceI
 	})
 }
 
-func (i *instanceRepository) WithQRActiveHistory(ctx context.Context, expected *instance_model.Instance, use func() error) error {
-	return i.withQRPromotedDevice(ctx, expected, true, func(*gorm.DB) error { return use() })
+func (i *instanceRepository) WithQRActiveHistory(ctx context.Context, expected *instance_model.Instance, use func(*instance_model.Instance) error) error {
+	return i.withQRPromotedDevice(ctx, expected, true, func(_ *gorm.DB, current *instance_model.Instance) error { return use(current) })
 }
 
 func (i *instanceRepository) ConfirmQRRestoredSession(ctx context.Context, expected *instance_model.Instance, verify func() error) error {
-	return i.withQRPromotedDevice(ctx, expected, false, func(tx *gorm.DB) error {
+	return i.withQRPromotedDevice(ctx, expected, false, func(tx *gorm.DB, _ *instance_model.Instance) error {
 		if err := verify(); err != nil {
 			return err
 		}
@@ -169,7 +183,7 @@ func (i *instanceRepository) ConfirmQRRestoredSession(ctx context.Context, expec
 	})
 }
 
-func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, requireHistorySchema bool, use func(*gorm.DB) error) error {
+func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, requireHistorySchema bool, use func(*gorm.DB, *instance_model.Instance) error) error {
 	if !requireHistorySchema {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
@@ -180,7 +194,15 @@ func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected 
 			return err
 		}
 		var current instance_model.Instance
-		if err := tx.Select("id", "qr_auth_store_id", "qr_auth_generation").
+		assignment := tx
+		if requireHistorySchema {
+			// Configuration writes also acquire a row lock. Keep the
+			// current routes stable through the bounded send.
+			assignment = assignment.Clauses(clause.Locking{Strength: "SHARE"})
+		} else {
+			assignment = assignment.Select("id", "qr_auth_store_id", "qr_auth_generation")
+		}
+		if err := assignment.
 			Where("id = ? AND jid = ? AND client_name = ? AND pending_pairing_jid IS NULL",
 				expected.Id, expected.Jid, expected.ClientName).
 			Where("qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?",
@@ -194,7 +216,7 @@ func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected 
 		if err := checkQRHistoryNotRevoked(tx, expected, requireHistorySchema); err != nil {
 			return err
 		}
-		return use(tx)
+		return use(tx, &current)
 	})
 }
 

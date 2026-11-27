@@ -157,6 +157,72 @@ func TestQRDeleteCanRetireAnExactlyRevokedCredential(t *testing.T) {
 	}
 }
 
+func TestQRResetRequiresTheExactRevocationToBeComplete(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	ctx := t.Context()
+	repo := NewInstanceRepository(db)
+	proof := insertQRLogoutIntentFixture(t, db, "reset-revoked-"+uuid.NewString())
+	id := proof.InstanceID.String()
+	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, proof.ClientName, "403 fixture", "406 fixture"); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("reset accepted an unfinished revocation: %v", err)
+	}
+	row := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof)
+	if err := row.Updates(map[string]any{"completed_at": time.Now(), "notification_completed_at": time.Now()}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, proof.ClientName, "403 fixture", "406 fixture"); err != nil {
+		t.Fatalf("reset rejected a completed revocation: %v", err)
+	}
+	instance, err := repo.GetInstanceByID(id)
+	if err != nil || instance.Jid != "" || instance.HasQRAuthProof() {
+		t.Fatalf("the revoked credential remained assigned after reset: %v", err)
+	}
+}
+
+func TestQRActiveHistoryFencesTheCurrentDestination(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	ctx := t.Context()
+	if err := db.AutoMigrate(&instance_model.QRAuthStoreBinding{}); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewInstanceRepository(db)
+	proof := insertQRLogoutIntentFixture(t, db, "history-route-"+uuid.NewString())
+	proof.JID = proof.InstanceID.String() + ":42@s.whatsapp.net"
+	if err := db.Exec("UPDATE instances SET jid = ? WHERE id = ?", proof.JID, proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	verified := time.Now()
+	if err := db.Create(&instance_model.QRAuthStoreBinding{StoreID: proof.AuthStoreID, Generation: proof.AuthGeneration,
+		Status: "active", VerifiedAt: &verified}).Error; err != nil {
+		t.Fatal(err)
+	}
+	stale, err := repo.GetInstanceByID(proof.InstanceID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest := *stale
+	latest.Webhook = "https://fixture.test/current"
+	if err := repo.UpdateConnectionSettings(ctx, &latest, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.WithQRActiveHistory(ctx, stale, func(locked *instance_model.Instance) error {
+		if locked.Webhook != latest.Webhook {
+			t.Fatal("the history worker used an earlier webhook")
+		}
+		wait, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+		defer cancel()
+		if err := repo.UpdateConnectionSettings(wait, stale, false); err == nil {
+			t.Fatal("the webhook changed while the history worker held the delivery fence")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func rejectQRLogoutIntentSchedule(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.Exec(`CREATE FUNCTION reject_test_intent_schedule() RETURNS trigger LANGUAGE plpgsql AS $$

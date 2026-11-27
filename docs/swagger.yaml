@@ -8177,7 +8177,7 @@ paths:
       - application/json
       description: Logout from instance
       parameters:
-      - description: Detach an offline pairing after a 403 or 406 login rejection
+      - description: Detach an offline pairing after login rejection or completed revocation
         in: query
         name: resetRejectedPairing
         type: boolean

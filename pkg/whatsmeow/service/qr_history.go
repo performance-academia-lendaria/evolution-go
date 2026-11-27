@@ -74,17 +74,16 @@ func (mycli *MyClient) withHistoryInstance(ctx context.Context, check func(*inst
 	if run.receiptSession.historyRevoked.Load() || !mycli.hasConfirmedPairing(jid) || (run.writes != nil && run.writes.fence.Load() != nil) {
 		return nil, ErrQRPairingPending
 	}
-	instance, err := mycli.instanceRepository.GetInstanceByIDContext(ctx, mycli.userID)
-	if err != nil {
-		return nil, err
+	expected := &instance_model.Instance{
+		Id: mycli.userID, Jid: jid, ClientName: mycli.config.ClientName,
+		QRAuthStoreID: &proof.StoreID, QRAuthGeneration: &proof.Generation, QRCredentialFingerprint: &proof.Fingerprint,
 	}
-	if instance.Jid != jid || instance.ClientName != mycli.config.ClientName ||
-		instance.QRAuthStoreID == nil || *instance.QRAuthStoreID != proof.StoreID ||
-		instance.QRAuthGeneration == nil || *instance.QRAuthGeneration != proof.Generation ||
-		instance.QRCredentialFingerprint == nil || *instance.QRCredentialFingerprint != proof.Fingerprint {
-		return nil, qrauth.ErrPairingProof
-	}
-	return instance, mycli.instanceRepository.WithQRActiveHistory(ctx, instance, func() error { return check(instance) })
+	var current *instance_model.Instance
+	err := mycli.instanceRepository.WithQRActiveHistory(ctx, expected, func(instance *instance_model.Instance) error {
+		current = instance
+		return check(instance)
+	})
+	return current, err
 }
 
 func (mycli *MyClient) runReceiptHistory() {
