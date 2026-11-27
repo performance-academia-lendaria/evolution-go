@@ -364,6 +364,27 @@ func (q *HistoryQueue) PurgeRevoked(ctx context.Context) error {
 	})
 }
 
+// CleanupRevoked erases the exact revoked credential and its queued history.
+func (q *HistoryQueue) CleanupRevoked(ctx context.Context) error {
+	return q.devices.retryAuthWrite(ctx, func() error {
+		return q.withStore(ctx, func(tx context.Context) error {
+			device, err := q.devices.GetDevice(tx, q.proof.JID)
+			if err != nil {
+				return err
+			}
+			if device != nil && Fingerprint(device) == q.proof.Fingerprint {
+				if device.NoiseKey == nil || device.NoiseKey.Priv == nil {
+					return ErrPairingProof
+				}
+				if err := q.devices.deleteExactCredential(tx, q.proof.JID, device.NoiseKey.Priv); err != nil {
+					return err
+				}
+			}
+			return q.purgeHistory(tx)
+		})
+	})
+}
+
 func (q *HistoryQueue) purgeHistory(ctx context.Context) error {
 	table := "qr_auth_history_notifications"
 	if q.devices.db.Dialect == dbutil.SQLite {

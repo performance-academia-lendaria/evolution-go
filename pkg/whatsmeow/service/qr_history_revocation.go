@@ -41,6 +41,9 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, disp
 	if session.history == nil && session.restored != nil {
 		proof = *session.restored
 	}
+	if proof.Fingerprint == "" && session.savedPairing != nil {
+		proof = *session.savedPairing
+	}
 	if proof.Fingerprint == "" {
 		session.mu.Unlock()
 		return dispatch(), nil
@@ -253,7 +256,7 @@ func (w *whatsmeowService) resumeQRHistoryRevocation(ctx context.Context, device
 		Identity: qrauth.Identity{StoreID: job.AuthStoreID, Generation: job.AuthGeneration},
 		JID:      jid, Fingerprint: job.CredentialFingerprint,
 	})
-	if err := queue.PurgeRevoked(cleanup); err != nil {
+	if err := queue.CleanupRevoked(cleanup); err != nil {
 		return err
 	}
 	save, finish := context.WithTimeout(ctx, historyDatabaseTimeout)

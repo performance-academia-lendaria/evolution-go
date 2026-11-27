@@ -19,6 +19,7 @@ type receiptSession struct {
 	ready            chan struct{}
 	restored         *qrauth.PairingAttempt
 	authIdentity     qrauth.Identity
+	savedPairing     *qrauth.PairingAttempt // Protected by mu until the session opens.
 	historyProof     qrauth.PairingAttempt
 	history          *qrauth.HistoryQueue
 	historyWake      chan struct{}
@@ -226,6 +227,7 @@ func (mycli *MyClient) openReceiptSession(event *events.Connected, jid string) {
 		Identity: session.authIdentity, JID: mycli.WAClient.Store.GetJID(), Fingerprint: qrauth.Fingerprint(mycli.WAClient.Store),
 	}
 	session.history = run.pairingDevices.HistoryQueue(instanceID, session.historyProof)
+	session.savedPairing = nil
 	session.historyReadyWake = make(chan struct{}, 1)
 	session.opening = true
 	session.mu.Unlock()

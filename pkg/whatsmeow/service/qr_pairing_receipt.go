@@ -116,6 +116,11 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 			// Let the SDK acknowledge the pair. The event handler verifies
 			// the receipt again before publishing the instance as connected.
 			verified = &attempt
+			if session := run.receiptSession; session != nil {
+				session.mu.Lock()
+				session.savedPairing = verified
+				session.mu.Unlock()
+			}
 			address, key, err := qrauth.PairingSignalIdentity(device)
 			if err != nil {
 				return err

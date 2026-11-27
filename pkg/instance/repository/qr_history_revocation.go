@@ -322,8 +322,8 @@ func resolveRevokedQRPairing(tx *gorm.DB, job instance_model.QRHistoryRevocation
 		Where("id = ? AND client_name = ? AND pending_pairing_jid = ?", job.InstanceID, job.ClientName, job.JID).
 		Where(`pending_pairing_checkpoint->>'auth_store_id' = ? AND pending_pairing_checkpoint->>'auth_generation' = ?
 			AND pending_pairing_checkpoint->>'credential_fingerprint' = ?`, job.AuthStoreID.String(), job.AuthGeneration.String(), job.CredentialFingerprint).
-		Where("pending_pairing_checkpoint->>'phase' = ? AND pending_pairing_checkpoint->>'rollback_known' IS DISTINCT FROM 'true'",
-			instance_model.QRPairingCanConfirm).
+		Where("pending_pairing_checkpoint->>'phase' IN (?, ?) AND pending_pairing_checkpoint->>'rollback_known' IS DISTINCT FROM 'true'",
+			instance_model.QRPairingWriting, instance_model.QRPairingCanConfirm).
 		Where(`((qr_auth_store_id IS NULL AND qr_auth_generation IS NULL AND qr_credential_fingerprint IS NULL)
 			OR (jid = ? AND qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?))
 		`, job.JID, job.AuthStoreID, job.AuthGeneration, job.CredentialFingerprint).

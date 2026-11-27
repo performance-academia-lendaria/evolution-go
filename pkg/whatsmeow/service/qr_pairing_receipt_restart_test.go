@@ -30,6 +30,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -464,7 +465,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if _, _, err := repo.Delete(ctx, promoted, nil); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
 		t.Fatalf("legacy DELETE did not preserve the protected credential: %v", err)
 	}
-	if err := repo.UpdateLoggedOut(id, jid, "fixture", ""); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
+	if err := repo.UpdateLoggedOut(id, jid, "fixture", "", ""); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
 		t.Fatalf("legacy logout changed the protected credential: %v", err)
 	}
 	alias := uuid.NewString()
@@ -537,6 +538,30 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 			}
 			return service, run, device, id
 		}
+		t.Run("logout before Connected", func(t *testing.T) {
+			service, run, device, id := one()
+			service.instanceRepository = &receiptBookkeepingRepository{InstanceRepository: repo, failNext: true}
+			run.receiptSession = &receiptSession{}
+			run.pairingDevices = devices
+			jid := device.GetJID()
+			if err := service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity)(ctx, device); err != nil {
+				t.Fatalf("could not save the pairing before login: %v", err)
+			}
+			client := MyClient{userID: id, config: service.config, instanceRepository: repo, service: service, run: run}
+			if emitted, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: true}, acceptTestLogout); err != nil || emitted {
+				t.Fatalf("logout before Connected used the live fallback: %t, %v", emitted, err)
+			}
+			saved, err := repo.GetInstanceByID(id)
+			if err != nil || saved.Connected || saved.PendingPairingCheckpoint != nil {
+				t.Fatalf("revocation left a pending pairing eligible for restoration: %+v, %v", saved, err)
+			}
+			if err := service.resumeQRHistoryRevocation(ctx, devices, receiptTestOwner); err != nil {
+				t.Fatal(err)
+			}
+			if device, err := devices.GetDevice(ctx, jid); err != nil || device != nil {
+				t.Fatalf("durable revocation cleanup retained the old credential: %v", err)
+			}
+		})
 		service, run, device, id := one()
 		device.Container = confirmedLogoutStore{
 			DeviceContainer: devices, putDevice: service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity),

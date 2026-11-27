@@ -1088,7 +1088,7 @@ type confirmedLogoutTestRepository struct {
 	err   error
 }
 
-func (r *confirmedLogoutTestRepository) UpdateLoggedOut(string, string, string, string) error {
+func (r *confirmedLogoutTestRepository) UpdateLoggedOut(string, string, string, string, string) error {
 	r.calls++
 	return r.err
 }
@@ -1096,7 +1096,7 @@ func (r *confirmedLogoutTestRepository) UpdateLoggedOut(string, string, string, 
 func TestFailedFirstPairingRollbackDoesNotRequireInstanceDatabase(t *testing.T) {
 	dbUnavailable := errors.New("instance database unavailable")
 	repo := &confirmedLogoutTestRepository{err: dbUnavailable}
-	w := &whatsmeowService{instanceRepository: repo}
+	w := &whatsmeowService{instanceRepository: repo, config: &config.Config{}}
 	run := &clientRun{}
 	const jid = "15551234567:42@s.whatsapp.net"
 	if confirmed, err := w.recordClientLogout(run, "fixture", jid, ""); confirmed || err != nil || repo.calls != 0 {

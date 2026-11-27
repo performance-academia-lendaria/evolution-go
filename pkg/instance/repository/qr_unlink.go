@@ -66,11 +66,11 @@ func acknowledgeQRDeviceUnlinks(tx *gorm.DB, owner, jid, credentialFingerprint s
 		Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)"))
 }
 
-func retainQRLogoutCleanup(tx *gorm.DB, instance *instance_model.Instance, jid, credentialFingerprint string) error {
+func retainQRLogoutCleanup(tx *gorm.DB, instanceID, owner, jid, credentialFingerprint string) error {
 	if credentialFingerprint == "" {
 		return nil
 	}
-	acknowledged := acknowledgeQRDeviceUnlinks(tx, instance.ClientName, jid, credentialFingerprint)
+	acknowledged := acknowledgeQRDeviceUnlinks(tx, owner, jid, credentialFingerprint)
 	if acknowledged.Error != nil || acknowledged.RowsAffected != 0 {
 		return acknowledged.Error
 	}
@@ -78,7 +78,7 @@ func retainQRLogoutCleanup(tx *gorm.DB, instance *instance_model.Instance, jid, 
 	// The device is already revoked remotely. Keep the instance and queue
 	// only the local deletion, using the same receipt as a confirmed unlink.
 	return tx.Create(&instance_model.QRCommand{
-		InstanceID: instance.Id, OperationID: uuid.NewString(), ClientName: instance.ClientName,
+		InstanceID: instanceID, OperationID: uuid.NewString(), ClientName: owner,
 		Action: "delete", Outcome: QRKept, Fingerprint: credentialFingerprint,
 		UnlinkJID: &jid, UnlinkCredentialFingerprint: &credentialFingerprint,
 		UnlinkDueAt: &now, UnlinkCompletedAt: &now,

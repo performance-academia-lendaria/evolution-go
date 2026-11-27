@@ -436,10 +436,10 @@ func TestConfirmedLogoutClearsOnlyTheExpectedPairing(t *testing.T) {
 	if _, err := repo.Create(instance_model.Instance{Id: id, Jid: jid, Qrcode: "test", Name: id, Token: id, ClientName: "fixture"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.UpdateLoggedOut(id, "15551234567:31@s.whatsapp.net", "old logout", ""); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := repo.UpdateLoggedOut(id, "15551234567:31@s.whatsapp.net", "old logout", "", ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("stale logout could overwrite another pairing: %v", err)
 	}
-	if err := repo.UpdateLoggedOut(id, jid, "confirmed logout", ""); err != nil {
+	if err := repo.UpdateLoggedOut(id, jid, "confirmed logout", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	cleared, err := repo.GetInstanceByID(id)
@@ -465,7 +465,7 @@ func TestConfirmedLogoutAcknowledgesPendingAliasBeforeRemovingDevice(t *testing.
 	if outcome, _, err := repo.DeleteQR(ctx, command, func() bool { return false }); err != nil || outcome != QRDeleted {
 		t.Fatalf("could not retire the first alias: %s %v", outcome, err)
 	}
-	if err := repo.UpdateLoggedOut(second, jid, "confirmed logout", credential); err != nil {
+	if err := repo.UpdateLoggedOut(second, jid, "confirmed logout", credential, ""); err != nil {
 		t.Fatal(err)
 	}
 	job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().UTC())
@@ -483,10 +483,10 @@ func TestLegacyLogoutRetainsCredentialCleanupAfterRestart(t *testing.T) {
 	ctx := t.Context()
 	id, owner := uuid.NewString(), uuid.NewString()
 	jid, credential := id+":42@s.whatsapp.net", strings.Repeat("c", 64)
-	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner, Jid: jid, Connected: true}); err != nil {
+	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, Jid: jid, Connected: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.UpdateLoggedOut(id, jid, "confirmed logout", credential); err != nil {
+	if err := repo.UpdateLoggedOut(id, jid, "confirmed logout", credential, owner); err != nil {
 		t.Fatal(err)
 	}
 	restarted := NewInstanceRepository(db)

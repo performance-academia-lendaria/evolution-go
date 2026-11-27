@@ -56,7 +56,7 @@ func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, us
 	if p.url == "" {
 		return errors.New("NATS history publisher is unconfigured")
 	}
-	return p.withBoundedConnection(ctx, natsPeer{}, func(conn *nats.Conn) error {
+	return p.withBoundedConnection(ctx, p.logoutPeer(), func(conn *nats.Conn) error {
 		js, err := conn.JetStream()
 		if err != nil {
 			return err

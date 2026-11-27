@@ -13,6 +13,8 @@ import (
 	"gorm.io/gorm"
 )
 
+const QRProxyHeader = "X-Evolution-QR-Proxy"
+
 // @Summary Create a QR connection with a durable result
 // @Tags Instance
 // @Accept json
@@ -47,7 +49,7 @@ func (i *instanceHandler) CreateQR(ctx *gin.Context) {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	expected := ctx.GetHeader("X-Evolution-QR-Proxy")
+	expected := ctx.GetHeader(QRProxyHeader)
 	if expected != "" && data.Proxy != nil {
 		respondQRCommand(ctx, "", instance_repository.ErrQRCommandConflict)
 		return

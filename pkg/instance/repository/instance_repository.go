@@ -55,7 +55,7 @@ type InstanceRepository interface {
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
-	UpdateLoggedOut(id, jid, reason, credentialFingerprint string) error
+	UpdateLoggedOut(id, jid, reason, credentialFingerprint, executingHost string) error
 	UpdateConnectionSettings(context.Context, *instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
@@ -204,7 +204,7 @@ func (i *instanceRepository) UpdateDisconnected(id string, clearEvents bool) err
 	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
 }
 
-func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerprint string) error {
+func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerprint, executingHost string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
@@ -227,7 +227,11 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerpr
 			if err := lockQRDevice(tx, jid); err != nil {
 				return err
 			}
-			if err := retainQRLogoutCleanup(tx, &instance, jid, credentialFingerprint); err != nil {
+			owner := instance.ClientName
+			if owner == "" {
+				owner = executingHost
+			}
+			if err := retainQRLogoutCleanup(tx, id, owner, jid, credentialFingerprint); err != nil {
 				return err
 			}
 		}

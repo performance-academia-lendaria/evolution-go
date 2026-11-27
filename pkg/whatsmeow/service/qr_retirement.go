@@ -394,7 +394,7 @@ func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid, credentia
 	if !established && run.pairingWriteJID != jid {
 		return false, nil
 	}
-	err := w.instanceRepository.UpdateLoggedOut(id, jid, "", credentialFingerprint)
+	err := w.instanceRepository.UpdateLoggedOut(id, jid, "", credentialFingerprint, w.config.ClientName)
 	if errors.Is(err, gorm.ErrRecordNotFound) && !established && pending == nil {
 		return false, nil
 	}

@@ -676,17 +676,23 @@ func TestHistoryUsesDedicatedConnection(t *testing.T) {
 	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{subject}}); err != nil {
 		t.Fatal(err)
 	}
-	// The legacy connection is live, but the separate connection for this
-	// attempt cannot open. History must never fall back to that legacy socket.
+	// The configured seed is down. Open a new connection to the active peer.
 	publisher := natsProducer{url: "nats://127.0.0.1:0", conn: legacy}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := publisher.PublishHistory(ctx, subject, []byte("fixture"), "fixture"); err == nil {
-		t.Fatal("history escaped through the shared reconnecting connection")
+	before := legacy.Stats().OutMsgs
+	if err := publisher.ValidateHistory(ctx, subject); err != nil {
+		t.Fatalf("history validation could not reach the active peer: %v", err)
+	}
+	if err := publisher.PublishHistory(ctx, subject, []byte("fixture"), "fixture"); err != nil {
+		t.Fatalf("history could not reach the active peer: %v", err)
+	}
+	if legacy.Stats().OutMsgs != before {
+		t.Fatal("history used the shared reconnecting connection")
 	}
 	info, err := js.StreamInfo(stream, nats.Context(ctx))
-	if err != nil || info.State.Msgs != 0 {
-		t.Fatalf("shared connection published retained history: %v", err)
+	if err != nil || info.State.Msgs != 1 {
+		t.Fatalf("the active peer did not receive history: %v", err)
 	}
 }
 
@@ -721,6 +727,7 @@ func TestHistoryRejectsAStreamOnADifferentBroker(t *testing.T) {
 	defer listener.Close()
 	active := connectLegacyPeerFixture(t, listener)
 	defer active.Close()
+	listener.Close()
 	publisher := &natsProducer{url: target, conn: active}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
