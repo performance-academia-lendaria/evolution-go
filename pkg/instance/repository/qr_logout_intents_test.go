@@ -137,12 +137,12 @@ func TestQRLogoutIntentFallsBackToAProofNoticeWhenBothWritesAreSuppressed(t *tes
 	}
 }
 
-func TestQRLogoutIntentPreservesProofWhenPendingNoticeIsRejected(t *testing.T) {
-	t.Run("constraint", func(t *testing.T) { checkProofSurvivesPendingNoticeFailure(t, false) })
-	t.Run("timeout", func(t *testing.T) { checkProofSurvivesPendingNoticeFailure(t, true) })
+func TestQRLogoutIntentCommitsProofAndNoticeTogether(t *testing.T) {
+	t.Run("notice rejected rolls back the revocation", func(t *testing.T) { checkAtomicProofNotice(t, false) })
+	t.Run("no pending update required after insert", func(t *testing.T) { checkAtomicProofNotice(t, true) })
 }
 
-func checkProofSurvivesPendingNoticeFailure(t *testing.T, stall bool) {
+func checkAtomicProofNotice(t *testing.T, stall bool) {
 	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
@@ -165,8 +165,7 @@ func checkProofSurvivesPendingNoticeFailure(t *testing.T, stall bool) {
 			t.Error(err)
 		}
 	})
-	// The combined schedule rejects a notice without an intent, and the
-	// locked intent table cannot accept a write or satisfy that check.
+	// Force the proof-row outbox by preventing a separate intent write.
 	block := db.Begin()
 	defer block.Rollback()
 	if err := block.Exec("LOCK TABLE qr_logout_intents IN SHARE MODE").Error; err != nil {
@@ -174,12 +173,24 @@ func checkProofSurvivesPendingNoticeFailure(t *testing.T, stall bool) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
-	if current, err := NewInstanceRepository(db).RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !current || err == nil || ctx.Err() != nil {
-		t.Fatalf("pending notice rejection prevented a proof-only commit: %v", err)
+	repo := NewInstanceRepository(db)
+	changed, recordErr := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut")
+	if changed != stall || (recordErr == nil) != stall || ctx.Err() != nil {
+		t.Fatalf("unexpected revocation result: changed=%t, err=%v", changed, recordErr)
 	}
-	var retained int64
-	if err := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof).Count(&retained).Error; err != nil || retained != 1 {
-		t.Fatalf("the rejected notice discarded its revocation proof: %v", err)
+	instance, err := repo.GetInstanceByID(proof.InstanceID.String())
+	if err != nil || instance.Connected == stall {
+		t.Fatalf("the instance status did not follow the revocation transaction: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || (notice != nil) != stall {
+		t.Fatalf("the notice did not follow the revocation transaction: %v", err)
+	}
+	if !stall {
+		exists, err := qrHistoryRevocationExists(db, proof)
+		if err != nil || exists {
+			t.Fatalf("a rejected notice left a proof without its outbox: %v", err)
+		}
 	}
 }
 
@@ -396,6 +407,26 @@ func TestQRLogoutIntentRejectsUnloggedStorage(t *testing.T) {
 	notice, err := NewInstanceRepository(db).ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
 	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
 		t.Fatalf("the notice was lost when the intent table was unlogged: %v", err)
+	}
+}
+
+func TestQRLogoutOutboxRejectsUnloggedProofStorage(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec("ALTER TABLE qr_history_revocations SET UNLOGGED").Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("ALTER TABLE qr_history_revocations SET LOGGED").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	repo := NewInstanceRepository(db)
+	if err := repo.CheckQRHistoryRevocations(t.Context()); !errors.Is(err, ErrQRHistoryRevocationSchema) {
+		t.Fatalf("cutover accepted an unlogged proof outbox: %v", err)
+	}
+	if changed, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); changed || !errors.Is(err, ErrQRHistoryRevocationSchema) {
+		t.Fatalf("callback reported a durable revocation on an unlogged table: changed=%t, err=%v", changed, err)
 	}
 }
 
@@ -1537,61 +1568,41 @@ func TestQRLogoutIntentDirectRetryWaitsForTransientProofLock(t *testing.T) {
 	}
 }
 
-func TestQRLogoutIntentDirectRetryReadsIntentCommittedAfterProof(t *testing.T) {
+func TestQRLogoutPendingProofUsesMetadataCommittedBeforeDelivery(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
 	proof.OnConnect = nil
-	if err := db.Exec(`CREATE FUNCTION reject_test_combined_logout_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN RAISE EXCEPTION 'fixture rejects the combined insert'; END $$;
-		CREATE TRIGGER reject_test_combined_logout_insert BEFORE INSERT ON qr_history_revocations
-		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_test_combined_logout_insert()`).Error; err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := db.Exec("DROP TRIGGER reject_test_combined_logout_insert ON qr_history_revocations; DROP FUNCTION reject_test_combined_logout_insert()").Error; err != nil {
-			t.Error(err)
-		}
-	})
 	lock := db.Begin()
 	defer lock.Rollback()
 	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
 		t.Fatal(err)
 	}
-	attempts := 0
-	if err := db.Callback().Raw().Before("gorm:raw").Register("test:commit_intervening_intent", func(tx *gorm.DB) {
-		if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT pg_advisory_xact_lock(") {
-			return
-		}
-		attempts++
-		if attempts != 2 {
-			return
-		}
-		if err := lock.Commit().Error; err != nil {
-			tx.AddError(err)
-			return
-		}
-		earlier := false
-		intent := proof
-		intent.OnConnect = &earlier
-		err := db.Transaction(func(writer *gorm.DB) error {
-			_, err := recordQRLogoutIntent(writer, intent)
-			return err
-		})
-		if err != nil {
-			tx.AddError(err)
-		}
+	repo := NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	known := false
+	proof.OnConnect = &known
+	if err := db.Transaction(func(writer *gorm.DB) error {
+		_, err := recordQRLogoutIntent(writer, proof)
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	repo := NewInstanceRepository(db)
-	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
-		t.Fatal(err)
-	}
 	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
-	if err != nil || notice == nil || notice.OnConnect == nil || *notice.OnConnect {
-		t.Fatalf("direct scheduling ignored the intent committed after the proof: %v", err)
+	if err != nil || notice == nil {
+		t.Fatalf("could not claim the pending proof notice: %v", err)
+	}
+	if err := repo.WithQRLogoutAssignment(t.Context(), notice, func(_ *instance_model.Instance, metadata *bool) error {
+		if metadata == nil || *metadata {
+			return errors.New("delivery ignored the metadata committed after the proof")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

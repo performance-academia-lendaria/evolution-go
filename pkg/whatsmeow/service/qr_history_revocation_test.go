@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
@@ -59,6 +60,27 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 	}
 	repo := instance_repository.NewInstanceRepository(db)
 	if childID != "" {
+		if os.Getenv("EVOLUTION_QR_ATOMIC_LOGOUT") == "1" {
+			instance, err := repo.GetInstanceByID(childID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			onConnect := true
+			proof := instance_model.QRHistoryRevocation{
+				InstanceID: uuid.MustParse(childID), ClientName: instance.ClientName, JID: instance.Jid,
+				AuthStoreID: *instance.QRAuthStoreID, AuthGeneration: *instance.QRAuthGeneration,
+				CredentialFingerprint: *instance.QRCredentialFingerprint, NotifyLogout: true, OnConnect: &onConnect,
+			}
+			// The child has no authentication store. Even an error after a
+			// committed offline change must leave enough for a fresh worker.
+			_, _ = repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut")
+			if saved, err := repo.GetInstanceByID(childID); err != nil || saved.Connected {
+				t.Fatalf("the child did not commit the offline change: %v", err)
+			}
+			fmt.Println(revocationCommitted)
+			time.Sleep(30 * time.Second)
+			return
+		}
 		if os.Getenv("EVOLUTION_QR_LOGOUT_CLAIM") == "1" {
 			job, err := repo.ClaimQRLogoutNotification(t.Context(), receiptTestOwner, logoutClaimLease)
 			if err != nil || job == nil || job.InstanceID.String() != childID {
@@ -105,6 +127,9 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 	if err := db.Exec(instance_repository.QRHistoryRevocationSchema).Error; err != nil {
 		t.Fatal(err)
 	}
+	t.Run("atomic instance outbox", func(t *testing.T) {
+		checkAtomicLogoutAfterProcessDeath(t, db, schema)
+	})
 	for _, dialect := range []string{"sqlite", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			ctx := t.Context()
@@ -969,6 +994,85 @@ func checkAuthDeliveryFence(t *testing.T, queue *qrauth.HistoryQueue, job *qraut
 	close(release)
 	if err := <-result; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func checkAtomicLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, schema string) {
+	t.Helper()
+	ctx := t.Context()
+	id, storeID, generation := uuid.New(), uuid.New(), uuid.New()
+	fingerprint := strings.Repeat("a", 64)
+	owner := "atomic-logout-" + id.String()
+	received := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event struct {
+			Event      string
+			InstanceID string
+			Data       struct{ OnConnect bool }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil ||
+			event.Event != "LoggedOut" || event.InstanceID != id.String() || !event.Data.OnConnect {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		received <- r.Header.Get("Idempotency-Key")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	if err := db.Create(&instance_model.Instance{
+		Id: id.String(), Name: id.String(), Token: id.String(), ClientName: owner, Connected: true,
+		Jid: "15551234567:42@s.whatsapp.net", Events: "CONNECTION", Webhook: server.URL,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE instances SET qr_auth_store_id = ?, qr_auth_generation = ?, qr_credential_fingerprint = ? WHERE id = ?",
+		storeID, generation, fingerprint, id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION reject_separate_atomic_logout_write() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'fixture rejects scheduling outside the proof insert'; END $$;
+		CREATE TRIGGER reject_atomic_logout_due BEFORE INSERT OR UPDATE OF notification_due_at ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION reject_separate_atomic_logout_write();
+		CREATE TRIGGER reject_atomic_logout_pending_update BEFORE UPDATE OF notification_pending_at ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_pending_at IS NOT NULL) EXECUTE FUNCTION reject_separate_atomic_logout_write()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec(`DROP TRIGGER reject_atomic_logout_due ON qr_history_revocations;
+		DROP TRIGGER reject_atomic_logout_pending_update ON qr_history_revocations; DROP FUNCTION reject_separate_atomic_logout_write()`)
+	lock := db.Begin()
+	defer lock.Rollback()
+	if err := lock.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	killAfterQRHistoryRevocation(t, schema, id, "EVOLUTION_QR_ATOMIC_LOGOUT=1")
+	repo := instance_repository.NewInstanceRepository(db)
+	if saved, err := repo.GetInstanceByID(id.String()); err != nil || saved.Connected {
+		t.Fatalf("the instance did not stay disconnected after process death: %v", err)
+	}
+	if err := db.Exec("ALTER TABLE qr_history_revocations DISABLE TRIGGER reject_atomic_logout_due").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{ClientName: owner, LogDirectory: t.TempDir()}
+	worker := &whatsmeowService{
+		config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		webhookProducer: webhook_producer.NewWebhookProducer("", nil),
+	}
+	if delivered, err := worker.deliverNextQRLogout(ctx, owner); err != nil || !delivered {
+		t.Fatalf("a new worker could not recover the committed LoggedOut notice: %v", err)
+	}
+	select {
+	case key := <-received:
+		if key == "" {
+			t.Fatal("the recovered webhook had no idempotency key")
+		}
+	default:
+		t.Fatal("the recovered notice did not reach the webhook")
+	}
+	if delivered, err := worker.deliverNextQRLogout(ctx, owner); err != nil || delivered {
+		t.Fatalf("the completed notice was still available: delivered=%t, err=%v", delivered, err)
 	}
 }
 

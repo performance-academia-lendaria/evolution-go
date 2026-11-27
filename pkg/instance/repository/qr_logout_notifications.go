@@ -43,7 +43,6 @@ const qrLogoutCallbackStatementLimit = 500 * time.Millisecond
 const qrLogoutRelayStatementLimit = 2 * time.Second
 const qrLogoutRelayRetryStatementLimit = 8 * time.Second
 const qrLogoutRevocationCommitReserve = 100 * time.Millisecond
-const qrLogoutShortCommitReserve = 25 * time.Millisecond
 const qrLogoutFallbackBudgetDivisor = 5
 const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 const qrLogoutProofWriteReserve = 8 * time.Second
@@ -93,48 +92,28 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 	})
 }
 
-func tryScheduleNewQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	// The combined write inserts the same proof as the fallback. Give it the
-	// proof's time allowance so a slow insert does not have to run twice.
-	commitReserve := qrLogoutRevocationCommitReserve
-	if deadline, bounded := tx.Statement.Context.Deadline(); bounded {
-		remaining := time.Until(deadline)
-		if remaining <= 2*qrLogoutRevocationCommitReserve {
-			return context.DeadlineExceeded
-		}
-		commitReserve = min(commitReserve, max(qrLogoutShortCommitReserve, remaining/80))
-	}
-	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, commitReserve, func(schedule *gorm.DB) error {
-		return insertQRHistoryRevocation(schedule, proof, true, true, false)
-	})
-}
-
 func stagePendingQRLogoutProofNotice(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	// The proof is already inserted. Keep time to commit it if this optional
-	// status update is rejected or times out.
-	return withQRLogoutSavepoint(tx, 50*time.Millisecond, qrLogoutWriteBudgetDivisor, qrLogoutShortCommitReserve, func(stage *gorm.DB) error {
-		scope := func() *gorm.DB {
-			return qrHistoryScope(stage.Model(&instance_model.QRHistoryRevocation{}), &proof).
-				Where("client_name = ?", proof.ClientName)
-		}
-		if err := updateExistingInstance(scope().Updates(map[string]any{
-			"on_connect":              proof.OnConnect,
-			"notification_pending_at": gorm.Expr("statement_timestamp()"),
-		})); err != nil {
-			return err
-		}
-		var retained instance_model.QRHistoryRevocation
-		return scope().Where("isfinite(notification_pending_at)").Select("instance_id").Take(&retained).Error
-	})
+	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
+	if err := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
+		Where("client_name = ? AND notification_completed_at IS NULL AND EXISTS (?)", proof.ClientName, current).
+		Where("isfinite(notification_due_at) IS NOT TRUE").
+		Updates(map[string]any{
+			"on_connect":              gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect),
+			"notification_due_at":     nil,
+			"notification_pending_at": gorm.Expr("CASE WHEN isfinite(notification_pending_at) THEN notification_pending_at ELSE statement_timestamp() END"),
+		}).Error; err != nil {
+		return err
+	}
+	return verifyPendingQRLogoutProofNotice(tx, proof)
 }
 
-func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation, waitForProof bool) error {
+func tryScheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
 	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, qrLogoutRevocationCommitReserve, func(schedule *gorm.DB) error {
-		completed, err := lockQRLogoutNotificationProof(schedule, proof, waitForProof)
+		completed, err := lockQRLogoutNotificationProof(schedule, proof, true)
 		if err != nil || completed {
 			return err
 		}
-		// A replay may have recorded an intent after the proof transaction committed.
+		// An older intent may already contain the first known metadata.
 		intent := proof
 		intent.OnConnect = nil
 		metadataPending, err := tryRestoreQRLogoutIntentMetadata(schedule, &intent)
@@ -166,23 +145,32 @@ func lockQRLogoutNotificationProof(tx *gorm.DB, proof instance_model.QRHistoryRe
 }
 
 func verifyQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	durable, err := qrLogoutNotificationScheduled(tx, proof)
+	return verifyQRLogoutNotice(tx, proof, false)
+}
+
+func verifyPendingQRLogoutProofNotice(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	return verifyQRLogoutNotice(tx, proof, true)
+}
+
+func verifyQRLogoutNotice(tx *gorm.DB, proof instance_model.QRHistoryRevocation, includePending bool) error {
+	durable, err := qrLogoutNoticeRetained(tx, proof, includePending)
 	if err == nil && !durable {
-		return errors.New("QR logout notification was not scheduled")
+		return errors.New("QR logout notification was not retained")
 	}
 	return err
 }
 
 func (i *instanceRepository) HasScheduledQRLogoutNotification(ctx context.Context, proof instance_model.QRHistoryRevocation) (bool, error) {
-	return qrLogoutNotificationScheduled(i.db.WithContext(ctx), proof)
+	return qrLogoutNoticeRetained(i.db.WithContext(ctx), proof, false)
 }
 
-func qrLogoutNotificationScheduled(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
+func qrLogoutNoticeRetained(tx *gorm.DB, proof instance_model.QRHistoryRevocation, includePending bool) (bool, error) {
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 	retained := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
 		Select("1").Where("client_name = ?", proof.ClientName).
 		Where(`(notification_completed_at IS NOT NULL OR NOT EXISTS (?) OR
-			(isfinite(notification_due_at) AND (NOT ? OR on_connect IS NOT NULL)))`, current, proof.OnConnect != nil)
+			((isfinite(notification_due_at) OR (? AND isfinite(notification_pending_at)))
+				AND (NOT ? OR on_connect IS NOT NULL)))`, current, includePending, proof.OnConnect != nil)
 	var durable bool
 	err := tx.Raw("SELECT EXISTS (?)", retained).Scan(&durable).Error
 	return durable, err

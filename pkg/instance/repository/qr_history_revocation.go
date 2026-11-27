@@ -3,7 +3,6 @@ package instance_repository
 import (
 	"context"
 	"errors"
-	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
@@ -20,6 +19,7 @@ func qrHistoryRevocationTable(db *gorm.DB) (bool, error) {
 		SELECT 1 FROM pg_catalog.pg_class AS revocation
 		JOIN pg_catalog.pg_class AS instance ON instance.relnamespace = revocation.relnamespace
 		WHERE revocation.oid = pg_catalog.to_regclass('qr_history_revocations')
+		AND revocation.relpersistence = 'p'
 		AND instance.oid = pg_catalog.to_regclass('instances'))`).Scan(&colocated).Error
 	return colocated, err
 }
@@ -109,9 +109,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	// status of a replacement connection.
 	var updated bool
 	var pending bool
-	var proofNotice bool
 	var notificationFields bool
-	var existing bool
 	var notificationErr error
 	err := i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
 		available, err := qrHistoryRevocationTable(tx)
@@ -129,7 +127,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil {
 			return err
 		}
-		existing, err = qrHistoryRevocationExists(tx, job)
+		existing, err := qrHistoryRevocationExists(tx, job)
 		if err != nil {
 			return err
 		}
@@ -138,48 +136,25 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			pending, notificationErr = tryRecordQRLogoutIntent(tx, job, !existing)
 		}
 		if !existing {
-			if notificationFields && notificationErr != nil {
-				// Without an intent, a fresh proof can still carry the scheduled
-				// notice in the same commit. Keep time for a proof-only fallback.
-				if err := tryScheduleNewQRLogoutNotification(tx, job); err == nil {
-					notificationErr = nil
-					return nil
-				} else {
-					notificationErr = errors.Join(notificationErr, err)
-				}
+			// A failed intent write makes the proof itself the outbox. The
+			// proof, pending notice and offline state share one commit.
+			pendingNotice := notificationFields && notificationErr != nil
+			if err := insertQRHistoryRevocation(tx, job, notificationFields, pendingNotice); err != nil {
+				return errors.Join(notificationErr, err)
 			}
-			if notificationFields && notificationErr != nil {
-				if deadline, bounded := ctx.Deadline(); bounded && time.Until(deadline) <= 2*qrLogoutRevocationCommitReserve {
-					// A slow proof may use the remaining time. Store the pending
-					// notice in that same insert when there is no time for an update.
-					err := tx.Transaction(func(fallback *gorm.DB) error {
-						return insertQRHistoryRevocation(fallback, job, true, false, true)
-					})
-					if err == nil {
-						proofNotice = true
-						return nil
-					}
-					notificationErr = errors.Join(notificationErr, err)
-				}
-			}
-			if err := insertQRHistoryRevocation(tx, job, notificationFields, false, false); err != nil {
-				return err
-			}
-			if notificationFields && notificationErr != nil {
-				err := stagePendingQRLogoutProofNotice(tx, job)
-				proofNotice = err == nil
-				notificationErr = errors.Join(notificationErr, err)
+			if pendingNotice {
+				notificationErr = nil
 			}
 			return nil
 		}
 		if notificationFields && notificationErr != nil {
-			// Try to make the notice durable with the offline change while the
-			// instance is still locked. A failed attempt rolls back to its savepoint.
-			if err := tryScheduleQRLogoutNotification(tx, job, false); err == nil {
-				notificationErr = nil
-			} else {
-				notificationErr = errors.Join(notificationErr, err)
+			// A proof recorded previously may still need its first notice.
+			if err := tryScheduleQRLogoutNotification(tx, job); err != nil {
+				if stageErr := stagePendingQRLogoutProofNotice(tx, job); stageErr != nil {
+					return errors.Join(notificationErr, err, stageErr)
+				}
 			}
+			notificationErr = nil
 		}
 		return nil
 	})
@@ -194,21 +169,12 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		}
 		return updated, nil
 	}
-	if !notificationFields {
-		if errors.Is(notificationErr, ErrQRLogoutIntentSchema) {
-			return updated, ErrQRLogoutNotificationSchema
-		}
-		return updated, errors.Join(ErrQRLogoutNotificationSchema, notificationErr)
+	// A host using the legacy schema leaves notification recovery to the
+	// authentication store or the live callback until cutover completes.
+	if errors.Is(notificationErr, ErrQRLogoutIntentSchema) {
+		return updated, ErrQRLogoutNotificationSchema
 	}
-	// The intent store could not accept the notice. Direct scheduling in a
-	// separate transaction preserves the proof even if that attempt also fails.
-	err = i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
-		return tryScheduleQRLogoutNotification(tx, job, true)
-	})
-	if err == nil || proofNotice {
-		return updated, nil
-	}
-	return updated, errors.Join(err, notificationErr)
+	return updated, errors.Join(ErrQRLogoutNotificationSchema, notificationErr)
 }
 
 func qrHistoryRevocationExists(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (bool, error) {
@@ -219,7 +185,7 @@ func qrHistoryRevocationExists(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 	return retained, err
 }
 
-func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevocation, notificationFields, schedule, pendingNotice bool) error {
+func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevocation, notificationFields, pendingNotice bool) error {
 	values := map[string]any{
 		"instance_id": proof.InstanceID, "auth_store_id": proof.AuthStoreID, "auth_generation": proof.AuthGeneration,
 		"jid": proof.JID, "credential_fingerprint": proof.CredentialFingerprint, "client_name": proof.ClientName,
@@ -242,26 +208,17 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		values["notification_webhook_payload"] = nil
 		values["notification_webhook_payload_finalized"] = nil
 	}
-	if schedule {
+	if pendingNotice {
 		assignment := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 		values["on_connect"] = proof.OnConnect
-		values["notification_due_at"] = gorm.Expr("CASE WHEN EXISTS (?) THEN statement_timestamp() END", assignment)
-	}
-	if pendingNotice {
-		values["on_connect"] = proof.OnConnect
-		values["notification_pending_at"] = gorm.Expr("statement_timestamp()")
+		values["notification_pending_at"] = gorm.Expr("CASE WHEN EXISTS (?) THEN statement_timestamp() END", assignment)
 	}
 	insert := tx.Table("qr_history_revocations").Clauses(clause.OnConflict{DoNothing: true}).Create(values)
 	if insert.Error != nil {
 		return insert.Error
 	}
-	if schedule {
-		return verifyQRLogoutNotification(tx, proof)
-	}
 	if pendingNotice {
-		var retained instance_model.QRHistoryRevocation
-		return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
-			Where("isfinite(notification_pending_at)").Select("instance_id").Take(&retained).Error
+		return verifyPendingQRLogoutProofNotice(tx, proof)
 	}
 	retained, err := qrHistoryRevocationExists(tx, proof)
 	if err != nil {
