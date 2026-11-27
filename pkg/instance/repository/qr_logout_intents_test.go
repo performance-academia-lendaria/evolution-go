@@ -169,6 +169,62 @@ func TestQRLogoutOutboxSchedulesAtomicallyWhenPendingFormIsRejected(t *testing.T
 	}
 }
 
+func TestQRLogoutOutboxSchedulesAtomicallyWhenPendingInsertStalls(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION stall_test_pending_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(1); RETURN NEW; END $$;
+		CREATE TRIGGER stall_test_pending_insert BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_pending_at IS NOT NULL) EXECUTE FUNCTION stall_test_pending_insert()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER stall_test_pending_insert ON qr_history_revocations; DROP FUNCTION stall_test_pending_insert()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	block := db.Begin()
+	defer block.Rollback()
+	if err := block.Exec("LOCK TABLE qr_logout_intents IN SHARE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 450*time.Millisecond)
+	defer cancel()
+	repo := NewInstanceRepository(db)
+	if changed, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); !changed || err != nil {
+		t.Fatalf("a stalled pending insert prevented the scheduled fallback: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil {
+		t.Fatalf("the scheduled fallback did not commit a recoverable notice: %v", err)
+	}
+}
+
+func TestQRLogoutOutboxStagesExistingProofDuringIndexMaintenance(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	repo := NewInstanceRepository(db)
+	initial := proof
+	initial.NotifyLogout = false
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), initial, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	maintenance := db.Begin()
+	defer maintenance.Rollback()
+	if err := maintenance.Exec("LOCK TABLE qr_history_revocations IN SHARE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
+		t.Fatalf("index maintenance blocked an intent that did not need a proof write: %v", err)
+	}
+	var retained int64
+	if err := qrHistoryScope(db.Table(qrLogoutIntentTableName), &proof).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("the intent was not staged during index maintenance: %v", err)
+	}
+}
+
 func checkAtomicProofNotice(t *testing.T, stall bool) {
 	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
@@ -445,6 +501,13 @@ func TestQRLogoutOutboxRejectsUnloggedProofStorage(t *testing.T) {
 	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Exec("UPDATE qr_history_revocations SET notification_due_at = statement_timestamp(), on_connect = ? WHERE instance_id = ?",
+		proof.OnConnect, proof.InstanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if scheduled, err := repo.HasScheduledQRLogoutNotification(t.Context(), proof); err != nil || !scheduled {
+		t.Fatalf("the logged notice was not ready for handoff: %v", err)
+	}
 	if err := db.Exec("ALTER TABLE qr_history_revocations SET UNLOGGED").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -455,6 +518,9 @@ func TestQRLogoutOutboxRejectsUnloggedProofStorage(t *testing.T) {
 	})
 	if err := repo.CheckQRHistoryRevocations(t.Context()); !errors.Is(err, ErrQRHistoryRevocationSchema) {
 		t.Fatalf("cutover accepted an unlogged proof outbox: %v", err)
+	}
+	if scheduled, err := repo.HasScheduledQRLogoutNotification(t.Context(), proof); err != nil || scheduled {
+		t.Fatalf("an unlogged notice incorrectly acknowledged its auth copy: %v", err)
 	}
 	if changed, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); changed || !errors.Is(err, ErrQRHistoryRevocationSchema) {
 		t.Fatalf("callback reported a durable revocation on an unlogged table: changed=%t, err=%v", changed, err)

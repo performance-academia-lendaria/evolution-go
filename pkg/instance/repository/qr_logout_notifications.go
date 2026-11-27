@@ -93,6 +93,18 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 	})
 }
 
+func tryInsertPendingQRLogoutProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	// Both forms insert the same proof. Give the common write most of the
+	// deadline, with time for a scheduled insert if only the pending form stalls.
+	reserve := 25 * time.Millisecond
+	if deadline, bounded := tx.Statement.Context.Deadline(); bounded {
+		reserve = max(time.Millisecond, min(reserve, time.Until(deadline)/20))
+	}
+	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, reserve, func(pending *gorm.DB) error {
+		return insertQRHistoryRevocation(pending, proof, true, qrProofPendingNotice)
+	})
+}
+
 func stagePendingQRLogoutProofNotice(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 	if err := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
@@ -169,6 +181,8 @@ func qrLogoutNoticeRetained(tx *gorm.DB, proof instance_model.QRHistoryRevocatio
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 	retained := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).
 		Select("1").Where("client_name = ?", proof.ClientName).
+		Where(`EXISTS (SELECT 1 FROM pg_catalog.pg_class
+			WHERE oid = pg_catalog.to_regclass('qr_history_revocations') AND relpersistence = 'p')`).
 		Where(`(notification_completed_at IS NOT NULL OR NOT EXISTS (?) OR
 			((isfinite(notification_due_at) OR (? AND isfinite(notification_pending_at)))
 				AND (NOT ? OR on_connect IS NOT NULL)))`, current, includePending, proof.OnConnect != nil)

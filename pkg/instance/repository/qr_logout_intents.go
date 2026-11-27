@@ -391,7 +391,7 @@ func handoffQRLogoutIntent(tx *gorm.DB, intent instance_model.QRHistoryRevocatio
 	if !available {
 		return false, ErrQRLogoutNotificationSchema
 	}
-	if err := lockLoggedQRHistoryRevocations(tx); err != nil {
+	if err := lockLoggedQRHistoryRevocations(tx, true); err != nil {
 		return false, err
 	}
 	completed, err := lockQRLogoutNotificationProof(tx, intent, false)
