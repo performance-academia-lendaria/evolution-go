@@ -95,9 +95,17 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 }
 
 func tryInsertPendingQRLogoutProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	insert := func(pending *gorm.DB) error {
+		return insertQRHistoryRevocation(pending, proof, true, qrProofPendingNotice)
+	}
 	reserve := 50 * time.Millisecond
 	if deadline, bounded := tx.Statement.Context.Deadline(); bounded {
 		remaining := time.Until(deadline)
+		if remaining <= 2*qrLogoutRevocationCommitReserve {
+			// Let the one-statement proof use the caller's deadline. A
+			// savepoint still lets an immediate rejection try the other form.
+			return tx.Transaction(insert)
+		}
 		if remaining < time.Second {
 			// Subsecond callers split the time above the minimum proof budget
 			// so a stalled pending-only write leaves time for the alternative.
@@ -108,9 +116,7 @@ func tryInsertPendingQRLogoutProof(tx *gorm.DB, proof instance_model.QRHistoryRe
 			reserve = max(reserve, remaining-qrLogoutProofWriteReserve)
 		}
 	}
-	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, reserve, func(pending *gorm.DB) error {
-		return insertQRHistoryRevocation(pending, proof, true, qrProofPendingNotice)
-	})
+	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, reserve, insert)
 }
 
 func stagePendingQRLogoutProofNotice(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
