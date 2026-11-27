@@ -123,7 +123,7 @@ const (
 	qrHistoryRevocationsRelayLock = "LOCK TABLE qr_history_revocations IN ROW EXCLUSIVE MODE NOWAIT"
 )
 
-// Caller must already hold the instance lock and establish that the table exists.
+// Caller must establish that the table exists before taking the lock.
 func lockLoggedQRHistoryRevocations(tx *gorm.DB, lockSQL string) error {
 	lockCtx, cancel := context.WithTimeout(tx.Statement.Context, qrLogoutProofWriteReserve)
 	defer cancel()
@@ -179,7 +179,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			// A failed intent write makes the proof itself the outbox. The
 			// proof, pending notice and offline state share one commit.
 			if notificationFields && notificationErr != nil {
-				pendingErr := tryInsertPendingQRLogoutProof(tx, job, notificationErr)
+				pendingErr := tryInsertPendingQRLogoutProof(tx, job)
 				if pendingErr != nil {
 					// Some layouts accept a scheduled notice but reject the
 					// pending form. This insert must still include the notice.
@@ -327,6 +327,9 @@ func (i *instanceRepository) ClaimQRHistoryRevocation(ctx context.Context, owner
 		if err != nil || !available {
 			return err
 		}
+		if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsWriteLock); err != nil {
+			return err
+		}
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("client_name = ? AND completed_at IS NULL AND retry_at <= statement_timestamp()", owner).
 			Order("retry_at, instance_id").Take(&job).Error; err != nil {
@@ -341,7 +344,7 @@ func (i *instanceRepository) ClaimQRHistoryRevocation(ctx context.Context, owner
 			"retry_at": gorm.Expr("statement_timestamp() + interval '30 seconds'"),
 		}).Error
 	})
-	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && job.ClaimID == nil) {
+	if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, ErrQRHistoryRevocationSchema) || (err == nil && job.ClaimID == nil) {
 		return nil, nil
 	}
 	if err != nil {

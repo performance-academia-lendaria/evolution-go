@@ -94,20 +94,19 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 	})
 }
 
-func tryInsertPendingQRLogoutProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation, intentErr error) error {
-	reserve := 150 * time.Millisecond
+func tryInsertPendingQRLogoutProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	reserve := 50 * time.Millisecond
 	if deadline, bounded := tx.Statement.Context.Deadline(); bounded {
 		remaining := time.Until(deadline)
-		// Both forms write the proof. If writing the intent already timed out,
-		// leave more time for the first proof write to complete under load.
-		var pgError interface{ SQLState() string }
-		if errors.As(intentErr, &pgError) && pgError.SQLState() == "57014" {
-			reserve = 85 * time.Millisecond
+		if remaining < time.Second {
+			// Subsecond callers split the time above the minimum proof budget
+			// so a stalled pending-only write leaves time for the alternative.
+			reserve = max(5*time.Millisecond, min(150*time.Millisecond, (remaining-150*time.Millisecond)/2))
+		} else {
+			// Both forms write the proof. Give that common write its budget
+			// and leave any time beyond it for the scheduled fallback.
+			reserve = max(reserve, remaining-qrLogoutProofWriteReserve)
 		}
-		reserve = max(reserve, remaining-qrLogoutProofWriteReserve)
-		// Keep very short deadlines viable by splitting only the time
-		// above the minimum budget for writing the pending proof.
-		reserve = max(5*time.Millisecond, min(reserve, (remaining-150*time.Millisecond)/2))
 	}
 	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, reserve, func(pending *gorm.DB) error {
 		return insertQRHistoryRevocation(pending, proof, true, qrProofPendingNotice)
@@ -231,6 +230,9 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 		if err != nil || !colocated {
 			return err
 		}
+		if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsWriteLock); err != nil {
+			return err
+		}
 		available, err := qrLogoutSchemaPresent(tx)
 		if err != nil || !available {
 			return err
@@ -286,7 +288,7 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 		}
 		return nil
 	})
-	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && job.NotificationClaimID == uuid.Nil) {
+	if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, ErrQRHistoryRevocationSchema) || (err == nil && job.NotificationClaimID == uuid.Nil) {
 		return nil, nil
 	}
 	if err != nil {

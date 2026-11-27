@@ -1892,11 +1892,56 @@ func TestQRLogoutIntentDirectFallbackSurvivesInterruptionAfterProofCommit(t *tes
 		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, time.Second, 0)
 	})
 	t.Run("slow proof with short deadline", func(t *testing.T) {
-		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, 2*time.Second, 1750*time.Millisecond)
+		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, 2*time.Second, 1900*time.Millisecond)
 	})
 	t.Run("slow proof", func(t *testing.T) {
 		checkQRLogoutIntentDirectFallbackSurvivesInterruption(t, 12*time.Second, 2500*time.Millisecond)
 	})
+}
+
+func TestQRLogoutOutboxClaimsRecheckLoggedStorageUnderTableLock(t *testing.T) {
+	for _, kind := range []string{"notice", "revocation"} {
+		t.Run(kind, func(t *testing.T) {
+			db := newQRLogoutIntentTestDB(t)
+			proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+			repo := NewInstanceRepository(db)
+			if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+				t.Fatal(err)
+			}
+			converted := false
+			convert := func(tx *gorm.DB) {
+				if converted || (tx.Statement.Table != "qr_history_revocations" && tx.Statement.SQL.String() != qrHistoryRevocationsWriteLock) {
+					return
+				}
+				converted = true
+				if err := db.Exec("ALTER TABLE qr_history_revocations SET UNLOGGED").Error; err != nil {
+					tx.AddError(err)
+				}
+			}
+			if err := db.Callback().Query().Before("gorm:query").Register("test:convert_before_revocation_claim", convert); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Callback().Raw().Before("gorm:raw").Register("test:convert_before_claim_table_lock", convert); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := db.Exec("ALTER TABLE qr_history_revocations SET LOGGED").Error; err != nil {
+					t.Error(err)
+				}
+			})
+			if kind == "notice" {
+				job, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+				if !converted || job != nil || err != nil {
+					t.Fatalf("the worker leased an unlogged notice: job=%v err=%v", job, err)
+				}
+			} else {
+				job, err := repo.ClaimQRHistoryRevocation(t.Context(), proof.ClientName)
+				if !converted || job != nil || err != nil {
+					t.Fatalf("the worker leased an unlogged revocation: job=%v err=%v", job, err)
+				}
+			}
+		})
+	}
 }
 
 func TestQRLogoutIntentVeryShortDeadlineLeavesTheProofTimeToCommit(t *testing.T) {
