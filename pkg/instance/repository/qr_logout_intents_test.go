@@ -177,7 +177,7 @@ func TestQRLogoutOutboxSchedulesAtomicallyWhenPendingInsertStalls(t *testing.T) 
 		CREATE TRIGGER stall_test_pending_insert BEFORE INSERT ON qr_history_revocations
 		FOR EACH ROW WHEN (NEW.notification_pending_at IS NOT NULL) EXECUTE FUNCTION stall_test_pending_insert();
 		CREATE FUNCTION delay_test_scheduled_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN PERFORM pg_sleep(0.05); RETURN NEW; END $$;
+		BEGIN PERFORM pg_sleep(0.10); RETURN NEW; END $$;
 		CREATE TRIGGER delay_test_scheduled_insert BEFORE INSERT ON qr_history_revocations
 		FOR EACH ROW WHEN (NEW.notification_due_at IS NOT NULL) EXECUTE FUNCTION delay_test_scheduled_insert()`).Error; err != nil {
 		t.Fatal(err)
@@ -205,11 +205,46 @@ func TestQRLogoutOutboxSchedulesAtomicallyWhenPendingInsertStalls(t *testing.T) 
 	}
 }
 
+func TestQRLogoutOutboxRejectsUnclaimablePendingNotice(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`CREATE FUNCTION hide_test_pending_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN NEW.notification_due_at := 'infinity'; RETURN NEW; END $$;
+		CREATE TRIGGER hide_test_pending_notice BEFORE INSERT ON qr_history_revocations
+		FOR EACH ROW WHEN (NEW.notification_pending_at IS NOT NULL) EXECUTE FUNCTION hide_test_pending_notice()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec(`DROP TRIGGER hide_test_pending_notice ON qr_history_revocations;
+			DROP FUNCTION hide_test_pending_notice()`).Error; err != nil {
+			t.Error(err)
+		}
+	})
+	block := db.Begin()
+	defer block.Rollback()
+	if err := block.Exec("LOCK TABLE qr_logout_intents IN SHARE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	repo := NewInstanceRepository(db)
+	if changed, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !changed || err != nil {
+		t.Fatalf("the scheduled fallback could not retain the proof and notice: %v", err)
+	}
+	if notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute); err != nil || notice == nil {
+		t.Fatalf("the transaction accepted a notice a worker could not claim: %v", err)
+	}
+}
+
 func TestQRLogoutOutboxWaitsForBriefIndexMaintenanceOnFreshProof(t *testing.T) {
+	t.Run("share", func(t *testing.T) { checkQRLogoutOutboxWaitsForMaintenance(t, "SHARE") })
+	t.Run("access exclusive", func(t *testing.T) { checkQRLogoutOutboxWaitsForMaintenance(t, "ACCESS EXCLUSIVE") })
+}
+
+func checkQRLogoutOutboxWaitsForMaintenance(t *testing.T, lockMode string) {
+	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
 	maintenance := db.Begin()
-	if err := maintenance.Exec("LOCK TABLE qr_history_revocations IN SHARE MODE").Error; err != nil {
+	if err := maintenance.Exec("LOCK TABLE qr_history_revocations IN " + lockMode + " MODE").Error; err != nil {
 		maintenance.Rollback()
 		t.Fatal(err)
 	}

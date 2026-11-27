@@ -118,7 +118,7 @@ func checkQRHistoryNotRevoked(tx *gorm.DB, instance *instance_model.Instance, re
 }
 
 const (
-	qrHistoryRevocationsReadLock  = "LOCK TABLE qr_history_revocations IN ACCESS SHARE MODE NOWAIT"
+	qrHistoryRevocationsReadLock  = "LOCK TABLE qr_history_revocations IN ACCESS SHARE MODE"
 	qrHistoryRevocationsWriteLock = "LOCK TABLE qr_history_revocations IN ROW EXCLUSIVE MODE"
 	qrHistoryRevocationsRelayLock = "LOCK TABLE qr_history_revocations IN ROW EXCLUSIVE MODE NOWAIT"
 )
@@ -179,7 +179,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			// A failed intent write makes the proof itself the outbox. The
 			// proof, pending notice and offline state share one commit.
 			if notificationFields && notificationErr != nil {
-				pendingErr := tryInsertPendingQRLogoutProof(tx, job)
+				pendingErr := tryInsertPendingQRLogoutProof(tx, job, notificationErr)
 				if pendingErr != nil {
 					// Some layouts accept a scheduled notice but reject the
 					// pending form. This insert must still include the notice.

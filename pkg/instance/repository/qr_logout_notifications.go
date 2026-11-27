@@ -43,10 +43,10 @@ const qrLogoutCallbackStatementLimit = 500 * time.Millisecond
 const qrLogoutRelayStatementLimit = 2 * time.Second
 const qrLogoutRelayRetryStatementLimit = 8 * time.Second
 const qrLogoutRevocationCommitReserve = 100 * time.Millisecond
-const qrLogoutScheduledFallbackReserve = 85 * time.Millisecond
 const qrLogoutFallbackBudgetDivisor = 5
 const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 const qrLogoutProofWriteReserve = 8 * time.Second
+const qrLogoutNoticeDueAt = "COALESCE(notification_due_at, notification_pending_at)"
 const qrLogoutIntentMetadataKey = "intent_metadata_pending"
 const qrLogoutConfirmedDestinations = `COALESCE(NULLIF(notification_confirmed_destinations, 'null'::jsonb), '{}'::jsonb)`
 const qrLogoutProgressWithoutMarker = `CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
@@ -94,14 +94,20 @@ func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitR
 	})
 }
 
-func tryInsertPendingQRLogoutProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
-	// Both forms insert the same proof. Give the common write most of the
-	// deadline, with time for a scheduled insert if only the pending form stalls.
-	reserve := qrLogoutScheduledFallbackReserve
+func tryInsertPendingQRLogoutProof(tx *gorm.DB, proof instance_model.QRHistoryRevocation, intentErr error) error {
+	reserve := 150 * time.Millisecond
 	if deadline, bounded := tx.Statement.Context.Deadline(); bounded {
-		// Keep the pending insert viable on short deadlines and give the
-		// scheduled fallback a larger share when the deadline allows it.
-		reserve = max(5*time.Millisecond, min(reserve, (time.Until(deadline)-150*time.Millisecond)/3))
+		remaining := time.Until(deadline)
+		// Both forms write the proof. If writing the intent already timed out,
+		// leave more time for the first proof write to complete under load.
+		var pgError interface{ SQLState() string }
+		if errors.As(intentErr, &pgError) && pgError.SQLState() == "57014" {
+			reserve = 85 * time.Millisecond
+		}
+		reserve = max(reserve, remaining-qrLogoutProofWriteReserve)
+		// Keep very short deadlines viable by splitting only the time
+		// above the minimum budget for writing the pending proof.
+		reserve = max(5*time.Millisecond, min(reserve, (remaining-150*time.Millisecond)/2))
 	}
 	return withQRLogoutSavepoint(tx, qrLogoutProofWriteReserve, 1, reserve, func(pending *gorm.DB) error {
 		return insertQRHistoryRevocation(pending, proof, true, qrProofPendingNotice)
@@ -187,7 +193,7 @@ func qrLogoutNoticeRetained(tx *gorm.DB, proof instance_model.QRHistoryRevocatio
 		Where(`EXISTS (SELECT 1 FROM pg_catalog.pg_class
 			WHERE oid = pg_catalog.to_regclass('qr_history_revocations') AND relpersistence = 'p')`).
 		Where(`(notification_completed_at IS NOT NULL OR NOT EXISTS (?) OR
-			((isfinite(notification_due_at) OR (? AND isfinite(notification_pending_at)))
+			(isfinite(CASE WHEN ? THEN `+qrLogoutNoticeDueAt+` ELSE notification_due_at END)
 				AND (NOT ? OR on_connect IS NOT NULL)))`, current, includePending, proof.OnConnect != nil)
 	var durable bool
 	err := tx.Raw("SELECT EXISTS (?)", retained).Scan(&durable).Error
@@ -240,8 +246,8 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 				Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 				Where(`client_name = ? AND notification_completed_at IS NULL
 					AND (notification_due_at IS NOT NULL OR notification_pending_at IS NOT NULL)
-					AND COALESCE(notification_due_at, notification_pending_at) <= statement_timestamp()`, owner).
-				Order("COALESCE(notification_due_at, notification_pending_at), instance_id")
+					AND `+qrLogoutNoticeDueAt+` <= statement_timestamp()`, owner).
+				Order(qrLogoutNoticeDueAt + ", instance_id")
 			if len(skipped) != 0 {
 				query = query.Where("(instance_id, auth_store_id, auth_generation, jid, credential_fingerprint) NOT IN ?", skipped)
 			}
