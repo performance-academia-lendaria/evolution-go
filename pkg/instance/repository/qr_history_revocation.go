@@ -231,9 +231,13 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			return nil
 		}
 		if job.LogoutHandledLive && notificationFields {
-			return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job).
+			result := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job).
 				Where("client_name = ? AND notification_completed_at IS NULL", job.ClientName).
-				Updates(qrLogoutCompletion()).Error
+				Updates(qrLogoutCompletion())
+			if result.Error != nil {
+				return result.Error
+			}
+			return verifyQRLiveLogoutCompletion(tx, job)
 		}
 		if notificationFields && notificationErr != nil {
 			// A proof recorded previously may still need its first notice.
@@ -335,6 +339,9 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 	if notice == qrProofPendingNotice {
 		return verifyPendingQRLogoutProofNotice(tx, proof)
 	}
+	if proof.LogoutHandledLive && notificationFields {
+		return verifyQRLiveLogoutCompletion(tx, proof)
+	}
 	retained, err := qrHistoryRevocationExists(tx, proof)
 	if err != nil {
 		return err
@@ -343,6 +350,14 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		return errors.New("QR history revocation was not retained")
 	}
 	return nil
+}
+
+func verifyQRLiveLogoutCompletion(tx *gorm.DB, proof instance_model.QRHistoryRevocation) error {
+	completed, err := lockQRLogoutNotificationProof(tx, proof, true)
+	if err == nil && !completed {
+		return errors.New("QR live logout completion was not retained")
+	}
+	return err
 }
 
 func markQRHistoryRevocationOffline(tx *gorm.DB, job instance_model.QRHistoryRevocation, reason string) (bool, error) {

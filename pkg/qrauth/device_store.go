@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/lib/pq"
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -26,7 +27,10 @@ import (
 )
 
 var errReceiptPostgresConfig = errors.New("invalid PostgreSQL authentication store configuration")
-var postgresInlineTLSOption = regexp.MustCompile(`(?:^|[[:space:]])sslinline[[:space:]]*=`)
+
+// Consume each quoted or escaped value before looking for the next option.
+var postgresKeywordOption = regexp.MustCompile(`(?s)^[\s\pZ]*([^=\s\pZ]+)[\s\pZ]*=[\s\pZ]*('(?:[^'\\]|\\.)*'|(?:\\.|[^'\\\s\pZ])(?:\\.|[^\\\s\pZ])*|$)`)
+var postgresOptionEscape = regexp.MustCompile(`(?s)\\(.)`)
 
 // ReceiptPostgresConnector uses the caller's context during transaction start.
 func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
@@ -178,10 +182,10 @@ func OpenDeviceStoreForUnlink(ctx context.Context, postgresDSN, basePath string)
 	var devices *DeviceStore
 	err := retryAuthContention(ctx, dialect, func() error {
 		opened, err := openExistingDeviceStore(postgresDSN, basePath, 0, func(dsn string) (*sql.DB, error) {
-			if hasPostgresInlineTLSOption(dsn) {
+			if legacy, inline := postgresInlineTLSDSN(dsn); inline {
 				// The legacy driver accepts PEM in the DSN. Bound the socket
 				// to this attempt, including TLS startup and transaction begin.
-				return OpenPostgresMigration(ctx, dsn)
+				return OpenPostgresMigration(ctx, legacy)
 			}
 			return openReceiptPostgresDB(dsn)
 		})
@@ -218,12 +222,50 @@ func (s *DeviceStore) GetUnlinkDevice(ctx context.Context, jid types.JID) (*stor
 	return device, err
 }
 
-func hasPostgresInlineTLSOption(dsn string) bool {
+func postgresInlineTLSDSN(dsn string) (string, bool) {
 	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		parsed, err := url.Parse(dsn)
-		return err == nil && parsed.Query().Has("sslinline")
+		var err error
+		dsn, err = pq.ParseURL(dsn)
+		if err != nil {
+			return "", false
+		}
 	}
-	return postgresInlineTLSOption.MatchString(dsn)
+	if !strings.Contains(dsn, "sslinline") {
+		return "", false
+	}
+	settings := make(map[string]string, 3)
+	for remaining := strings.TrimSpace(dsn); remaining != ""; {
+		option := postgresKeywordOption.FindStringSubmatch(remaining)
+		if option == nil {
+			return "", false
+		}
+		key, value := option[1], option[2]
+		switch key {
+		case "sslinline", "sslmode", "sslrootcert":
+			if strings.HasPrefix(value, "'") {
+				value = value[1 : len(value)-1]
+			}
+			settings[key] = postgresOptionEscape.ReplaceAllString(value, "$1")
+		}
+		remaining = strings.TrimSpace(remaining[len(option[0]):])
+	}
+	if settings["sslinline"] != "true" {
+		return "", false
+	}
+	mode, explicitMode := settings["sslmode"]
+	if !explicitMode {
+		mode = os.Getenv("PGSSLMODE")
+	}
+	root, explicitRoot := settings["sslrootcert"]
+	if !explicitRoot {
+		root = os.Getenv("PGSSLROOTCERT")
+	}
+	if root != "" && (mode == "" || mode == "require") {
+		// lib/pq's require mode checks for a file even with sslinline enabled.
+		// Select explicit chain verification so the configured PEM is honored.
+		dsn += " sslmode=verify-ca"
+	}
+	return dsn, true
 }
 
 func openReceiptPostgresDB(dsn string) (*sql.DB, error) {

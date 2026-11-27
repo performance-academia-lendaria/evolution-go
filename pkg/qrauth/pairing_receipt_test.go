@@ -170,14 +170,6 @@ func TestReceiptPostgresCancelsUnansweredBegin(t *testing.T) {
 }
 
 func TestUnlinkPostgresUsesLegacyInlineTLS(t *testing.T) {
-	peer, err := net.Listen("tcp", "127.0.0.1:0")
-	if errors.Is(err, os.ErrPermission) {
-		t.Skip("loopback unavailable")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer peer.Close()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -202,6 +194,30 @@ func TestUnlinkPostgresUsesLegacyInlineTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	params := url.Values{
+		"sslmode": {"require"}, "sslinline": {"true"}, "sslrootcert": {string(certificatePEM)},
+		"sslcert": {string(certificatePEM)}, "sslkey": {string(keyPEM)},
+	}
+	var databaseErr *pq.Error
+	if err := checkUnlinkTLSFixture(t, certificate, params); !errors.As(err, &databaseErr) || databaseErr.Code != "42P01" {
+		t.Fatalf("unlink did not reach the SDK table check using inline TLS: %v", err)
+	}
+	params.Set("sslrootcert", "invalid fixture PEM")
+	if err := checkUnlinkTLSFixture(t, certificate, params); err == nil || !strings.Contains(err.Error(), "parse pem in sslrootcert") {
+		t.Fatalf("unlink did not reject the invalid inline CA in require mode: %v", err)
+	}
+}
+
+func checkUnlinkTLSFixture(t *testing.T, certificate tls.Certificate, params url.Values) error {
+	t.Helper()
+	peer, err := net.Listen("tcp", "127.0.0.1:0")
+	if errors.Is(err, os.ErrPermission) {
+		t.Skip("loopback unavailable")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
 	server := make(chan error, 1)
 	go func() {
 		socket, err := peer.Accept()
@@ -213,10 +229,6 @@ func TestUnlinkPostgresUsesLegacyInlineTLS(t *testing.T) {
 		_ = socket.SetDeadline(time.Now().Add(3 * time.Second))
 		server <- serveUnlinkTLSFixture(socket, certificate)
 	}()
-	params := url.Values{
-		"sslmode": {"verify-full"}, "sslinline": {"true"}, "sslrootcert": {string(certificatePEM)},
-		"sslcert": {string(certificatePEM)}, "sslkey": {string(keyPEM)},
-	}
 	dsn := (&url.URL{Scheme: "postgresql", User: url.User("fixture"), Host: peer.Addr().String(), Path: "/fixture", RawQuery: params.Encode()}).String()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
@@ -224,12 +236,38 @@ func TestUnlinkPostgresUsesLegacyInlineTLS(t *testing.T) {
 	if devices != nil {
 		_ = devices.Close()
 	}
-	var databaseErr *pq.Error
-	if !errors.As(err, &databaseErr) || databaseErr.Code != "42P01" {
-		t.Fatalf("unlink did not reach the SDK table check using inline TLS: %v", err)
+	_ = peer.Close()
+	<-server
+	return err
+}
+
+func TestUnlinkPostgresInlineTLSOptions(t *testing.T) {
+	t.Setenv("PGSSLMODE", "")
+	t.Setenv("PGSSLROOTCERT", "")
+	for _, fixture := range []struct {
+		dsn             string
+		inline          bool
+		verifyAuthority bool
+	}{
+		{dsn: `application_name='unlink sslinline=off' sslmode=prefer`},
+		{dsn: `password='sslinline=true' sslmode=prefer`},
+		{dsn: `sslinline=false sslinline=true sslrootcert='fixture CA'`, inline: true, verifyAuthority: true},
+		{dsn: `sslmode='verify-full'sslinline=true`, inline: true},
+		{dsn: `sslinline=true sslmode=require sslrootcert='fixture CA'`, inline: true, verifyAuthority: true},
+		{dsn: `postgresql://fixture@localhost/db?sslinline=true&sslrootcert=fixture+CA`, inline: true, verifyAuthority: true},
+		{dsn: `postgresql://fixture@localhost/db?sslinline=true&sslmode=verify-full&sslrootcert=fixture+CA`, inline: true},
+		{dsn: `sslinline=true sslrootcert='fixture CA' sslmode=disable`, inline: true},
+	} {
+		t.Run(fixture.dsn, func(t *testing.T) {
+			parsed, inline := postgresInlineTLSDSN(fixture.dsn)
+			if inline != fixture.inline || strings.HasSuffix(parsed, " sslmode=verify-ca") != fixture.verifyAuthority {
+				t.Fatalf("unexpected inline or CA verification settings: inline=%t, verify-ca=%t", inline, strings.HasSuffix(parsed, " sslmode=verify-ca"))
+			}
+		})
 	}
-	if err := <-server; err != nil {
-		t.Fatal(err)
+	t.Setenv("PGSSLMODE", "verify-full")
+	if normalized, inline := postgresInlineTLSDSN(`sslinline=true sslrootcert='fixture CA'`); !inline || strings.Contains(normalized, "verify-ca") {
+		t.Fatal("inline options weakened verification inherited from the environment")
 	}
 }
 

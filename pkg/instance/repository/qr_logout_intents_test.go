@@ -182,6 +182,46 @@ func TestQRResetRequiresTheExactRevocationToBeComplete(t *testing.T) {
 	}
 }
 
+func TestQRLiveLogoutRetryRequiresPersistedCompletion(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	ctx := t.Context()
+	repo := NewInstanceRepository(db)
+	proof := insertQRLogoutIntentFixture(t, db, "live-logout-"+uuid.NewString())
+	proof.NotifyLogout = false
+	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE FUNCTION suppress_live_logout_completion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+		CREATE TRIGGER suppress_live_logout_completion BEFORE UPDATE OF notification_completed_at ON qr_history_revocations
+		FOR EACH ROW EXECUTE FUNCTION suppress_live_logout_completion()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("DROP TRIGGER IF EXISTS suppress_live_logout_completion ON qr_history_revocations; DROP FUNCTION IF EXISTS suppress_live_logout_completion()").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	proof.LogoutHandledLive = true
+	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err == nil {
+		t.Fatal("a suppressed completion was acknowledged")
+	}
+	if err := db.Exec("DROP TRIGGER suppress_live_logout_completion ON qr_history_revocations").Error; err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
+			t.Fatalf("the live completion could not be retried: %v", err)
+		}
+	}
+	row := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof)
+	if err := row.Update("completed_at", time.Now()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, proof.InstanceID.String(), proof.ClientName); err != nil {
+		t.Fatalf("reset rejected the exact completed revocation: %v", err)
+	}
+}
+
 func TestQRActiveHistoryFencesTheCurrentDestination(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	ctx := t.Context()
