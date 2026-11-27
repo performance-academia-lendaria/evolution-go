@@ -28,6 +28,9 @@ func (*lifecycleRepository) GetInstanceByID(id string) (*instance_model.Instance
 func (*lifecycleRepository) Delete(context.Context, *instance_model.Instance, instance_repository.QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
 	return instance_repository.QRDeleted, nil, nil
 }
+func (*lifecycleRepository) ReadQRDeleteReceipt(context.Context, string, string, string, string) (instance_model.QRDeleteReceipt, error) {
+	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted}, nil
+}
 
 type lifecycleService struct {
 	whatsmeow_service.WhatsmeowService
@@ -74,7 +77,7 @@ func TestDeleteRetiresWorkerBeforeDiscardingItsChannel(t *testing.T) {
 	}}
 	svc := instances{instanceRepository: &lifecycleRepository{}, whatsmeowService: service,
 		killChannel: runtime_registry.NewMap(map[string]chan bool{"test": kill})}
-	if err := svc.Delete("test"); err != nil {
+	if _, err := svc.Delete("test"); err != nil {
 		t.Fatal(err)
 	}
 }

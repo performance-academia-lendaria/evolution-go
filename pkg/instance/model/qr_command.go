@@ -29,6 +29,7 @@ type QRUnlinkCredential struct {
 type QRDeleteReceipt struct {
 	Outcome       string `json:"outcome"`
 	UnlinkPending bool   `json:"unlinkPending"`
+	OperationID   string `json:"operationId,omitempty"`
 }
 
 func (QRCommand) TableName() string {

@@ -332,14 +332,14 @@ Resposta:
 
 **Endpoint**: `DELETE /instance/delete/:id`
 
-**O que acontece**:
-1. Faz logout se estiver conectado
-2. Remove todas as mensagens dessa instância
-3. Remove todas as labels dessa instância
-4. **Deleta tudo do banco de dados**
-5. Operação irreversível!
+A exclusão remove a instância do banco, junto com as mensagens e etiquetas.
+Quando o dispositivo ainda precisa ser desvinculado do WhatsApp, a API
+responde com HTTP `202 Accepted`, `unlinkPending: true` e o `operationId`
+do recibo. Consulte o endereço do cabeçalho `Location` usando a chave de
+administração do host. O recibo continua disponível após reiniciar o serviço.
 
-**⚠️ ATENÇÃO**: Não tem como desfazer!
+Uma exclusão sem desvinculação pendente retorna HTTP `200 OK`. A operação
+é irreversível.
 
 ---
 

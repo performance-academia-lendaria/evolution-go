@@ -2242,7 +2242,7 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				legacyCleanupPending = true
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Confirmed legacy logout cleanup will retry", mycli.userID)
-				go mycli.retryConfirmedLegacyLogout(service)
+				go service.retryConfirmedLegacyLogout(mycli.run, mycli.userID, mycli.WAClient)
 			}
 		}
 

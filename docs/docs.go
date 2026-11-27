@@ -1267,6 +1267,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/gin.H"
                         }
                     },
+                    "202": {
+                        "description": "WhatsApp unlink pending",
+                        "schema": {
+                            "$ref": "#/definitions/gin.H"
+                        }
+                    },
                     "400": {
                         "description": "Error on validation",
                         "schema": {

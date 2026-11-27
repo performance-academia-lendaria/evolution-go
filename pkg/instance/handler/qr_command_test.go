@@ -39,6 +39,32 @@ func (s *qrCommandService) ReadQRDelete(context.Context, string, string) (instan
 	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: s.unlinkPending}, nil
 }
 
+func (s *qrCommandService) Delete(id string) (instance_model.QRDeleteReceipt, error) {
+	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: s.unlinkPending,
+		OperationID: instance_repository.LegacyQRDeleteOperationID(id)}, nil
+}
+
+func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {
+	const id = "ab2874ed-0f43-4c9c-bb07-6701bcb66518"
+	service := &qrCommandService{unlinkPending: true}
+	engine := gin.New()
+	engine.DELETE("/instance/delete/:instanceId", NewInstanceHandler(service, &config.Config{}).Delete)
+	call := func() *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, httptest.NewRequest(http.MethodDelete, "/instance/delete/"+id, nil))
+		return response
+	}
+	response := call()
+	location := "/instance/qr-delete/" + id + "/" + instance_repository.LegacyQRDeleteOperationID(id)
+	if response.Code != http.StatusAccepted || response.Header().Get("Location") != location ||
+		!strings.Contains(response.Body.String(), `"unlinkPending":true`) {
+		t.Fatalf("legacy deletion hid its pending unlink: %d %s", response.Code, response.Body)
+	}
+	service.unlinkPending = false
+	if response := call(); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"message":"success"`) {
+		t.Fatalf("completed deletion lost its legacy response: %d %s", response.Code, response.Body)
+	}
+}
 func TestQRCommandHTTPUsesAdminAndExactIDs(t *testing.T) {
 	const instanceID = "ab2874ed-0f43-4c9c-bb07-6701bcb66518"
 	const operationID = "9fb06aae-920d-4d64-8873-a1002dc30536"

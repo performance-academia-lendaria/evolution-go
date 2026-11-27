@@ -74,6 +74,9 @@ func TestQRPairingRecoversAcrossProcessDeath(t *testing.T) {
 	t.Run("retry failed legacy logout receipt", func(t *testing.T) {
 		checkLegacyLogoutCleanupBeforeRePairing(t, repo, "receipt")
 	})
+	t.Run("retry confirmed explicit logout", func(t *testing.T) {
+		checkLegacyLogoutCleanupBeforeRePairing(t, repo, "explicit")
+	})
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +184,8 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 		jid.Device = 50
 	case "receipt":
 		jid.Device = 51
+	case "explicit":
+		jid.Device = 52
 	}
 	original := devices.NewDevice()
 	original.ID = &jid
@@ -216,7 +221,7 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 	if err := original.Delete(ctx); err == nil || original.Deleted {
 		t.Fatal("an unclassified SDK deletion erased an assigned credential")
 	}
-	ctx = context.WithValue(ctx, legacyLogoutCleanupKey{}, true)
+	ctx = context.WithValue(ctx, legacyLogoutCleanupKey{}, &legacyLogoutConfirmation{})
 	if cleanupErr != nil {
 		if err := original.Delete(ctx); !errors.Is(err, cleanupErr) {
 			t.Fatalf("expected the inline cleanup to fail: %v", err)
@@ -229,17 +234,23 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 	}
 	client := whatsmeow.NewClient(original, nil)
 	service.clientPointer = runtime_registry.NewMap(map[string]*whatsmeow.Client{id: client})
-	if !run.claimConfirmedLegacyLogout() {
+	if failure != "explicit" && !run.claimConfirmedLegacyLogout() {
 		t.Fatal("could not accept the confirmed remote logout")
 	}
-	if failure == "receipt" {
+	if failure == "receipt" || failure == "explicit" {
 		failed := errors.New("temporary receipt failure")
 		service.instanceRepository = &failFirstLegacyLogoutReceipt{InstanceRepository: repo, failure: failed}
-		if err := service.applyConfirmedLegacyLogout(run, id, client); !errors.Is(err, failed) {
+		var err error
+		if failure == "explicit" {
+			service.starts.Store(id, run)
+			err = service.withLegacyQRLogout(ctx, id, client, original.Delete)
+		} else {
+			err = service.applyConfirmedLegacyLogout(run, id, client)
+			go service.retryConfirmedLegacyLogout(run, id, client)
+		}
+		if !errors.Is(err, failed) {
 			t.Fatalf("the initial receipt failure was not retained: %v", err)
 		}
-		mycli := &MyClient{run: run, userID: id, WAClient: client}
-		go mycli.retryConfirmedLegacyLogout(&service)
 		select {
 		case <-runCtx.Done():
 		case <-time.After(4 * time.Second):

@@ -44,7 +44,7 @@ type InstanceService interface {
 	Pair(data *PairStruct, instance *instance_model.Instance) (*PairReturnStruct, error)
 	GetAll() ([]*instance_model.Instance, error)
 	Info(instanceId string) (*instance_model.Instance, error)
-	Delete(id string) error
+	Delete(id string) (instance_model.QRDeleteReceipt, error)
 	SetProxy(id string, proxyConfig *ProxyConfig) error
 	SetProxyFromStruct(id string, data *SetProxyStruct) error
 	RemoveProxy(id string) error
@@ -620,23 +620,35 @@ func (i instances) hideExpiredQR(instance *instance_model.Instance) {
 	}
 }
 
-func (i instances) Delete(id string) error {
+func (i instances) Delete(id string) (instance_model.QRDeleteReceipt, error) {
 	instance, err := i.instanceRepository.GetInstanceByID(id)
 	if err != nil {
-		return err
+		return instance_model.QRDeleteReceipt{}, err
 	}
 
 	if instance.ClientName != "" && instance.ClientName != i.config.ClientName {
-		return gorm.ErrRecordNotFound
+		return instance_model.QRDeleteReceipt{}, gorm.ErrRecordNotFound
 	}
 	if instance.ClientName == "" && i.config != nil {
 		instance.ClientName = i.config.ClientName
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
+	err = i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
 		return i.instanceRepository.Delete(ctx, instance, i.whatsmeowService.QRUnlinkCredential)
 	})
+	if err != nil {
+		return instance_model.QRDeleteReceipt{}, err
+	}
+	operationID := instance_repository.LegacyQRDeleteOperationID(instance.Id)
+	receipt, err := i.instanceRepository.ReadQRDeleteReceipt(ctx, instance.Id, operationID, instance.ClientName, "")
+	if err != nil {
+		// Relational removal committed. Let callers check the durable
+		// receipt if its current unlink state could not be read.
+		receipt = instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: true}
+	}
+	receipt.OperationID = operationID
+	return receipt, nil
 }
 
 func (i instances) SetProxy(id string, proxyConfig *ProxyConfig) error {

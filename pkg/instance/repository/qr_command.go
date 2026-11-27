@@ -300,7 +300,14 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 				outcome = QRKept
 			} else {
 				if current.HasQRAuthProof() {
-					return ErrQRCommandConflict
+					completed, err := qrReceiptRevocationComplete(tx, &current)
+					if err != nil {
+						return err
+					}
+					if !completed {
+						return ErrQRCommandConflict
+					}
+					unlinkJID = ""
 				}
 				if checkpoint := current.PendingPairingCheckpoint; current.PendingPairingJID != nil && checkpoint != nil {
 					switch checkpoint.Phase {

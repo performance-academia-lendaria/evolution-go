@@ -178,6 +178,31 @@ func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
 			t.Fatalf("a receipt waiting for reconciliation stopped startup: %v", err)
 		}
 	})
+	t.Run("resume committed logout while intents are unavailable", func(t *testing.T) {
+		proof := instance_model.QRHistoryRevocation{
+			InstanceID: uuid.MustParse(id), AuthStoreID: uuid.New(), AuthGeneration: uuid.New(),
+			JID: jid, CredentialFingerprint: strings.Repeat("a", 64), ClientName: host, NotifyLogout: true,
+		}
+		if err := db.Exec(`UPDATE instances SET qr_auth_store_id = ?, qr_auth_generation = ?, qr_credential_fingerprint = ?
+			WHERE id = ?`, proof.AuthStoreID, proof.AuthGeneration, proof.CredentialFingerprint, proof.InstanceID).Error; err != nil {
+			t.Fatal(err)
+		}
+		repo := instance_repository.NewInstanceRepository(db)
+		if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec("ALTER TABLE qr_logout_intents RENAME TO test_unavailable_intents").Error; err != nil {
+			t.Fatal(err)
+		}
+		err := configureQRHost(t.Context(), db, &config.Config{ClientName: host, QRPairingReceipts: true}, t.TempDir())
+		if !errors.Is(err, errQRCutoverAuth) || !errors.Is(err, instance_repository.ErrQRLogoutIntentSchema) {
+			t.Fatalf("outbox startup ended instead of allowing recovery: %v", err)
+		}
+		notice, err := repo.ClaimQRLogoutNotification(t.Context(), host, time.Minute)
+		if err != nil || notice == nil || notice.InstanceID != proof.InstanceID {
+			t.Fatalf("the committed outbox could not drain during intent recovery: %v", err)
+		}
+	})
 }
 
 func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {

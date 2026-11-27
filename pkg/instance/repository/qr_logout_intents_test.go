@@ -115,6 +115,48 @@ func TestQRLogoutRevokesOnlyTheMatchingRecoveredPairing(t *testing.T) {
 	}
 }
 
+func TestQRDeleteCanRetireAnExactlyRevokedCredential(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	ctx := t.Context()
+	repo := NewInstanceRepository(db)
+	proof := insertQRLogoutIntentFixture(t, db, "retire-revoked-"+uuid.NewString())
+	id := proof.InstanceID.String()
+	if _, err := repo.RecordQRHistoryRevocation(ctx, proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	command := QRDelete{InstanceID: id, OperationID: uuid.NewString(), ClientName: proof.ClientName,
+		Agent: id, Fingerprint: strings.Repeat("a", 64), Force: true}
+	if _, _, err := repo.DeleteQR(ctx, command, nil); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("deleted a credential with pending cleanup and notification: %v", err)
+	}
+	row := qrHistoryScope(db.Model(&instance_model.QRHistoryRevocation{}), &proof)
+	if err := row.Update("completed_at", time.Now()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := repo.DeleteQR(ctx, command, nil); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("deleted a credential with a pending notification: %v", err)
+	}
+	if err := row.Update("notification_completed_at", time.Now()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE instances SET qr_credential_fingerprint = ? WHERE id = ?", strings.Repeat("b", 64), id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := repo.DeleteQR(ctx, command, nil); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("used a completed notification for the wrong credential: %v", err)
+	}
+	if err := db.Exec("UPDATE instances SET qr_credential_fingerprint = ? WHERE id = ?", proof.CredentialFingerprint, id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
+		t.Fatalf("could not retire the completely revoked credential: %q %v", outcome, err)
+	}
+	receipt, err := repo.ReadQRDeleteReceipt(ctx, id, command.OperationID, command.ClientName, "")
+	if err != nil || receipt.UnlinkPending {
+		t.Fatalf("deletion queued another unlink of the revoked credential: %v", err)
+	}
+}
+
 func rejectQRLogoutIntentSchedule(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.Exec(`CREATE FUNCTION reject_test_intent_schedule() RETURNS trigger LANGUAGE plpgsql AS $$

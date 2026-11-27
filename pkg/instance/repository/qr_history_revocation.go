@@ -81,6 +81,33 @@ func qrHistoryScope(db *gorm.DB, job *instance_model.QRHistoryRevocation) *gorm.
 		job.InstanceID, job.AuthStoreID, job.AuthGeneration, job.JID, job.CredentialFingerprint)
 }
 
+func qrReceiptRevocationComplete(tx *gorm.DB, instance *instance_model.Instance) (bool, error) {
+	if instance.Connected || instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil ||
+		instance.Jid == "" || instance.QRAuthStoreID == nil || instance.QRAuthGeneration == nil || instance.QRCredentialFingerprint == nil {
+		return false, nil
+	}
+	available, err := qrHistoryRevocationTable(tx, true)
+	if err != nil || !available {
+		return false, err
+	}
+	if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsReadLock); err != nil {
+		return false, err
+	}
+	id, err := uuid.Parse(instance.Id)
+	if err != nil {
+		return false, err
+	}
+	proof := instance_model.QRHistoryRevocation{
+		InstanceID: id, AuthStoreID: *instance.QRAuthStoreID, AuthGeneration: *instance.QRAuthGeneration,
+		JID: instance.Jid, CredentialFingerprint: *instance.QRCredentialFingerprint,
+	}
+	row := qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &proof).Select("1").
+		Where("client_name = ? AND completed_at IS NOT NULL AND notification_completed_at IS NOT NULL", instance.ClientName)
+	var completed bool
+	err = tx.Raw("SELECT EXISTS (?)", row).Scan(&completed).Error
+	return completed, err
+}
+
 func checkQRHistoryNotRevoked(tx *gorm.DB, instance *instance_model.Instance, required bool) error {
 	// Existing proofs still fence credentials if storage stops being logged.
 	available, err := qrHistoryRevocationTable(tx, false)

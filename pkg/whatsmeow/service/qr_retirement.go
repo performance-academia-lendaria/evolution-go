@@ -147,8 +147,9 @@ func (w *whatsmeowService) withLegacyQRLogout(ctx context.Context, id string, cl
 		if client == nil || w.clientPointer.Get(id) != client {
 			return ErrQRPairingPending
 		}
+		var run *clientRun
 		if value, found := w.starts.Load(id); found {
-			run := value.(*clientRun)
+			run = value.(*clientRun)
 			for !run.pairingGate.TryLock() {
 				select {
 				case <-ctx.Done():
@@ -168,7 +169,13 @@ func (w *whatsmeowService) withLegacyQRLogout(ctx context.Context, id string, cl
 			instance.Jid == "" || client.Store.GetJID().String() != instance.Jid {
 			return ErrQRPairingPending
 		}
-		return logout(context.WithValue(ctx, legacyLogoutCleanupKey{}, true))
+		confirmation := &legacyLogoutConfirmation{}
+		err = logout(context.WithValue(ctx, legacyLogoutCleanupKey{}, confirmation))
+		if err != nil && confirmation.received && run != nil && run.remoteLogout.CompareAndSwap(false, true) {
+			w.loggerWrapper.GetLogger(id).LogWarn("[%s] Confirmed legacy logout cleanup will retry", id)
+			go w.retryConfirmedLegacyLogout(run, id, client)
+		}
+		return err
 	})
 }
 
@@ -400,23 +407,23 @@ func (w *whatsmeowService) applyConfirmedLegacyLogout(run *clientRun, id string,
 			return nil
 		}
 		if container, ok := client.Store.Container.(confirmedLogoutStore); ok {
-			return container.DeleteDevice(context.WithValue(ctx, legacyLogoutCleanupKey{}, true), client.Store)
+			return container.DeleteDevice(context.WithValue(ctx, legacyLogoutCleanupKey{}, &legacyLogoutConfirmation{}), client.Store)
 		}
 		return nil
 	})
 }
 
-func (mycli *MyClient) retryConfirmedLegacyLogout(service *whatsmeowService) {
+func (w *whatsmeowService) retryConfirmedLegacyLogout(run *clientRun, id string, client *whatsmeow.Client) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-mycli.run.ctx.Done():
+		case <-run.ctx.Done():
 			return
 		case <-ticker.C:
-			err := service.applyConfirmedLegacyLogout(mycli.run, mycli.userID, mycli.WAClient)
+			err := w.applyConfirmedLegacyLogout(run, id, client)
 			if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
-				mycli.run.cancel()
+				run.cancel()
 				return
 			}
 		}
@@ -428,8 +435,8 @@ func (w *whatsmeowService) recordClientLogout(ctx context.Context, run *clientRu
 	defer run.pairingWrite.Unlock()
 	saved := run.pairedJID.Load()
 	established := saved != nil && *saved == jid
-	confirmed := ctx.Value(legacyLogoutCleanupKey{}) == true
-	if !confirmed && (established || run.remoteLogout.Load()) {
+	confirmation, _ := ctx.Value(legacyLogoutCleanupKey{}).(*legacyLogoutConfirmation)
+	if confirmation == nil && (established || run.remoteLogout.Load()) {
 		// The SDK also requests deletion after ambiguous login failures.
 		return nil, errLegacyLogoutUnconfirmed
 	}
@@ -442,7 +449,7 @@ func (w *whatsmeowService) recordClientLogout(ctx context.Context, run *clientRu
 	if !established && run.pairingWriteJID != jid {
 		return nil, nil
 	}
-	if !confirmed {
+	if confirmation == nil {
 		// A provisional pairing can still use its own local rollback.
 		credentialFingerprint = ""
 	}

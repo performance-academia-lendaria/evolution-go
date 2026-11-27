@@ -462,6 +462,9 @@ func (err qrCutoverAuthError) Unwrap() error        { return err.cause }
 func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath string, stores []qrSavedAuthStore) error {
 	instances := instance_repository.NewInstanceRepository(db)
 	if err := instances.CheckQRHistoryRevocations(ctx); err != nil {
+		if errors.Is(err, instance_repository.ErrQRLogoutIntentSchema) {
+			return qrCutoverAuthError{stage: "logout intent store check failed", cause: err}
+		}
 		return fmt.Errorf("QR cutover instance database check: %w", err)
 	}
 	if err := instance_repository.CheckQRPairingReceiptSchema(ctx, db); err != nil {
@@ -647,7 +650,7 @@ func checkQRStartup(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath
 		return qrErr
 	}
 
-	logger.LogWarn("QR authentication is unavailable. Resuming committed logout notices while checking the configured store.")
+	logger.LogWarn("QR cutover is waiting for storage. Resuming committed logout notices while checking the configured stores.")
 	recovery := newEventProducers(cfg, nil, true)
 	validate := func(ctx context.Context) error { return configureQRHost(ctx, db, cfg, exPath) }
 	return waitForQRAuth(ctx, qrErr, validate, func(ctx context.Context, stopClaims <-chan struct{}) {

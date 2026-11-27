@@ -479,6 +479,7 @@ func (i *instanceHandler) Info(ctx *gin.Context) {
 // @Produce json
 // @Param instanceId path string true "Instance Id"
 // @Success 200 {object} gin.H "Instance deleted successfully"
+// @Success 202 {object} gin.H "WhatsApp unlink pending"
 // @Failure 400 {object} gin.H "Error on validation"
 // @Failure 500 {object} gin.H "Internal server error"
 // @Router /instance/delete/{instanceId} [delete]
@@ -490,12 +491,17 @@ func (i *instanceHandler) Delete(ctx *gin.Context) {
 		return
 	}
 
-	err := i.instanceService.Delete(instanceId)
+	receipt, err := i.instanceService.Delete(instanceId)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
+	if receipt.UnlinkPending {
+		ctx.Header("Location", "/instance/qr-delete/"+url.PathEscape(instanceId)+"/"+receipt.OperationID)
+		respondQRDelete(ctx, receipt, nil)
+		return
+	}
 	ctx.JSON(http.StatusOK, gin.H{"message": "success"})
 }
 

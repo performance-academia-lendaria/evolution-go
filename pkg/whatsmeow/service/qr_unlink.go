@@ -319,6 +319,8 @@ type confirmedLogoutStore struct {
 
 type legacyLogoutCleanupKey struct{}
 
+type legacyLogoutConfirmation struct{ received bool }
+
 func (s confirmedLogoutStore) PutDevice(ctx context.Context, device *store.Device) error {
 	put := s.putDevice
 	if put == nil {
@@ -333,6 +335,10 @@ func (s confirmedLogoutStore) PutDevice(ctx context.Context, device *store.Devic
 }
 
 func (s confirmedLogoutStore) DeleteDevice(ctx context.Context, device *store.Device) error {
+	confirmation, _ := ctx.Value(legacyLogoutCleanupKey{}).(*legacyLogoutConfirmation)
+	if confirmation != nil {
+		confirmation.received = true
+	}
 	complete, err := s.beforeDelete(ctx, device)
 	if err != nil {
 		return err
@@ -341,7 +347,7 @@ func (s confirmedLogoutStore) DeleteDevice(ctx context.Context, device *store.De
 	if deleteDevice == nil {
 		deleteDevice = s.DeviceContainer.DeleteDevice
 	}
-	if complete != nil || ctx.Value(legacyLogoutCleanupKey{}) == true {
+	if complete != nil || confirmation != nil {
 		// A recorded or explicit logout is independent of the socket stopping.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
