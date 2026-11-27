@@ -169,22 +169,33 @@ func OpenDeviceStoreForRevocation(postgresDSN, basePath string) (*DeviceStore, e
 
 // OpenDeviceStoreForUnlink upgrades an initialized store without an unbounded SQLite busy wait.
 func OpenDeviceStoreForUnlink(ctx context.Context, postgresDSN, basePath string) (*DeviceStore, error) {
-	devices, err := openExistingDeviceStore(postgresDSN, basePath, 0)
-	if err != nil {
-		return nil, err
+	dialect := dbutil.SQLite
+	if postgresDSN != "" {
+		dialect = dbutil.Postgres
 	}
-	err = devices.retryAuthWrite(ctx, func() error {
-		// A blank store cannot tell us whether the original credential is absent.
-		if _, err := devices.db.Exec(ctx, "SELECT jid FROM whatsmeow_device WHERE false"); err != nil {
+	var devices *DeviceStore
+	err := retryAuthContention(ctx, dialect, func() error {
+		opened, err := openExistingDeviceStore(postgresDSN, basePath, 0)
+		if err != nil {
 			return err
 		}
-		return devices.Upgrade(ctx)
+		defer func() {
+			// A SQLite upgrade that fails at COMMIT can leave the transaction open.
+			if devices == nil {
+				opened.Close()
+			}
+		}()
+		// A blank store cannot tell us whether the original credential is absent.
+		if _, err := opened.db.Exec(ctx, "SELECT jid FROM whatsmeow_device WHERE false"); err != nil {
+			return err
+		}
+		if err := opened.Upgrade(ctx); err != nil {
+			return err
+		}
+		devices = opened
+		return nil
 	})
-	if err != nil {
-		devices.Close()
-		return nil, err
-	}
-	return devices, nil
+	return devices, err
 }
 
 // GetUnlinkDevice reads a saved credential while retrying contention within ctx.

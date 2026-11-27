@@ -240,19 +240,62 @@ func TestQRUnlinkUpgradesAnExistingLegacyAuthSchema(t *testing.T) {
 	device := devices.NewDevice()
 	device.ID = &jid
 	saveHistoryTestDevice(t, device)
-	for _, statement := range []string{
-		"ALTER TABLE whatsmeow_device DROP COLUMN companion_meta_nonce",
-		"ALTER TABLE whatsmeow_chat_settings DROP COLUMN wasa_root_secret_id",
-		"UPDATE whatsmeow_version SET version = 14",
-	} {
-		if _, err := raw.ExecContext(ctx, statement); err != nil {
-			t.Fatal(err)
-		}
-	}
+	setUnlinkFixtureAuthVersion14(t, raw)
 	service := whatsmeowService{config: &config.Config{}, exPath: dir}
 	fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, jid.String())
 	if err != nil || fingerprint != qrauth.Fingerprint(device) {
 		t.Fatalf("unlink lookup could not read the credential in the older store: %v", err)
+	}
+}
+
+func setUnlinkFixtureAuthVersion14(t *testing.T, raw *sql.DB) {
+	t.Helper()
+	for _, statement := range []string{
+		"PRAGMA journal_mode=DELETE",
+		"ALTER TABLE whatsmeow_device DROP COLUMN companion_meta_nonce",
+		"ALTER TABLE whatsmeow_chat_settings DROP COLUMN wasa_root_secret_id",
+		"UPDATE whatsmeow_version SET version = 14",
+	} {
+		if _, err := raw.ExecContext(t.Context(), statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestQRUnlinkCommitsCleanupAfterRetryingBlockedSQLiteUpgrade(t *testing.T) {
+	dir, raw, devices := newQRUnlinkFixtureStore(t)
+	ctx := t.Context()
+	jid := types.JID{User: "15551234567", Device: 46, Server: types.DefaultUserServer}
+	device := devices.NewDevice()
+	device.ID = &jid
+	saveHistoryTestDevice(t, device)
+	setUnlinkFixtureAuthVersion14(t, raw)
+	reader, err := raw.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback()
+	var count int
+	if err := reader.QueryRowContext(ctx, "SELECT count(*) FROM whatsmeow_device").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("could not hold the fixture read lock: %v", err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(100*time.Millisecond, func() { released <- reader.Rollback() })
+	defer func() {
+		if err := <-released; err != nil {
+			t.Error(err)
+		}
+	}()
+	service := whatsmeowService{config: &config.Config{}, exPath: dir, instanceRepository: logoutFixtureRepository{}}
+	savedJID, fingerprint, confirmed := jid.String(), qrauth.Fingerprint(device), time.Now()
+	job := instance_model.QRCommand{UnlinkJID: &savedJID, UnlinkCredentialFingerprint: &fingerprint, UnlinkCompletedAt: &confirmed}
+	attempt, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := service.unlinkStoredDevice(attempt, &job); err != nil {
+		t.Fatalf("unlink failed after the read lock was released: %v", err)
+	}
+	if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM whatsmeow_device").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unlink acknowledged a deletion that did not commit: count=%d, err=%v", count, err)
 	}
 }
 

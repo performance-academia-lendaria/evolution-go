@@ -152,12 +152,16 @@ func (q *HistoryQueue) Enqueue(ctx context.Context, messageID string, payload []
 }
 
 func (s *DeviceStore) retryAuthWrite(ctx context.Context, write func() error) error {
+	return retryAuthContention(ctx, s.db.Dialect, write)
+}
+
+func retryAuthContention(ctx context.Context, dialect dbutil.Dialect, operation func() error) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := write()
-		if !s.isRetryableAuthWrite(err) {
+		err := operation()
+		if !isRetryableAuthContention(dialect, err) {
 			return err
 		}
 		select {
@@ -169,7 +173,11 @@ func (s *DeviceStore) retryAuthWrite(ctx context.Context, write func() error) er
 }
 
 func (s *DeviceStore) isRetryableAuthWrite(err error) bool {
-	if s.db.Dialect == dbutil.Postgres {
+	return isRetryableAuthContention(s.db.Dialect, err)
+}
+
+func isRetryableAuthContention(dialect dbutil.Dialect, err error) bool {
+	if dialect == dbutil.Postgres {
 		// Both PostgreSQL drivers implement SQLState. A serialization
 		// failure aborts the write before it can commit.
 		var rejection interface{ SQLState() string }
