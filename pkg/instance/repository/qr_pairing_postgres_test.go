@@ -208,7 +208,7 @@ func TestQRPairingConfirmationIsAtomicAndCanBeRetriedAfterRestart(t *testing.T) 
 	if err != nil || saved.Jid != jid || !saved.Connected || saved.PendingPairingJID != nil || saved.PendingPairingCheckpoint != nil {
 		t.Fatalf("confirmed device was not promoted atomically: %v", err)
 	}
-	if err := restarted.UpdateLoggedOut(id, jid, "confirmed logout", "", ""); err != nil {
+	if _, err := restarted.UpdateLoggedOut(id, jid, "confirmed logout", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := restarted.UpdatePairing(ctx, id, jid, attempt, nil); !errors.Is(err, gorm.ErrRecordNotFound) {

@@ -61,9 +61,13 @@ func (i *instanceRepository) AcknowledgeQRUnlink(ctx context.Context, job *insta
 }
 
 func acknowledgeQRDeviceUnlinks(tx *gorm.DB, owner, jid, credentialFingerprint string) *gorm.DB {
-	return tx.Model(&instance_model.QRCommand{}).
-		Where("client_name = ? AND unlink_jid = ? AND unlink_credential_fingerprint = ? AND unlink_due_at IS NOT NULL", owner, jid, credentialFingerprint).
+	return qrDeviceUnlinks(tx, owner, jid, credentialFingerprint).
 		Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)"))
+}
+
+func qrDeviceUnlinks(db *gorm.DB, owner, jid, credentialFingerprint string) *gorm.DB {
+	return db.Model(&instance_model.QRCommand{}).
+		Where("client_name = ? AND unlink_jid = ? AND unlink_credential_fingerprint = ? AND unlink_due_at IS NOT NULL", owner, jid, credentialFingerprint)
 }
 
 func retainQRLogoutCleanup(tx *gorm.DB, instanceID, owner, jid, credentialFingerprint string) error {
@@ -86,8 +90,18 @@ func retainQRLogoutCleanup(tx *gorm.DB, instanceID, owner, jid, credentialFinger
 }
 
 func (i *instanceRepository) CompleteQRUnlink(ctx context.Context, job *instance_model.QRCommand) error {
-	return qrUnlinkPending(i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx), job).
-		Where("unlink_completed_at IS NOT NULL AND unlink_credential_fingerprint = ?", job.UnlinkCredentialFingerprint).
+	pending := qrUnlinkPending(i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx), job).
+		Where("unlink_credential_fingerprint = ?", job.UnlinkCredentialFingerprint)
+	return completeQRUnlinks(pending)
+}
+
+func (i *instanceRepository) CompleteQRLogoutCleanup(ctx context.Context, owner, jid, credentialFingerprint string) error {
+	pending := qrDeviceUnlinks(i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx), owner, jid, credentialFingerprint)
+	return completeQRUnlinks(pending)
+}
+
+func completeQRUnlinks(pending *gorm.DB) error {
+	return pending.Where("unlink_completed_at IS NOT NULL").
 		Updates(map[string]any{"unlink_due_at": nil, "unlink_jid": nil, "unlink_proxy": nil, "unlink_credential_fingerprint": nil}).Error
 }
 

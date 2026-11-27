@@ -323,7 +323,12 @@ func checkLegacyLogoutCleanupAfterDeadline(t *testing.T, confirmed bool) {
 	}
 	device.Container = confirmedLogoutStore{
 		DeviceContainer: container,
-		beforeDelete:    func(context.Context, *store.Device) (bool, error) { return confirmed, nil },
+		beforeDelete: func(context.Context, *store.Device) (func(context.Context), error) {
+			if confirmed {
+				return func(context.Context) {}, nil
+			}
+			return nil, nil
+		},
 	}
 	const id = "logout-fixture"
 	client := &whatsmeow.Client{Store: device}
@@ -369,7 +374,7 @@ func TestLogoutGuardSurvivesTheFirstDeviceSave(t *testing.T) {
 	acknowledgement := unavailable
 	device.Container = confirmedLogoutStore{
 		DeviceContainer: device.Container,
-		beforeDelete:    func(context.Context, *store.Device) (bool, error) { return false, acknowledgement },
+		beforeDelete:    func(context.Context, *store.Device) (func(context.Context), error) { return nil, acknowledgement },
 	}
 	if err := device.Save(ctx); err != nil {
 		t.Fatal(err)

@@ -153,7 +153,7 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	device.Container = confirmedLogoutStore{
 		DeviceContainer: device.Container,
 		putDevice:       w.guardFirstQRDeviceSave(run, instance.Id, cfg.ClientName, devices, device.Container.PutDevice),
-		beforeDelete: func(_ context.Context, device *store.Device) (bool, error) {
+		beforeDelete: func(_ context.Context, device *store.Device) (func(context.Context), error) {
 			return w.recordClientLogout(run, instance.Id, device.GetJID().String(), "")
 		},
 	}

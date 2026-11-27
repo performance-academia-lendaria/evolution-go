@@ -142,7 +142,12 @@ func TestLogoutContinuesCheckingConfiguredBrokers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer active.Close()
-	legacy := connectLegacyPeerFixture(t, active)
+	sameCluster, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sameCluster.Close()
+	legacy := connectLegacyPeerFixture(t, active, sameCluster.Addr().String())
 	defer legacy.Close()
 	go func() {
 		conn, err := active.Accept()
@@ -173,26 +178,67 @@ func TestLogoutContinuesCheckingConfiguredBrokers(t *testing.T) {
 	}
 	defer otherAccount.Close()
 	unwanted := serveLogoutCoreFixture(otherAccount)
-	sameCluster, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	producer := &natsProducer{
 		url: strings.Join([]string{
 			"nats://" + active.Addr().String(),
 			"nats://" + stalled.Addr().String(),
-			"nats://other-account:fixture@" + otherAccount.Addr().String(),
+			"nats://" + otherAccount.Addr().String(),
 			"nats://" + sameCluster.Addr().String(),
 		}, ","),
 		conn: legacy,
 	}
-	// Simulate an explicitly configured peer in the same cluster. It is
-	// absent from the initial connection's DiscoveredServers list.
+	// Both servers advertise the same cluster name, but only one was
+	// discovered through the active server.
 	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: sameCluster}, producer)
 	select {
 	case <-unwanted:
 		t.Fatal("the unrelated account received the logout")
 	default:
+	}
+}
+
+func TestLogoutRecoversWhenBrokersAreUnavailableAtStartup(t *testing.T) {
+	reserved, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := reserved.Addr().String()
+	reserved.Close()
+	publisher := NewNatsProducer("nats://"+address+",nats://127.0.0.1:0", false, nil, nil).(*natsProducer)
+	if publisher.conn == nil {
+		t.Fatal("producer abandoned the configured routes after startup")
+	}
+	defer publisher.conn.Close()
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ordinary := serveLogoutCoreFixture(listener)
+	bounded := serveLogoutCoreFixture(listener)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for !publisher.conn.IsConnected() {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("ordinary NATS connection did not recover")
+		}
+	}
+	if err := publisher.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "event"); err != nil {
+		t.Fatalf("logout delivery did not recover: %v", err)
+	}
+	var accepted bool
+	select {
+	case accepted = <-ordinary:
+	case accepted = <-bounded:
+	default:
+		t.Fatal("the recovered route did not receive the logout")
+	}
+	if !accepted {
+		t.Fatal("the recovered route got the wrong logout")
 	}
 }
 
@@ -231,7 +277,7 @@ func TestLogoutKeepsTheFullDeadlineForOneServer(t *testing.T) {
 			defer legacy.Close()
 			checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: listener}, &natsProducer{
 				url: listener.Addr().String() + suffix, conn: legacy,
-			})
+			}, "legacy-peer")
 		})
 	}
 }
@@ -246,7 +292,7 @@ func TestLogoutKeepsThePeerHandshakeAliveDuringFallback(t *testing.T) {
 	defer legacy.Close()
 	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: peer}, &natsProducer{
 		url: "nats://127.0.0.1:0", conn: legacy,
-	})
+	}, "legacy-peer")
 }
 
 func TestLogoutPrefersHealthyPeerAcrossNATSAccounts(t *testing.T) {
@@ -265,7 +311,7 @@ func TestLogoutPrefersHealthyPeerAcrossNATSAccounts(t *testing.T) {
 	wrongAccount := serveLogoutCoreFixture(other)
 	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: peer}, &natsProducer{
 		url: "nats://other-account:fixture-only@" + other.Addr().String(), conn: legacy,
-	})
+	}, "legacy-peer")
 	select {
 	case <-wrongAccount:
 		t.Fatal("logout was published to a different NATS account")
@@ -571,10 +617,10 @@ func connectLegacyPeerFixture(t *testing.T, peer net.Listener, advertised ...str
 	return legacy
 }
 
-func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsProducer) {
+func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsProducer, serverID ...string) {
 	t.Helper()
 	defer listener.Close()
-	published := serveLogoutCoreFixture(listener)
+	published := serveLogoutCoreFixture(listener, serverID...)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	if err := producer.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "event"); err != nil {
@@ -590,7 +636,11 @@ func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsP
 	}
 }
 
-func serveLogoutCoreFixture(listener net.Listener) <-chan bool {
+func serveLogoutCoreFixture(listener net.Listener, serverID ...string) <-chan bool {
+	id := "fixture"
+	if len(serverID) != 0 {
+		id = serverID[0]
+	}
 	published := make(chan bool, 1)
 	go func() {
 		conn, err := listener.Accept()
@@ -599,7 +649,7 @@ func serveLogoutCoreFixture(listener net.Listener) <-chan bool {
 		}
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-		_, _ = io.WriteString(conn, "INFO {\"server_id\":\"fixture\",\"cluster\":\"fixture-cluster\",\"version\":\"2.1.9\",\"proto\":1,\"headers\":false,\"max_payload\":1048576}\r\n")
+		_, _ = io.WriteString(conn, "INFO {\"server_id\":\""+id+"\",\"cluster\":\"fixture-cluster\",\"version\":\"2.1.9\",\"proto\":1,\"headers\":false,\"max_payload\":1048576}\r\n")
 		lines := bufio.NewScanner(conn)
 		for lines.Scan() {
 			command := lines.Text()
@@ -676,22 +726,25 @@ func TestHistoryUsesDedicatedConnection(t *testing.T) {
 	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{subject}}); err != nil {
 		t.Fatal(err)
 	}
-	// The configured seed is down. Open a new connection to the active peer.
-	publisher := natsProducer{url: "nats://127.0.0.1:0", conn: legacy}
+	// Open a new connection to the active peer with an unreachable seed
+	// and with the implicit default endpoint.
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	before := legacy.Stats().OutMsgs
-	if err := publisher.ValidateHistory(ctx, subject); err != nil {
-		t.Fatalf("history validation could not reach the active peer: %v", err)
-	}
-	if err := publisher.PublishHistory(ctx, subject, []byte("fixture"), "fixture"); err != nil {
-		t.Fatalf("history could not reach the active peer: %v", err)
+	for _, seed := range []string{"nats://127.0.0.1:0", ""} {
+		publisher := natsProducer{url: seed, conn: legacy}
+		if err := publisher.ValidateHistory(ctx, subject); err != nil {
+			t.Fatalf("history validation could not reach the active peer with seed %q: %v", seed, err)
+		}
+		if err := publisher.PublishHistory(ctx, subject, []byte("fixture"), "history-"+seed); err != nil {
+			t.Fatalf("history could not reach the active peer with seed %q: %v", seed, err)
+		}
 	}
 	if legacy.Stats().OutMsgs != before {
 		t.Fatal("history used the shared reconnecting connection")
 	}
 	info, err := js.StreamInfo(stream, nats.Context(ctx))
-	if err != nil || info.State.Msgs != 1 {
+	if err != nil || info.State.Msgs != 2 {
 		t.Fatalf("the active peer did not receive history: %v", err)
 	}
 }

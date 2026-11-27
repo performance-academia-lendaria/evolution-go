@@ -380,7 +380,7 @@ func (run *clientRun) stopPairingWrites() {
 	run.pairingWrite.Unlock()
 }
 
-func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid, credentialFingerprint string) (bool, error) {
+func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid, credentialFingerprint string) (func(context.Context), error) {
 	run.pairingWrite.Lock()
 	defer run.pairingWrite.Unlock()
 	saved := run.pairedJID.Load()
@@ -389,14 +389,14 @@ func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid, credentia
 	// A failed write of the pairing acknowledgement can have reached
 	// WhatsApp. Keep saved credentials until the remote outcome is known.
 	if pending != nil && pending.jid == jid && !established && run.pairingWriteJID != jid {
-		return false, ErrQRPairingPending
+		return nil, ErrQRPairingPending
 	}
 	if !established && run.pairingWriteJID != jid {
-		return false, nil
+		return nil, nil
 	}
-	err := w.instanceRepository.UpdateLoggedOut(id, jid, "", credentialFingerprint, w.config.ClientName)
+	owner, err := w.instanceRepository.UpdateLoggedOut(id, jid, "", credentialFingerprint, w.config.ClientName)
 	if errors.Is(err, gorm.ErrRecordNotFound) && !established && pending == nil {
-		return false, nil
+		return nil, nil
 	}
 	if err == nil && pending != nil && pending.jid == jid {
 		run.pendingPairing.Store(nil)
@@ -405,5 +405,12 @@ func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid, credentia
 	if err == nil && established {
 		run.pairedJID.CompareAndSwap(saved, nil)
 	}
-	return err == nil && credentialFingerprint != "", err
+	if err != nil || credentialFingerprint == "" {
+		return nil, err
+	}
+	return func(ctx context.Context) {
+		if err := w.instanceRepository.CompleteQRLogoutCleanup(ctx, owner, jid, credentialFingerprint); err != nil {
+			w.loggerWrapper.GetLogger(id).LogWarn("[%s] Could not confirm device unlink", id)
+		}
+	}, nil
 }

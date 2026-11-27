@@ -16,6 +16,7 @@ import (
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -62,6 +63,12 @@ func TestQRPairingRecoversAcrossProcessDeath(t *testing.T) {
 	if err := db.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("reuse JID after legacy logout", func(t *testing.T) {
+		checkLegacyLogoutCleanupBeforeRePairing(t, repo, false)
+	})
+	t.Run("retry failed legacy logout cleanup", func(t *testing.T) {
+		checkLegacyLogoutCleanupBeforeRePairing(t, repo, true)
+	})
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -157,6 +164,60 @@ func TestQRPairingRecoversAcrossProcessDeath(t *testing.T) {
 				t.Fatalf("an empty replacement store was treated as a confirmed result: %v", err)
 			}
 		})
+	}
+}
+
+func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_repository.InstanceRepository, failCleanup bool) {
+	ctx := t.Context()
+	_, _, devices := newQRUnlinkFixtureStore(t)
+	jid := types.JID{User: "15551234567", Device: 49, Server: types.DefaultUserServer}
+	if failCleanup {
+		jid.Device++
+	}
+	original := devices.NewDevice()
+	original.ID = &jid
+	saveHistoryTestDevice(t, original)
+
+	id, nextID := uuid.NewString(), uuid.NewString()
+	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, Jid: jid.String(), Connected: true}); err != nil {
+		t.Fatal(err)
+	}
+	owner := "fixture-host"
+	if _, err := repo.Create(instance_model.Instance{Id: nextID, Name: nextID, Token: nextID, ClientName: owner}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{ClientName: owner, LogDirectory: t.TempDir()}
+	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
+	run := &clientRun{}
+	savedJID := jid.String()
+	run.pairedJID.Store(&savedJID)
+	guard := confirmedLogoutStore{
+		DeviceContainer: devices,
+		beforeDelete: func(_ context.Context, device *store.Device) (func(context.Context), error) {
+			return service.recordClientLogout(run, id, device.GetJID().String(), qrauth.Fingerprint(device))
+		},
+	}
+	var cleanupErr error
+	if failCleanup {
+		cleanupErr = errors.New("authentication store unavailable")
+		guard.deleteDevice = func(context.Context, *store.Device) error { return cleanupErr }
+	}
+	original.Container = guard
+	if cleanupErr != nil {
+		if err := original.Delete(ctx); !errors.Is(err, cleanupErr) {
+			t.Fatalf("expected the inline cleanup to fail: %v", err)
+		}
+		job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().Add(time.Second))
+		if err != nil || job == nil || job.InstanceID != id || job.UnlinkCompletedAt == nil {
+			t.Fatalf("inline cleanup failure lost the pending receipt: %v", err)
+		}
+		return
+	}
+	if err := original.Delete(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReserveQRPairing(ctx, nextID, owner, "", savedJID, uuid.NewString()); err != nil {
+		t.Fatalf("the finished legacy cleanup blocked a new pairing: %v", err)
 	}
 }
 

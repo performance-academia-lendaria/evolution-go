@@ -212,7 +212,7 @@ func testHistoryRuntimePermissions(t *testing.T, raw *sql.DB, devices *qrauth.De
 	exec("GRANT USAGE ON SCHEMA " + pgx.Identifier{schema}.Sanitize() + " TO " + role)
 	exec("GRANT SELECT, DELETE ON whatsmeow_device TO " + role)
 	exec("SET ROLE " + role)
-	legacy := confirmedLogoutStore{DeviceContainer: devices, beforeDelete: func(context.Context, *store.Device) (bool, error) { return false, nil }}
+	legacy := confirmedLogoutStore{DeviceContainer: devices, beforeDelete: func(context.Context, *store.Device) (func(context.Context), error) { return nil, nil }}
 	if err := legacy.DeleteDevice(ctx, device); err != nil {
 		t.Fatalf("legacy logout required access to the history table: %v", err)
 	}

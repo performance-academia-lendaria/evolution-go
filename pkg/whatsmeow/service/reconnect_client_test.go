@@ -1044,8 +1044,8 @@ func TestQRUnlinkRetainsAuthWhenAcknowledgementCannotBeSaved(t *testing.T) {
 	ackErr := failed
 	device := &store.Device{Container: confirmedLogoutStore{
 		DeviceContainer: local,
-		beforeDelete: func(context.Context, *store.Device) (bool, error) {
-			return false, ackErr
+		beforeDelete: func(context.Context, *store.Device) (func(context.Context), error) {
+			return nil, ackErr
 		},
 	}}
 	if err := device.Delete(context.Background()); !errors.Is(err, failed) || local.deletions != 0 || device.Deleted {
@@ -1088,9 +1088,9 @@ type confirmedLogoutTestRepository struct {
 	err   error
 }
 
-func (r *confirmedLogoutTestRepository) UpdateLoggedOut(string, string, string, string, string) error {
+func (r *confirmedLogoutTestRepository) UpdateLoggedOut(string, string, string, string, string) (string, error) {
 	r.calls++
-	return r.err
+	return "", r.err
 }
 
 func TestFailedFirstPairingRollbackDoesNotRequireInstanceDatabase(t *testing.T) {
@@ -1099,11 +1099,11 @@ func TestFailedFirstPairingRollbackDoesNotRequireInstanceDatabase(t *testing.T) 
 	w := &whatsmeowService{instanceRepository: repo, config: &config.Config{}}
 	run := &clientRun{}
 	const jid = "15551234567:42@s.whatsapp.net"
-	if confirmed, err := w.recordClientLogout(run, "fixture", jid, ""); confirmed || err != nil || repo.calls != 0 {
+	if confirmed, err := w.recordClientLogout(run, "fixture", jid, ""); confirmed != nil || err != nil || repo.calls != 0 {
 		t.Fatalf("first pairing rollback unexpectedly needed the instance database: %v", err)
 	}
 	run.pairingWriteJID = jid
-	if confirmed, err := w.recordClientLogout(run, "fixture", jid, ""); confirmed || !errors.Is(err, dbUnavailable) || repo.calls != 1 {
+	if confirmed, err := w.recordClientLogout(run, "fixture", jid, ""); confirmed != nil || !errors.Is(err, dbUnavailable) || repo.calls != 1 {
 		t.Fatalf("ambiguous pairing write did not preserve credentials: %v", err)
 	}
 }

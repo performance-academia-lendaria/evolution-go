@@ -53,9 +53,6 @@ func (p *natsProducer) ValidateHistory(ctx context.Context, subject string) erro
 }
 
 func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, use func(nats.JetStreamContext, string) error) error {
-	if p.url == "" {
-		return errors.New("NATS history publisher is unconfigured")
-	}
 	return p.withBoundedConnection(ctx, p.logoutPeer(), func(conn *nats.Conn) error {
 		js, err := conn.JetStream()
 		if err != nil {
@@ -97,7 +94,6 @@ func eventIDForSubject(subject, eventID string) string {
 type natsPeer struct {
 	endpoint   string
 	serverID   string
-	cluster    string
 	discovered []string
 	tls        *tls.Config
 }
@@ -111,7 +107,6 @@ func connectedNATSPeer(conn *nats.Conn) natsPeer {
 	peer := natsPeer{
 		endpoint:   conn.ConnectedUrl(),
 		serverID:   conn.ConnectedServerId(),
-		cluster:    conn.ConnectedClusterName(),
 		discovered: conn.DiscoveredServers(),
 	}
 	peer.tls = natsTLSConfig(conn)
@@ -184,8 +179,7 @@ func (peer natsPeer) sameRoute(conn *nats.Conn) bool {
 	// reaching the original subscribers. Check the broker and credentials.
 	endpoint := conn.ConnectedUrl()
 	sameServer := peer.serverID != "" && peer.serverID == conn.ConnectedServerId()
-	sameCluster := peer.cluster != "" && peer.cluster == conn.ConnectedClusterName()
-	if !sameServer && !sameCluster && !slices.ContainsFunc(peer.discovered, func(advertised string) bool {
+	if !sameServer && !slices.ContainsFunc(peer.discovered, func(advertised string) bool {
 		return sameNATSDialTarget(advertised, endpoint)
 	}) {
 		return false
@@ -542,7 +536,7 @@ func NewNatsProducer(
 	producer := &natsProducer{
 		url: url, natsGlobalEnabled: natsGlobalEnabled, natsGlobalEvents: natsGlobalEvents, loggerWrapper: loggerWrapper,
 	}
-	conn, err := nats.Connect(url, nats.ReconnectHandler(producer.rememberTLS))
+	conn, err := nats.Connect(url, nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1), nats.ReconnectHandler(producer.rememberTLS))
 	if err != nil {
 		logger.LogError("Failed to connect to NATS: %v", err)
 		producer.natsGlobalEnabled = false

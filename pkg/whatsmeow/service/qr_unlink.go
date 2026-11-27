@@ -271,7 +271,7 @@ func (retainedUnlinkStore) DeleteDevice(context.Context, *store.Device) error { 
 
 type confirmedLogoutStore struct {
 	store.DeviceContainer
-	beforeDelete func(context.Context, *store.Device) (bool, error)
+	beforeDelete func(context.Context, *store.Device) (func(context.Context), error)
 	putDevice    func(context.Context, *store.Device) error
 	deleteDevice func(context.Context, *store.Device) error
 }
@@ -292,7 +292,7 @@ func (s confirmedLogoutStore) PutDevice(ctx context.Context, device *store.Devic
 }
 
 func (s confirmedLogoutStore) DeleteDevice(ctx context.Context, device *store.Device) error {
-	confirmed, err := s.beforeDelete(ctx, device)
+	complete, err := s.beforeDelete(ctx, device)
 	if err != nil {
 		return err
 	}
@@ -300,11 +300,17 @@ func (s confirmedLogoutStore) DeleteDevice(ctx context.Context, device *store.De
 	if deleteDevice == nil {
 		deleteDevice = s.DeviceContainer.DeleteDevice
 	}
-	if confirmed || ctx.Value(legacyLogoutCleanupKey{}) == true {
+	if complete != nil || ctx.Value(legacyLogoutCleanupKey{}) == true {
 		// A recorded or explicit logout is independent of the socket stopping.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		return deleteDevice(cleanupCtx, device)
+		if err := deleteDevice(cleanupCtx, device); err != nil {
+			return err
+		}
+		if complete != nil {
+			complete(cleanupCtx)
+		}
+		return nil
 	}
 	return deleteDevice(ctx, device)
 }

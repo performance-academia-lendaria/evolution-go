@@ -42,6 +42,7 @@ type InstanceRepository interface {
 	ClaimQRUnlink(context.Context, string, time.Time) (*instance_model.QRCommand, error)
 	AcknowledgeQRUnlink(context.Context, *instance_model.QRCommand) error
 	CompleteQRUnlink(context.Context, *instance_model.QRCommand) error
+	CompleteQRLogoutCleanup(ctx context.Context, owner, jid, credentialFingerprint string) error
 	IsQRDeviceAssigned(context.Context, string) (bool, error)
 	CreateQR(context.Context, instance_model.Instance, string, bool, ...QRProxyPin) error
 	DeleteQR(context.Context, QRDelete, func() bool) (string, *instance_model.Instance, error)
@@ -55,7 +56,7 @@ type InstanceRepository interface {
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
-	UpdateLoggedOut(id, jid, reason, credentialFingerprint, executingHost string) error
+	UpdateLoggedOut(id, jid, reason, credentialFingerprint, executingHost string) (string, error)
 	UpdateConnectionSettings(context.Context, *instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
@@ -204,10 +205,11 @@ func (i *instanceRepository) UpdateDisconnected(id string, clearEvents bool) err
 	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
 }
 
-func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerprint, executingHost string) error {
+func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerprint, executingHost string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
+	var owner string
+	err := i.withQRInstance(ctx, id, func(tx *gorm.DB) error {
 		updates := map[string]any{
 			"connected": false, "jid": "", "qrcode": "", "pending_pairing_jid": nil, "pending_pairing_checkpoint": nil,
 		}
@@ -227,7 +229,7 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerpr
 			if err := lockQRDevice(tx, jid); err != nil {
 				return err
 			}
-			owner := instance.ClientName
+			owner = instance.ClientName
 			if owner == "" {
 				owner = executingHost
 			}
@@ -237,6 +239,7 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerpr
 		}
 		return updateExistingInstance(tx.Model(&instance).Updates(updates))
 	})
+	return owner, err
 }
 
 func updateExistingInstance(result *gorm.DB) error {
