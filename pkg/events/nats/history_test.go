@@ -310,6 +310,33 @@ func TestLogoutRejectsAnotherAccountWhenActiveDialFails(t *testing.T) {
 	}
 }
 
+func TestLogoutRecoveryDefersAnAmbiguousRoute(t *testing.T) {
+	var configured []string
+	var received []<-chan bool
+	for range 2 {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		configured = append(configured, "nats://"+listener.Addr().String())
+		received = append(received, serveLogoutCoreFixture(listener))
+	}
+	publisher := &natsProducer{url: strings.Join(configured, ",")}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := publisher.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "notice"); err == nil {
+		t.Fatal("recovery confirmed a logout without a verified NATS route")
+	}
+	for _, broker := range received {
+		select {
+		case <-broker:
+			t.Fatal("an unverified route received the logout")
+		default:
+		}
+	}
+}
+
 func TestLogoutFallbackFollowsConfiguredTransport(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -660,5 +687,50 @@ func TestHistoryUsesDedicatedConnection(t *testing.T) {
 	info, err := js.StreamInfo(stream, nats.Context(ctx))
 	if err != nil || info.State.Msgs != 0 {
 		t.Fatalf("shared connection published retained history: %v", err)
+	}
+}
+
+func TestHistoryRejectsAStreamOnADifferentBroker(t *testing.T) {
+	target := os.Getenv("EVOLUTION_QR_TEST_NATS_URL")
+	if target == "" {
+		t.Skip("set the disposable NATS URL on loopback")
+	}
+	parsed, err := url.Parse(target)
+	if err != nil || parsed.Hostname() != "127.0.0.1" || parsed.Port() == "" {
+		t.Fatal("NATS fixture requires a disposable loopback listener")
+	}
+	fixture, err := nats.Connect(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	js, err := fixture.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := "foreign-" + uuid.NewString()
+	subject := stream + ".historysync"
+	if _, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{subject}}); err != nil {
+		t.Fatal(err)
+	}
+	defer js.DeleteStream(stream)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	active := connectLegacyPeerFixture(t, listener)
+	defer active.Close()
+	publisher := &natsProducer{url: target, conn: active}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := publisher.PublishHistory(ctx, subject, []byte("fixture"), "history"); err == nil {
+		t.Error("history was confirmed by an unrelated broker")
+	}
+	if err := publisher.ValidateHistory(ctx, subject); err == nil {
+		t.Error("history validation accepted an unrelated broker")
+	}
+	if info, err := js.StreamInfo(stream, nats.Context(ctx)); err != nil || info.State.Msgs != 0 {
+		t.Fatalf("an unrelated broker received history: %v", err)
 	}
 }

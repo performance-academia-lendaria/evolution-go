@@ -19,6 +19,8 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+var errNATSRouteUnverified = errors.New("NATS delivery route could not be verified")
+
 func (p *natsProducer) PublishHistory(ctx context.Context, subject string, payload []byte, eventID string) error {
 	return p.withHistoryStream(ctx, subject, func(js nats.JetStreamContext, stream string) error {
 		message := nats.NewMsg(subject)
@@ -54,7 +56,7 @@ func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, us
 	if p.url == "" {
 		return errors.New("NATS history publisher is unconfigured")
 	}
-	return withNATSConnection(ctx, p.url, nil, func(conn *nats.Conn) error {
+	return p.withBoundedConnection(ctx, natsPeer{}, func(conn *nats.Conn) error {
 		js, err := conn.JetStream()
 		if err != nil {
 			return err
@@ -63,10 +65,7 @@ func (p *natsProducer) withHistoryStream(ctx context.Context, subject string, us
 		if err != nil {
 			return fmt.Errorf("NATS history subject has no verified stream: %w", err)
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return use(js, stream)
+		return p.useVerifiedRoute(ctx, conn, func(*nats.Conn) error { return use(js, stream) })
 	})
 }
 
@@ -215,24 +214,22 @@ type natsDialResult struct {
 	index int
 }
 
-func (p *natsProducer) verifiedLogoutRoute(conn *nats.Conn) bool {
-	if p.conn == nil {
-		return true
+func (p *natsProducer) verifiedRoute(conn *nats.Conn) bool {
+	if p.conn != nil {
+		active := connectedNATSPeer(p.conn)
+		if active.endpoint != "" {
+			return active.sameRoute(conn)
+		}
+		if !p.conn.IsClosed() {
+			// The ordinary producer can still reconnect or switch routes.
+			return false
+		}
+		if p.closedTLS() != nil && !natsConnectionUsesTLS(conn) {
+			return false
+		}
 	}
-	active := connectedNATSPeer(p.conn)
-	if active.endpoint != "" {
-		return active.sameRoute(conn)
-	}
-	if !p.conn.IsClosed() {
-		// The ordinary producer can still reconnect or switch routes.
-		return false
-	}
-	if p.closedTLS() != nil && !natsConnectionUsesTLS(conn) {
-		return false
-	}
-	// Once the ordinary connection closed permanently, a single configured
-	// target still identifies the route even if a broker restart changed its
-	// server ID. A list with multiple possible routes is still ambiguous.
+	// With no active connection, a single configured target identifies the
+	// route even after a broker restart. Multiple targets are ambiguous.
 	seeds := natsFallback(p.url, natsPeer{}, nil)
 	if len(seeds) != 1 {
 		return false
@@ -241,9 +238,9 @@ func (p *natsProducer) verifiedLogoutRoute(conn *nats.Conn) bool {
 	return sameNATSDialTarget(normalized, conn.ConnectedUrl()) && sameNATSCredentials(normalized, conn.ConnectedUrl())
 }
 
-func (p *natsProducer) useLogoutRoute(ctx context.Context, conn *nats.Conn, use func(*nats.Conn) error) error {
-	if !p.verifiedLogoutRoute(conn) {
-		return errors.New("NATS logout route is not verified by the active connection")
+func (p *natsProducer) useVerifiedRoute(ctx context.Context, conn *nats.Conn, use func(*nats.Conn) error) error {
+	if !p.verifiedRoute(conn) {
+		return errNATSRouteUnverified
 	}
 	return useNATSConnection(ctx, conn, use)
 }
@@ -258,14 +255,17 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 	}
 	allowConfiguredPlain := make(chan struct{})
 	seeds := natsFallback(p.url, peer, allowConfiguredPlain)
+	if p.conn == nil && peer.endpoint == "" && len(seeds) != 1 {
+		return errNATSRouteUnverified
+	}
 	if peer.endpoint == "" && len(seeds) == 1 {
 		return withNATSConnection(ctx, seeds[0].url, seeds[0].tls, func(conn *nats.Conn) error {
-			return p.useLogoutRoute(ctx, conn, use)
+			return p.useVerifiedRoute(ctx, conn, use)
 		})
 	}
 	if len(seeds) == 0 {
 		return withNATSConnection(ctx, peer.endpoint, peer.tls, func(conn *nats.Conn) error {
-			return p.useLogoutRoute(ctx, conn, use)
+			return p.useVerifiedRoute(ctx, conn, use)
 		})
 	}
 
@@ -286,7 +286,7 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 				stop()
 			}
 		}
-		return p.useLogoutRoute(ctx, winner.conn, use)
+		return p.useVerifiedRoute(ctx, winner.conn, use)
 	}
 
 	pending := 0
@@ -315,7 +315,7 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 		case result := <-results:
 			pending--
 			if result.index == 0 {
-				if result.conn != nil && p.verifiedLogoutRoute(result.conn) {
+				if result.conn != nil && p.verifiedRoute(result.conn) {
 					return publish(result)
 				}
 				cancels[result.index]()
@@ -325,7 +325,7 @@ func (p *natsProducer) withBoundedConnection(ctx context.Context, peer natsPeer,
 					launchSeeds()
 				}
 			} else if result.conn != nil {
-				if p.verifiedLogoutRoute(result.conn) {
+				if p.verifiedRoute(result.conn) {
 					return publish(result)
 				}
 				// A successful connection to another account cannot claim
