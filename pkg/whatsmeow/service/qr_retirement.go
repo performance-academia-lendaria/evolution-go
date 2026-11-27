@@ -9,6 +9,7 @@ import (
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/gorm"
 )
 
@@ -389,14 +390,32 @@ func (w *whatsmeowService) applyConfirmedLegacyLogout(run *clientRun, id string,
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), 2*time.Second)
 	defer cancel()
 	return w.WithQRInstanceLifecycle(ctx, id, func() error {
-		if w.clientPointer.Get(id) != client || !run.remoteLogout.CompareAndSwap(false, true) {
+		if w.clientPointer.Get(id) != client {
 			return nil
 		}
+		run.remoteLogout.Store(true)
 		if container, ok := client.Store.Container.(confirmedLogoutStore); ok {
 			return container.DeleteDevice(context.WithValue(ctx, legacyLogoutCleanupKey{}, true), client.Store)
 		}
 		return nil
 	})
+}
+
+func (mycli *MyClient) retryConfirmedLegacyLogout(service *whatsmeowService) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-mycli.run.ctx.Done():
+			return
+		case <-ticker.C:
+			err := service.applyConfirmedLegacyLogout(mycli.run, mycli.userID, mycli.WAClient)
+			if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+				mycli.run.cancel()
+				return
+			}
+		}
+	}
 }
 
 func (w *whatsmeowService) recordClientLogout(ctx context.Context, run *clientRun, id, jid, credentialFingerprint string) (func(context.Context), error) {
@@ -432,7 +451,11 @@ func (w *whatsmeowService) recordClientLogout(ctx context.Context, run *clientRu
 		}
 		credential.AuthStore = identity
 	}
-	owner, err := w.instanceRepository.UpdateLoggedOut(id, jid, "", w.config.ClientName, credential)
+	reason := ""
+	if run.remoteLogout.Load() {
+		reason = events.ConnectFailureLoggedOut.String()
+	}
+	owner, err := w.instanceRepository.UpdateLoggedOut(id, jid, reason, w.config.ClientName, credential)
 	if errors.Is(err, gorm.ErrRecordNotFound) && !established && pending == nil {
 		return nil, nil
 	}

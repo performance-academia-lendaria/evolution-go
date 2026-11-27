@@ -76,6 +76,20 @@ func (s *DeviceStore) UnlinkStoreIdentity(ctx context.Context) (string, error) {
 		return "", err
 	}
 	identity, err := s.Identity(ctx)
+	if errors.Is(err, ErrPairingProof) {
+		var empty bool
+		// Offline migration installs the identity table before a receipt
+		// host registers it. Only a valid, genuinely empty table can fall
+		// back to host-local cleanup.
+		checkErr := s.db.QueryRow(ctx, "SELECT NOT EXISTS (SELECT singleton, store_id, generation FROM qr_auth_store_identity) AND "+
+			s.pairingReceiptSchemaPredicate()).Scan(&empty)
+		if checkErr != nil {
+			return "", checkErr
+		}
+		if empty {
+			return "", nil
+		}
+	}
 	if err != nil {
 		return "", err
 	}

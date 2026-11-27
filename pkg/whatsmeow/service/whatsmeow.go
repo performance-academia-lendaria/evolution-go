@@ -305,8 +305,12 @@ func (w *whatsmeowService) attemptReconnect(instanceID string, expected *whatsme
 	if expected != nil && current != expected {
 		return reconnectResult{}, nil
 	}
-	if expected == nil {
-		if value, found := w.starts.Load(instanceID); found && value.(*clientRun).confirmingReceipt() {
+	if value, found := w.starts.Load(instanceID); found {
+		run := value.(*clientRun)
+		if run.remoteLogout.Load() {
+			return reconnectResult{retired: current}, ErrQRPairingPending
+		}
+		if expected == nil && run.confirmingReceipt() {
 			return reconnectResult{}, ErrQRPairingPending
 		}
 	}
@@ -2230,9 +2234,19 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		doWebhook = true
 		postMap["event"] = "LoggedOut"
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Logged out for reason %s", mycli.userID, evt.Reason.String())
-		if service, ok := mycli.service.(*whatsmeowService); ok && evt.Reason == events.ConnectFailureLoggedOut {
-			if err := service.applyConfirmedLegacyLogout(mycli.run, mycli.userID, mycli.WAClient); err != nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not finish confirmed legacy logout cleanup", mycli.userID)
+		legacyCleanupPending := false
+		service, serviceAvailable := mycli.service.(*whatsmeowService)
+		confirmedLegacy := serviceAvailable && evt.Reason == events.ConnectFailureLoggedOut &&
+			mycli.run != nil && mycli.run.receiptSession == nil
+		if confirmedLegacy {
+			if !mycli.run.remoteLogout.CompareAndSwap(false, true) {
+				return
+			}
+			err := service.applyConfirmedLegacyLogout(mycli.run, mycli.userID, mycli.WAClient)
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				legacyCleanupPending = true
+				mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Confirmed legacy logout cleanup will retry", mycli.userID)
+				go mycli.retryConfirmedLegacyLogout(service)
 			}
 		}
 
@@ -2244,7 +2258,8 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		mycli.Instance.Connected = false
 		// A confirmed receipt revocation saves its cleanup and offline
 		// status together, only for the matching credential.
-		if mycli.run == nil || mycli.run.receiptSession == nil || !mycli.run.receiptSession.historyRevoked.Load() {
+		appliedReceiptRevocation := mycli.run != nil && mycli.run.receiptSession != nil && mycli.run.receiptSession.historyRevoked.Load()
+		if !confirmedLegacy && !appliedReceiptRevocation {
 			if err := mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, false, mycli.Instance.DisconnectReason); err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 			}
@@ -2306,9 +2321,11 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			}
 		}
 
-		// The receipt handler retires a confirmed revocation without the
-		// kill channel, whose shutdown persists an unscoped status update.
-		if mycli.run == nil || mycli.run.receiptSession == nil || !mycli.run.receiptSession.historyRevoked.Load() {
+		// Confirmed revocations retire without the kill channel, whose
+		// shutdown uses an unscoped status update.
+		if confirmedLegacy && !legacyCleanupPending {
+			mycli.run.cancel()
+		} else if !confirmedLegacy && !appliedReceiptRevocation {
 			mycli.signalStop()
 		}
 	case *events.ChatPresence:

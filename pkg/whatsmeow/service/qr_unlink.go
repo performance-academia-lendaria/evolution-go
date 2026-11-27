@@ -54,9 +54,13 @@ func (w *whatsmeowService) ResumeQRUnlinks(ctx context.Context, owner string) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
-		if WAVersionReady() && ctx.Err() == nil {
+		if ctx.Err() == nil {
+			claim := w.instanceRepository.ClaimQRUnlink
+			if !WAVersionReady() {
+				claim = w.instanceRepository.ClaimConfirmedQRUnlink
+			}
 			claimCtx, cancel := context.WithTimeout(ctx, time.Second)
-			job, err := w.instanceRepository.ClaimQRUnlink(claimCtx, owner, time.Now().UTC())
+			job, err := claim(claimCtx, owner, time.Now().UTC())
 			cancel()
 			if err != nil {
 				w.loggerWrapper.GetLogger(owner).LogWarn("Could not check pending device unlinks")

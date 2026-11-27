@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -193,6 +194,34 @@ func TestAuthMigrationPostgres(t *testing.T) {
 	})
 	t.Run("existing companion credential", func(t *testing.T) {
 		testAuthUpgrade(t, openSchema(t), "postgres")
+	})
+	t.Run("legacy unlink after migration before store registration", func(t *testing.T) {
+		db := openSchema(t)
+		saveTestDevice(t, upgradeTestAuthStore(t, db, "postgres"))
+		if err := Migrate(t.Context(), db, "postgres"); err != nil {
+			t.Fatal(err)
+		}
+		store, err := wrapDeviceStore(db, "postgres", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if identity, err := store.UnlinkStoreIdentity(t.Context()); identity != "" || err != nil {
+			t.Fatalf("legacy unlink could not use its host-local proof: %v", err)
+		}
+		generation := uuid.New()
+		if _, err := db.ExecContext(t.Context(), "INSERT INTO qr_auth_store_identity VALUES (1, $1, $2)", uuid.Nil, generation); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UnlinkStoreIdentity(t.Context()); !errors.Is(err, ErrPairingProof) {
+			t.Fatalf("a malformed identity was accepted as legacy: %v", err)
+		}
+		storeID := uuid.New()
+		if _, err := db.ExecContext(t.Context(), "UPDATE qr_auth_store_identity SET store_id = $1", storeID); err != nil {
+			t.Fatal(err)
+		}
+		if identity, err := store.UnlinkStoreIdentity(t.Context()); identity != storeID.String()+":"+generation.String() || err != nil {
+			t.Fatalf("a verified store identity was lost: %v", err)
+		}
 	})
 	t.Run("timeout removes server waiter", func(t *testing.T) {
 		target := url.URL{

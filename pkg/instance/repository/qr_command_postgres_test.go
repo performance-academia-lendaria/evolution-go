@@ -231,6 +231,9 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 	if job, err := restarted.ClaimQRUnlink(ctx, "other-host", now); err != nil || job != nil {
 		t.Fatalf("unrelated host claimed the job: %+v %v", job, err)
 	}
+	if job, err := restarted.ClaimConfirmedQRUnlink(ctx, instance.ClientName, now); err != nil || job != nil {
+		t.Fatalf("the cleanup-only worker claimed a network unlink: %+v %v", job, err)
+	}
 	job, err := restarted.ClaimQRUnlink(ctx, instance.ClientName, now)
 	if err != nil || job == nil || job.UnlinkJID == nil || *job.UnlinkJID != jid || job.UnlinkProxy == nil || *job.UnlinkProxy != proxy ||
 		job.UnlinkCredentialFingerprint == nil || *job.UnlinkCredentialFingerprint != credential {
@@ -243,7 +246,7 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted = NewInstanceRepository(db)
-	resumed, err := restarted.ClaimQRUnlink(ctx, instance.ClientName, now.Add(2*time.Minute))
+	resumed, err := restarted.ClaimConfirmedQRUnlink(ctx, instance.ClientName, now.Add(2*time.Minute))
 	if err != nil || resumed == nil || resumed.InstanceID != id || resumed.UnlinkCompletedAt == nil {
 		t.Fatalf("the restarted worker lost the acknowledgement: %+v %v", resumed, err)
 	}

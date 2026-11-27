@@ -66,10 +66,13 @@ func TestQRPairingRecoversAcrossProcessDeath(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("reuse JID after legacy logout", func(t *testing.T) {
-		checkLegacyLogoutCleanupBeforeRePairing(t, repo, false)
+		checkLegacyLogoutCleanupBeforeRePairing(t, repo, "")
 	})
 	t.Run("retry failed legacy logout cleanup", func(t *testing.T) {
-		checkLegacyLogoutCleanupBeforeRePairing(t, repo, true)
+		checkLegacyLogoutCleanupBeforeRePairing(t, repo, "credential")
+	})
+	t.Run("retry failed legacy logout receipt", func(t *testing.T) {
+		checkLegacyLogoutCleanupBeforeRePairing(t, repo, "receipt")
 	})
 	binary, err := os.Executable()
 	if err != nil {
@@ -169,12 +172,15 @@ func TestQRPairingRecoversAcrossProcessDeath(t *testing.T) {
 	}
 }
 
-func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_repository.InstanceRepository, failCleanup bool) {
+func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_repository.InstanceRepository, failure string) {
 	ctx := t.Context()
 	_, _, devices := newQRUnlinkFixtureStore(t)
 	jid := types.JID{User: "15551234567", Device: 49, Server: types.DefaultUserServer}
-	if failCleanup {
-		jid.Device++
+	switch failure {
+	case "credential":
+		jid.Device = 50
+	case "receipt":
+		jid.Device = 51
 	}
 	original := devices.NewDevice()
 	original.ID = &jid
@@ -190,7 +196,9 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 	}
 	cfg := &config.Config{ClientName: owner, LogDirectory: t.TempDir()}
 	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
-	run := &clientRun{ctx: ctx}
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	run := &clientRun{ctx: runCtx, cancel: stop}
 	savedJID := jid.String()
 	run.pairedJID.Store(&savedJID)
 	guard := confirmedLogoutStore{
@@ -200,7 +208,7 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 		},
 	}
 	var cleanupErr error
-	if failCleanup {
+	if failure == "credential" {
 		cleanupErr = errors.New("authentication store unavailable")
 		guard.deleteDevice = func(context.Context, *store.Device) error { return cleanupErr }
 	}
@@ -221,7 +229,20 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 	}
 	client := whatsmeow.NewClient(original, nil)
 	service.clientPointer = runtime_registry.NewMap(map[string]*whatsmeow.Client{id: client})
-	if err := service.applyConfirmedLegacyLogout(run, id, client); err != nil {
+	if failure == "receipt" {
+		failed := errors.New("temporary receipt failure")
+		service.instanceRepository = &failFirstLegacyLogoutReceipt{InstanceRepository: repo, failure: failed}
+		if err := service.applyConfirmedLegacyLogout(run, id, client); !errors.Is(err, failed) {
+			t.Fatalf("the initial receipt failure was not retained: %v", err)
+		}
+		mycli := &MyClient{run: run, userID: id, WAClient: client}
+		go mycli.retryConfirmedLegacyLogout(&service)
+		select {
+		case <-runCtx.Done():
+		case <-time.After(4 * time.Second):
+			t.Fatal("the original logout did not retry and retire")
+		}
+	} else if err := service.applyConfirmedLegacyLogout(run, id, client); err != nil {
 		t.Fatal(err)
 	}
 	if saved, err := devices.GetDevice(ctx, jid); saved != nil || err != nil {
@@ -230,6 +251,20 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 	if err := repo.ReserveQRPairing(ctx, nextID, owner, "", savedJID, uuid.NewString()); err != nil {
 		t.Fatalf("the finished legacy cleanup blocked a new pairing: %v", err)
 	}
+}
+
+type failFirstLegacyLogoutReceipt struct {
+	instance_repository.InstanceRepository
+	failure error
+}
+
+func (r *failFirstLegacyLogoutReceipt) UpdateLoggedOut(id, jid, reason, host string, credential instance_model.QRUnlinkCredential) (string, error) {
+	if r.failure != nil {
+		err := r.failure
+		r.failure = nil
+		return "", err
+	}
+	return r.InstanceRepository.UpdateLoggedOut(id, jid, reason, host, credential)
 }
 
 func pairingRestartStore(dir, filename string) string {

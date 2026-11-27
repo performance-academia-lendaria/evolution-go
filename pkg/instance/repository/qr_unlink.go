@@ -14,11 +14,22 @@ import (
 // ClaimQRUnlink defers the next attempt before any network call. If the
 // process stops after claiming, another pass can pick up the same job.
 func (i *instanceRepository) ClaimQRUnlink(ctx context.Context, owner string, now time.Time) (*instance_model.QRCommand, error) {
+	return i.claimQRUnlink(ctx, owner, now, false)
+}
+
+func (i *instanceRepository) ClaimConfirmedQRUnlink(ctx context.Context, owner string, now time.Time) (*instance_model.QRCommand, error) {
+	return i.claimQRUnlink(ctx, owner, now, true)
+}
+
+func (i *instanceRepository) claimQRUnlink(ctx context.Context, owner string, now time.Time, confirmedOnly bool) (*instance_model.QRCommand, error) {
 	var job instance_model.QRCommand
 	err := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where("client_name = ? AND unlink_due_at <= ? AND unlink_credential_fingerprint IS NOT NULL AND NOT unlink_reconciliation_required", owner, now).
-			Order("unlink_due_at, instance_id").Take(&job).Error; err != nil {
+		due := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("client_name = ? AND unlink_due_at <= ? AND unlink_credential_fingerprint IS NOT NULL AND NOT unlink_reconciliation_required", owner, now)
+		if confirmedOnly {
+			due = due.Where("unlink_completed_at IS NOT NULL")
+		}
+		if err := due.Order("unlink_due_at, instance_id").Take(&job).Error; err != nil {
 			return err
 		}
 		return qrUnlinkPending(tx, &job).
