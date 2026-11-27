@@ -142,6 +142,33 @@ func TestQRLogoutIntentCommitsProofAndNoticeTogether(t *testing.T) {
 	t.Run("no pending update required after insert", func(t *testing.T) { checkAtomicProofNotice(t, true) })
 }
 
+func TestQRLogoutOutboxSchedulesAtomicallyWhenPendingFormIsRejected(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	if err := db.Exec(`ALTER TABLE qr_history_revocations ADD CONSTRAINT reject_test_pending_notice
+		CHECK (notification_pending_at IS NULL) NOT VALID`).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("ALTER TABLE qr_history_revocations DROP CONSTRAINT reject_test_pending_notice").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	block := db.Begin()
+	defer block.Rollback()
+	if err := block.Exec("LOCK TABLE qr_logout_intents IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+		t.Fatal(err)
+	}
+	repo := NewInstanceRepository(db)
+	if changed, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); !changed || err != nil {
+		t.Fatalf("the callback did not use the available atomic scheduled form: %v", err)
+	}
+	notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect || notice.IntentMetadataPending {
+		t.Fatalf("an atomic scheduled notice was not available: %v", err)
+	}
+}
+
 func checkAtomicProofNotice(t *testing.T, stall bool) {
 	t.Helper()
 	db := newQRLogoutIntentTestDB(t)
@@ -438,6 +465,48 @@ func TestQRLogoutOutboxRejectsUnloggedProofStorage(t *testing.T) {
 	}
 	if err := checkQRHistoryNotRevoked(db, instance, false); !errors.Is(err, ErrQRHistoryRevoked) {
 		t.Fatalf("restoring a session ignored its stored revocation: %v", err)
+	}
+	unrecorded := insertQRLogoutIntentFixture(t, db, proof.ClientName)
+	instance, err = repo.GetInstanceByID(unrecorded.InstanceID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkQRHistoryNotRevoked(db, instance, false); !errors.Is(err, ErrQRHistoryRevocationSchema) {
+		t.Fatalf("an unlogged ledger without a matching proof allowed restore: %v", err)
+	}
+}
+
+func TestQRLogoutOutboxPromotionRechecksLoggedStorageUnderTableLock(t *testing.T) {
+	db := newQRLogoutIntentTestDB(t)
+	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	rejectQRLogoutIntentSchedule(t, db)
+	if _, err := NewInstanceRepository(db).RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
+	converted := false
+	if err := db.Callback().Raw().Before("gorm:raw").Register("test:convert_before_proof_table_lock", func(tx *gorm.DB) {
+		if converted || tx.Statement.SQL.String() != "LOCK TABLE qr_history_revocations IN ROW EXCLUSIVE MODE NOWAIT" {
+			return
+		}
+		converted = true
+		if err := db.Exec("ALTER TABLE qr_history_revocations SET UNLOGGED").Error; err != nil {
+			tx.AddError(err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Exec("ALTER TABLE qr_history_revocations SET LOGGED").Error; err != nil {
+			t.Error(err)
+		}
+	})
+	_, err := tryPromoteQRLogoutIntent(db.WithContext(t.Context()), proof, true)
+	if !converted || !errors.Is(err, ErrQRHistoryRevocationSchema) {
+		t.Fatalf("promotion did not detect the unlogged table under the write lock: %v", err)
+	}
+	var retained int64
+	if err := qrHistoryScope(db.Table(qrLogoutIntentTableName), &proof).Count(&retained).Error; err != nil || retained != 1 {
+		t.Fatalf("promotion discarded the logged intent: %v", err)
 	}
 }
 
