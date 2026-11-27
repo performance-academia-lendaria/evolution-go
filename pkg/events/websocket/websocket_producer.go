@@ -197,7 +197,7 @@ func (p *websocketProducer) send(ctx context.Context, queueName string, payload 
 	}
 	if client != nil {
 		if err := write(client); err != nil {
-			return err
+			p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar mensagem websocket: %v", err)
 		}
 	}
 	for _, conn := range broadcast {

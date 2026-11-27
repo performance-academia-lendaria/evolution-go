@@ -58,6 +58,25 @@ func TestHistoryWebSocketAcceptsOneSuccessfulReceiver(t *testing.T) {
 	}
 }
 
+func TestOrdinaryWebSocketDeliveryContinuesAfterInstanceFailure(t *testing.T) {
+	broken, _ := connectHistoryWebSocket(t)
+	out, receiver := connectHistoryWebSocket(t)
+	_ = broken.Close()
+	p := NewWebsocketProducer(logger_wrapper.NewLoggerManager(&config.Config{LogDirectory: t.TempDir()}))
+	p.AddClient("instance", broken)
+	p.AddBroadcastClient(out)
+	if err := p.Produce("instance.event", []byte("payload"), "instance", "enabled"); err != nil {
+		t.Fatalf("an instance receiver stopped ordinary delivery: %v", err)
+	}
+	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := receiver.ReadJSON(&got); err != nil || got["payload"] != "payload" {
+		t.Fatalf("the healthy broadcast did not get the event: %v", err)
+	}
+}
+
 func TestHistoryWebSocketSlowReceiverDoesNotBlockOtherReceivers(t *testing.T) {
 	slow, _ := connectHistoryWebSocket(t)
 	out, receiver := connectHistoryWebSocket(t)
