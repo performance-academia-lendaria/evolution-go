@@ -1082,6 +1082,26 @@ func TestRestartDoesNotWaitForAnUnrelatedInstanceDataWrite(t *testing.T) {
 	}
 }
 
+func TestStartDoesNotCancelConfirmedLegacyLogoutRecovery(t *testing.T) {
+	const id = "pending-legacy-logout"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{})}
+	run.connectFinished.Store(true)
+	run.remoteLogout.Store(true)
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	w := &whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg)}
+	w.starts.Store(id, run)
+	go func() {
+		<-ctx.Done()
+		w.starts.CompareAndDelete(id, run)
+		close(run.stopped)
+	}()
+	if err := w.startClient(&ClientData{Instance: &instance_model.Instance{Id: id}}, true); !errors.Is(err, ErrQRPairingPending) || ctx.Err() != nil {
+		t.Fatalf("connect discarded the confirmed logout recovery: %v", err)
+	}
+}
+
 type confirmedLogoutTestRepository struct {
 	instance_repository.InstanceRepository
 	calls int

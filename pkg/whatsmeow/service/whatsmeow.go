@@ -305,12 +305,8 @@ func (w *whatsmeowService) attemptReconnect(instanceID string, expected *whatsme
 	if expected != nil && current != expected {
 		return reconnectResult{}, nil
 	}
-	if value, found := w.starts.Load(instanceID); found {
-		run := value.(*clientRun)
-		if run.remoteLogout.Load() {
-			return reconnectResult{retired: current}, ErrQRPairingPending
-		}
-		if expected == nil && run.confirmingReceipt() {
+	if expected == nil {
+		if value, found := w.starts.Load(instanceID); found && value.(*clientRun).confirmingReceipt() {
 			return reconnectResult{}, ErrQRPairingPending
 		}
 	}
@@ -363,7 +359,7 @@ func (w *whatsmeowService) retireClientForRestart(instanceID string) error {
 	if value, found := w.starts.Load(instanceID); found {
 		run := value.(*clientRun)
 		run.pairingGate.Lock()
-		if run.pairingCommit.Load() && run.ctx.Err() == nil {
+		if (run.pairingCommit.Load() || run.remoteLogout.Load()) && run.ctx.Err() == nil {
 			run.pairingGate.Unlock()
 			return ErrQRPairingPending
 		}
@@ -2239,7 +2235,7 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		confirmedLegacy := serviceAvailable && evt.Reason == events.ConnectFailureLoggedOut &&
 			mycli.run != nil && mycli.run.receiptSession == nil
 		if confirmedLegacy {
-			if !mycli.run.remoteLogout.CompareAndSwap(false, true) {
+			if !mycli.run.claimConfirmedLegacyLogout() {
 				return
 			}
 			err := service.applyConfirmedLegacyLogout(mycli.run, mycli.userID, mycli.WAClient)

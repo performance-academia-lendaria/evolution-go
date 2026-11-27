@@ -383,6 +383,12 @@ func (run *clientRun) stopPairingWrites() {
 
 var errLegacyLogoutUnconfirmed = errors.New("WhatsApp did not confirm companion revocation")
 
+func (run *clientRun) claimConfirmedLegacyLogout() bool {
+	run.pairingGate.Lock()
+	defer run.pairingGate.Unlock()
+	return run.ctx.Err() == nil && run.remoteLogout.CompareAndSwap(false, true)
+}
+
 func (w *whatsmeowService) applyConfirmedLegacyLogout(run *clientRun, id string, client *whatsmeow.Client) error {
 	if run == nil || run.receiptSession != nil {
 		return nil
@@ -393,7 +399,6 @@ func (w *whatsmeowService) applyConfirmedLegacyLogout(run *clientRun, id string,
 		if w.clientPointer.Get(id) != client {
 			return nil
 		}
-		run.remoteLogout.Store(true)
 		if container, ok := client.Store.Container.(confirmedLogoutStore); ok {
 			return container.DeleteDevice(context.WithValue(ctx, legacyLogoutCleanupKey{}, true), client.Store)
 		}

@@ -229,6 +229,9 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 	}
 	client := whatsmeow.NewClient(original, nil)
 	service.clientPointer = runtime_registry.NewMap(map[string]*whatsmeow.Client{id: client})
+	if !run.claimConfirmedLegacyLogout() {
+		t.Fatal("could not accept the confirmed remote logout")
+	}
 	if failure == "receipt" {
 		failed := errors.New("temporary receipt failure")
 		service.instanceRepository = &failFirstLegacyLogoutReceipt{InstanceRepository: repo, failure: failed}
