@@ -16,6 +16,7 @@ import (
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
@@ -629,13 +630,23 @@ func TestSharedStartPreservesGlobalProxyFallback(t *testing.T) {
 				}}}
 			// Pause real startup before SQL/SDK work. Inspect the route chosen by
 			// StartInstance, then cancel before releasing it: no network is used.
-			w.deviceStore.mu.Lock()
+			entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(finished)
+				_, _ = w.deviceStore.get(t.Context(), false, func() (*qrauth.DeviceStore, error) {
+					close(entered)
+					<-release
+					return nil, context.Canceled
+				})
+			}()
+			<-entered
 			var run *clientRun
 			t.Cleanup(func() {
 				if run != nil {
 					run.cancel()
 				}
-				w.deviceStore.mu.Unlock()
+				close(release)
+				<-finished
 				if run != nil {
 					<-run.stopped
 				}

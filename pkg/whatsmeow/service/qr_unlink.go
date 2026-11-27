@@ -23,7 +23,7 @@ func (w *whatsmeowService) openCredentialStore(ctx context.Context, receipts boo
 	if receipts && dialect == "sqlite" {
 		dsn = qrauth.ReceiptSQLiteStoreDSN(w.exPath)
 	}
-	return w.deviceStore.get(receipts, func() (*qrauth.DeviceStore, error) {
+	return w.deviceStore.get(ctx, receipts, func() (*qrauth.DeviceStore, error) {
 		var logger waLog.Logger
 		if w.config.WaDebug != "" {
 			logger = waLog.Stdout("Database", w.config.WaDebug, true)
@@ -108,12 +108,28 @@ func (w *whatsmeowService) effectiveProxy(proxy ProxyConfig) ProxyConfig {
 	return proxy
 }
 
+func (w *whatsmeowService) openUnlinkDeviceStore(ctx context.Context) (*qrauth.DeviceStore, error) {
+	if err := w.deviceStore.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer w.deviceStore.unlock()
+	container, err := qrauth.OpenDeviceStoreForUnlink(w.config.PostgresAuthDB, w.exPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := container.Upgrade(ctx); err != nil {
+		container.Close()
+		return nil, err
+	}
+	return container, nil
+}
+
 func (w *whatsmeowService) QRUnlinkCredentialFingerprint(ctx context.Context, savedJID string) (string, error) {
 	jid, ok := utils.ParseJID(savedJID)
 	if !ok || jid.Device == 0 {
 		return "", qrauth.ErrPairingProof
 	}
-	container, err := qrauth.OpenDeviceStoreForRevocation(w.config.PostgresAuthDB, w.exPath)
+	container, err := w.openUnlinkDeviceStore(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -141,7 +157,7 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	if err != nil || assigned {
 		return errors.New("companion device assignment not confirmed absent")
 	}
-	container, err := qrauth.OpenDeviceStoreForRevocation(w.config.PostgresAuthDB, w.exPath)
+	container, err := w.openUnlinkDeviceStore(ctx)
 	if err != nil {
 		return err
 	}

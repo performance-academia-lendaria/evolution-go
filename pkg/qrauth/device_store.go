@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -161,6 +162,15 @@ func wrapDeviceStore(raw *sql.DB, driver string, logger waLog.Logger) (*DeviceSt
 // OpenDeviceStoreForRevocation polls the existing schema without initializing
 // the SDK tables or creating a missing SQLite file.
 func OpenDeviceStoreForRevocation(postgresDSN, basePath string) (*DeviceStore, error) {
+	return openExistingDeviceStore(postgresDSN, basePath, 5*time.Second)
+}
+
+// OpenDeviceStoreForUnlink opens the existing store without waiting in SQLite on a file lock.
+func OpenDeviceStoreForUnlink(postgresDSN, basePath string) (*DeviceStore, error) {
+	return openExistingDeviceStore(postgresDSN, basePath, 0)
+}
+
+func openExistingDeviceStore(postgresDSN, basePath string, sqliteBusyTimeout time.Duration) (*DeviceStore, error) {
 	dialect := "postgres"
 	var raw *sql.DB
 	if postgresDSN != "" {
@@ -171,7 +181,7 @@ func OpenDeviceStoreForRevocation(postgresDSN, basePath string) (*DeviceStore, e
 		raw = sql.OpenDB(connector)
 	} else {
 		dialect = "sqlite"
-		dsn, err := SQLiteMigrationDSN(basePath, false)
+		dsn, err := sqliteMigrationDSN(basePath, false, sqliteBusyTimeout)
 		if err != nil {
 			return nil, err
 		}

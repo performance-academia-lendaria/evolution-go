@@ -397,9 +397,10 @@ func TestQRForceRemovalRetiresInstanceWithoutSavedDevice(t *testing.T) {
 	db := newQRPostgresTestDB(t)
 	repo := NewInstanceRepository(db)
 	id, owner, operation := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	jid := id + ":42@s.whatsapp.net"
 	ctx := t.Context()
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner,
-		Jid: id + ":42@s.whatsapp.net"}); err != nil {
+		Jid: jid}); err != nil {
 		t.Fatal(err)
 	}
 	command := QRDelete{InstanceID: id, OperationID: operation, Agent: id, ClientName: owner,
@@ -418,6 +419,13 @@ func TestQRForceRemovalRetiresInstanceWithoutSavedDevice(t *testing.T) {
 	}
 	if job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().Add(time.Second)); err != nil || job != nil {
 		t.Fatalf("a receipt marked for reconciliation could be claimed: %v", err)
+	}
+	replacement := uuid.NewString()
+	if _, err := repo.Create(instance_model.Instance{Id: replacement, Name: replacement, Token: replacement, ClientName: "other-host"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateJid(replacement, jid); err != nil {
+		t.Fatalf("a receipt marked for reconciliation prevented JID reuse: %v", err)
 	}
 }
 

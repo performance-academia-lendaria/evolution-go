@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -146,6 +147,62 @@ func TestQRUnlinkCredentialLookupHonorsDeadlineDuringSQLiteWrite(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("the lookup waited for a SQLite writer after its deadline")
+	}
+}
+
+func TestQRUnlinkCredentialLookupHonorsDeadlineUnderExclusiveSQLiteLock(t *testing.T) {
+	dir, raw, devices := newQRUnlinkFixtureStore(t)
+	jid := types.JID{User: "15551234567", Device: 46, Server: types.DefaultUserServer}
+	device := devices.NewDevice()
+	device.ID = &jid
+	saveHistoryTestDevice(t, device)
+	writer, err := raw.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.ExecContext(t.Context(), "PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+	defer writer.ExecContext(t.Context(), "ROLLBACK")
+	service := whatsmeowService{config: &config.Config{}, exPath: dir}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := service.QRUnlinkCredentialFingerprint(ctx, jid.String())
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err == nil || (!errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "SQLITE_BUSY")) {
+			t.Fatalf("unexpected result from an exclusively locked store: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the lookup waited for an exclusive SQLite lock after its deadline")
+	}
+}
+
+func TestQRUnlinkUpgradesAnExistingLegacyAuthSchema(t *testing.T) {
+	dir, raw, devices := newQRUnlinkFixtureStore(t)
+	ctx := t.Context()
+	jid := types.JID{User: "15551234567", Device: 46, Server: types.DefaultUserServer}
+	device := devices.NewDevice()
+	device.ID = &jid
+	saveHistoryTestDevice(t, device)
+	for _, statement := range []string{
+		"ALTER TABLE whatsmeow_device DROP COLUMN companion_meta_nonce",
+		"ALTER TABLE whatsmeow_chat_settings DROP COLUMN wasa_root_secret_id",
+		"UPDATE whatsmeow_version SET version = 14",
+	} {
+		if _, err := raw.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := whatsmeowService{config: &config.Config{}, exPath: dir}
+	fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, jid.String())
+	if err != nil || fingerprint != qrauth.Fingerprint(device) {
+		t.Fatalf("unlink lookup could not read the credential in the older store: %v", err)
 	}
 }
 

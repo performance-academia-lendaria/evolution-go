@@ -96,7 +96,8 @@ func (i *instanceRepository) withQRDeviceAssignmentContext(ctx context.Context, 
 				return err
 			}
 			var pending bool
-			if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM qr_instance_commands WHERE unlink_jid = ? AND unlink_due_at IS NOT NULL)", jid).
+			if err := tx.Raw(`SELECT EXISTS (SELECT 1 FROM qr_instance_commands
+				WHERE unlink_jid = ? AND unlink_due_at IS NOT NULL AND NOT unlink_reconciliation_required)`, jid).
 				Scan(&pending).Error; err != nil {
 				return err
 			}
