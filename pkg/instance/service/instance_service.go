@@ -44,7 +44,7 @@ type InstanceService interface {
 	Pair(data *PairStruct, instance *instance_model.Instance) (*PairReturnStruct, error)
 	GetAll() ([]*instance_model.Instance, error)
 	Info(instanceId string) (*instance_model.Instance, error)
-	Delete(id string) (instance_model.QRDeleteReceipt, error)
+	Delete(ctx context.Context, id string) (instance_model.QRDeleteReceipt, error)
 	SetProxy(id string, proxyConfig *ProxyConfig) error
 	SetProxyFromStruct(id string, data *SetProxyStruct) error
 	RemoveProxy(id string) error
@@ -620,8 +620,8 @@ func (i instances) hideExpiredQR(instance *instance_model.Instance) {
 	}
 }
 
-func (i instances) Delete(id string) (instance_model.QRDeleteReceipt, error) {
-	instance, err := i.instanceRepository.GetInstanceByID(id)
+func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDeleteReceipt, error) {
+	instance, err := i.instanceRepository.GetInstanceByIDContext(ctx, id)
 	if err != nil {
 		return instance_model.QRDeleteReceipt{}, err
 	}
@@ -632,16 +632,21 @@ func (i instances) Delete(id string) (instance_model.QRDeleteReceipt, error) {
 	if instance.ClientName == "" && i.config != nil {
 		instance.ClientName = i.config.ClientName
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	lookup := func(ctx context.Context, jid string) (instance_model.QRUnlinkCredential, error) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return i.whatsmeowService.QRUnlinkCredential(ctx, jid)
+	}
 	err = i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
-		return i.instanceRepository.Delete(ctx, instance, i.whatsmeowService.QRUnlinkCredential)
+		return i.instanceRepository.Delete(ctx, instance, lookup)
 	})
 	if err != nil {
 		return instance_model.QRDeleteReceipt{}, err
 	}
 	operationID := instance_repository.LegacyQRDeleteOperationID(instance.Id)
-	receipt, err := i.instanceRepository.ReadQRDeleteReceipt(ctx, instance.Id, operationID, instance.ClientName, "")
+	readCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	receipt, err := i.instanceRepository.ReadQRDeleteReceipt(readCtx, instance.Id, operationID, instance.ClientName, "")
 	if err != nil {
 		// Relational removal committed. Let callers check the durable
 		// receipt if its current unlink state could not be read.

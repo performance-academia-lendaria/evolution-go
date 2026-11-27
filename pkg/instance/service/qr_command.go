@@ -88,7 +88,7 @@ func (i instances) CreateQR(ctx context.Context, data *CreateStruct, expectedPro
 }
 
 func (i instances) ReadQRDelete(ctx context.Context, instanceID, operationID string) (instance_model.QRDeleteReceipt, error) {
-	if strings.TrimSpace(i.config.ClientName) == "" {
+	if strings.TrimSpace(i.config.ClientName) == "" && operationID != instance_repository.LegacyQRDeleteOperationID(instanceID) {
 		return instance_model.QRDeleteReceipt{}, ErrQRHostIdentityRequired
 	}
 	return i.instanceRepository.ReadQRDeleteReceipt(ctx, instanceID, operationID, i.config.ClientName, "")

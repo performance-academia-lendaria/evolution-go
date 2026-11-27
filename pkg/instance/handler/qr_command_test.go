@@ -39,7 +39,7 @@ func (s *qrCommandService) ReadQRDelete(context.Context, string, string) (instan
 	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: s.unlinkPending}, nil
 }
 
-func (s *qrCommandService) Delete(id string) (instance_model.QRDeleteReceipt, error) {
+func (s *qrCommandService) Delete(_ context.Context, id string) (instance_model.QRDeleteReceipt, error) {
 	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: s.unlinkPending,
 		OperationID: instance_repository.LegacyQRDeleteOperationID(id)}, nil
 }
@@ -48,7 +48,10 @@ func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {
 	const id = "ab2874ed-0f43-4c9c-bb07-6701bcb66518"
 	service := &qrCommandService{unlinkPending: true}
 	engine := gin.New()
-	engine.DELETE("/instance/delete/:instanceId", NewInstanceHandler(service, &config.Config{}).Delete)
+	handler := NewInstanceHandler(service, &config.Config{})
+	engine.DELETE("/instance/delete/:instanceId", handler.Delete)
+	engine.GET("/instance/qr-delete/:instanceId/:operationId", handler.ReadQRDelete)
+	engine.POST("/instance/qr-delete/:instanceId/:operationId", handler.DeleteQR)
 	call := func() *httptest.ResponseRecorder {
 		response := httptest.NewRecorder()
 		engine.ServeHTTP(response, httptest.NewRequest(http.MethodDelete, "/instance/delete/"+id, nil))
@@ -59,6 +62,16 @@ func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {
 	if response.Code != http.StatusAccepted || response.Header().Get("Location") != location ||
 		!strings.Contains(response.Body.String(), `"unlinkPending":true`) {
 		t.Fatalf("legacy deletion hid its pending unlink: %d %s", response.Code, response.Body)
+	}
+	poll := httptest.NewRecorder()
+	engine.ServeHTTP(poll, httptest.NewRequest(http.MethodGet, response.Header().Get("Location"), nil))
+	if poll.Code != http.StatusAccepted || !strings.Contains(poll.Body.String(), `"unlinkPending":true`) {
+		t.Fatalf("the advertised receipt could not be read: %d %s", poll.Code, poll.Body)
+	}
+	reserved := httptest.NewRecorder()
+	engine.ServeHTTP(reserved, httptest.NewRequest(http.MethodPost, location, strings.NewReader(`{"agent":"fixture","mode":"force"}`)))
+	if reserved.Code != http.StatusBadRequest || service.deleted.Mode != "" {
+		t.Fatalf("the reserved operation accepted a new command: %d %s", reserved.Code, reserved.Body)
 	}
 	service.unlinkPending = false
 	if response := call(); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"message":"success"`) {

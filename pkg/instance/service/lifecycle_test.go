@@ -25,11 +25,65 @@ type lifecycleRepository struct {
 func (*lifecycleRepository) GetInstanceByID(id string) (*instance_model.Instance, error) {
 	return &instance_model.Instance{Id: id}, nil
 }
+func (r *lifecycleRepository) GetInstanceByIDContext(_ context.Context, id string) (*instance_model.Instance, error) {
+	return r.GetInstanceByID(id)
+}
 func (*lifecycleRepository) Delete(context.Context, *instance_model.Instance, instance_repository.QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
 	return instance_repository.QRDeleted, nil, nil
 }
 func (*lifecycleRepository) ReadQRDeleteReceipt(context.Context, string, string, string, string) (instance_model.QRDeleteReceipt, error) {
 	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted}, nil
+}
+
+func TestLegacyDeleteReceiptCanBeReadWithoutAHostName(t *testing.T) {
+	const id = "ab2874ed-0f43-4c9c-bb07-6701bcb66518"
+	svc := instances{instanceRepository: &lifecycleRepository{}, config: &config.Config{}}
+	receipt, err := svc.ReadQRDelete(t.Context(), id, instance_repository.LegacyQRDeleteOperationID(id))
+	if err != nil || receipt.Outcome != instance_repository.QRDeleted {
+		t.Fatalf("legacy receipt was rejected on an unnamed host: %v", err)
+	}
+	if _, err := svc.ReadQRDelete(t.Context(), id, id); !errors.Is(err, ErrQRHostIdentityRequired) {
+		t.Fatalf("an exact QR command could be read on an unnamed host: %v", err)
+	}
+}
+
+type legacyDeleteDeadlineRepository struct {
+	lifecycleRepository
+	deadline time.Time
+}
+
+func (r *legacyDeleteDeadlineRepository) Delete(ctx context.Context, instance *instance_model.Instance, lookup instance_repository.QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
+	r.deadline, _ = ctx.Deadline()
+	_, err := lookup(ctx, instance.Jid)
+	return instance_repository.QRDeleted, nil, err
+}
+
+type legacyDeleteDeadlineRuntime struct {
+	lifecycleService
+	deadline time.Time
+}
+
+func (r *legacyDeleteDeadlineRuntime) QRUnlinkCredential(ctx context.Context, _ string) (instance_model.QRUnlinkCredential, error) {
+	r.deadline, _ = ctx.Deadline()
+	return instance_model.QRUnlinkCredential{}, nil
+}
+
+func TestLegacyDeleteBoundsOnlyTheCredentialLookup(t *testing.T) {
+	repo := &legacyDeleteDeadlineRepository{}
+	runtime := &legacyDeleteDeadlineRuntime{lifecycleService: lifecycleService{clear: func() error { return nil }}}
+	svc := instances{instanceRepository: repo, whatsmeowService: runtime, config: &config.Config{}}
+	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	if _, err := svc.Delete(ctx, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if !repo.deadline.Equal(deadline) {
+		t.Fatalf("bulk delete replaced the request deadline: %v", repo.deadline)
+	}
+	if remaining := time.Until(runtime.deadline); remaining <= 0 || remaining > 5*time.Second {
+		t.Fatalf("credential lookup has the wrong deadline: %v", runtime.deadline)
+	}
 }
 
 type lifecycleService struct {
@@ -77,7 +131,7 @@ func TestDeleteRetiresWorkerBeforeDiscardingItsChannel(t *testing.T) {
 	}}
 	svc := instances{instanceRepository: &lifecycleRepository{}, whatsmeowService: service,
 		killChannel: runtime_registry.NewMap(map[string]chan bool{"test": kill})}
-	if _, err := svc.Delete("test"); err != nil {
+	if _, err := svc.Delete(t.Context(), "test"); err != nil {
 		t.Fatal(err)
 	}
 }

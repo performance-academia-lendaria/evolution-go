@@ -491,7 +491,7 @@ func (i *instanceHandler) Delete(ctx *gin.Context) {
 		return
 	}
 
-	receipt, err := i.instanceService.Delete(instanceId)
+	receipt, err := i.instanceService.Delete(ctx.Request.Context(), instanceId)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
