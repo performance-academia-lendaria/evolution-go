@@ -8176,6 +8176,11 @@ paths:
       consumes:
       - application/json
       description: Logout from instance
+      parameters:
+      - description: Detach an offline pairing after the primary device was rejected
+        in: query
+        name: resetRejectedPairing
+        type: boolean
       produces:
       - application/json
       responses:

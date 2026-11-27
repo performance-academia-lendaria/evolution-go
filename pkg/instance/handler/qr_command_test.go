@@ -20,6 +20,7 @@ type qrCommandService struct {
 	created       string
 	deleted       instance_service.QRDeleteBody
 	unlinkPending bool
+	resetInstance string
 }
 
 func (s *qrCommandService) CreateQR(_ context.Context, data *instance_service.CreateStruct, _ string) error {
@@ -42,6 +43,34 @@ func (s *qrCommandService) ReadQRDelete(context.Context, string, string) (instan
 func (s *qrCommandService) Delete(_ context.Context, id string) (instance_model.QRDeleteReceipt, error) {
 	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: s.unlinkPending,
 		OperationID: instance_repository.LegacyQRDeleteOperationID(id)}, nil
+}
+
+func (s *qrCommandService) ResetRejectedPairing(_ context.Context, id string) error {
+	s.resetInstance = id
+	return nil
+}
+
+func (s *qrCommandService) Logout(instance *instance_model.Instance) (*instance_model.Instance, error) {
+	return instance, nil
+}
+
+func TestLogoutRequiresExplicitOptInToResetRejectedPairing(t *testing.T) {
+	const id = "ab2874ed-0f43-4c9c-bb07-6701bcb66518"
+	service := &qrCommandService{}
+	engine := gin.New()
+	engine.Use(func(ctx *gin.Context) { ctx.Set("instance", &instance_model.Instance{Id: id}) })
+	engine.DELETE("/instance/logout", NewInstanceHandler(service, &config.Config{}).Logout)
+	for _, suffix := range []string{"", "?resetRejectedPairing=false", "?resetRejectedPairing=true"} {
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, httptest.NewRequest(http.MethodDelete, "/instance/logout"+suffix, nil))
+		expectedReset := ""
+		if suffix == "?resetRejectedPairing=true" {
+			expectedReset = id
+		}
+		if response.Code != http.StatusOK || service.resetInstance != expectedReset {
+			t.Fatalf("logout changed its action for %q: %d", suffix, response.Code)
+		}
+	}
 }
 
 func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {

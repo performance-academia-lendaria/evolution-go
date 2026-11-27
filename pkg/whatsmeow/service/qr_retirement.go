@@ -117,6 +117,20 @@ func (w *whatsmeowService) LogoutClient(ctx context.Context, id string, client *
 	return w.withLegacyQRLogout(ctx, id, client, client.Logout)
 }
 
+func (w *whatsmeowService) ResetRejectedPairing(ctx context.Context, id string) error {
+	return w.WithQRInstanceLifecycle(ctx, id, func() error {
+		if w.HasQRWorker(id) {
+			return ErrQRPairingPending
+		}
+		if _, running := w.starts.Load(id); running {
+			if err := w.retireClientForRestart(id); err != nil {
+				return err
+			}
+		}
+		return w.instanceRepository.ResetRejectedPairing(ctx, id, w.config.ClientName, events.ConnectFailureMainDeviceGone.String())
+	})
+}
+
 func (w *whatsmeowService) CancelProvisionalQR(id string, client *whatsmeow.Client) error {
 	unlock := w.lockLifecycle(id)
 	defer unlock()

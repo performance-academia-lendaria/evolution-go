@@ -105,6 +105,45 @@ func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected 
 	return i.withQRPromotedDevice(ctx, expected, false, func(*gorm.DB) error { return read() })
 }
 
+func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceID, owner, reason string) error {
+	return i.withQRInstance(ctx, instanceID, func(tx *gorm.DB) error {
+		var current instance_model.Instance
+		if err := tx.Where("id = ? AND (COALESCE(client_name, '') = '' OR client_name = ?)", instanceID, owner).
+			Take(&current).Error; err != nil {
+			return err
+		}
+		if current.Connected || current.PendingPairingJID != nil || current.PendingPairingCheckpoint != nil {
+			return ErrQRCommandConflict
+		}
+		if current.Jid == "" && !current.HasQRAuthProof() {
+			return nil
+		}
+		if current.Jid == "" || current.DisconnectReason != reason {
+			return ErrQRCommandConflict
+		}
+		if err := lockQRDevice(tx, current.Jid); err != nil {
+			return err
+		}
+		// This operator action detaches the assignment. Only a confirmed
+		// revocation is allowed to erase or acknowledge the old credential.
+		updates := map[string]any{"jid": "", "qrcode": "", "disconnect_reason": ""}
+		target := tx.Table("instances").Where("id = ?", instanceID)
+		if current.HasQRAuthProof() {
+			target = target.Where("qr_lease_owner IS NULL OR qr_lease_expires_at <= statement_timestamp()")
+			updates["qr_auth_store_id"] = nil
+			updates["qr_auth_generation"] = nil
+			updates["qr_credential_fingerprint"] = nil
+			updates["qr_lease_owner"] = nil
+			updates["qr_lease_expires_at"] = nil
+		}
+		result := target.Updates(updates)
+		if result.Error == nil && result.RowsAffected == 0 {
+			return ErrQRCommandConflict
+		}
+		return result.Error
+	})
+}
+
 func (i *instanceRepository) WithQRActiveHistory(ctx context.Context, expected *instance_model.Instance, use func() error) error {
 	return i.withQRPromotedDevice(ctx, expected, true, func(*gorm.DB) error { return use() })
 }

@@ -94,6 +94,7 @@ func eventIDForSubject(subject, eventID string) string {
 type natsPeer struct {
 	endpoint   string
 	serverID   string
+	cluster    string
 	discovered []string
 	tls        *tls.Config
 }
@@ -107,6 +108,7 @@ func connectedNATSPeer(conn *nats.Conn) natsPeer {
 	peer := natsPeer{
 		endpoint:   conn.ConnectedUrl(),
 		serverID:   conn.ConnectedServerId(),
+		cluster:    conn.ConnectedClusterName(),
 		discovered: conn.DiscoveredServers(),
 	}
 	peer.tls = natsTLSConfig(conn)
@@ -181,7 +183,12 @@ func (peer natsPeer) sameRoute(conn *nats.Conn) bool {
 		// The ordinary connection's discovery pool can include servers
 		// from a previous route. This dedicated connection has seen only
 		// its own broker's announcements.
-		if !hasNATSEndpoint(peer.discovered, endpoint) || !hasNATSEndpoint(conn.DiscoveredServers(), peer.endpoint) {
+		discovered := hasNATSEndpoint(peer.discovered, endpoint)
+		sameCluster := peer.cluster != "" && peer.cluster == conn.ConnectedClusterName()
+		// The SDK omits explicitly configured peers from discovery.
+		// Their cluster name is useful only with a fresh advertisement
+		// that includes the active endpoint.
+		if (!discovered && !sameCluster) || !hasNATSEndpoint(conn.DiscoveredServers(), peer.endpoint) {
 			return false
 		}
 	}

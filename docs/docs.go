@@ -1427,6 +1427,14 @@ const docTemplate = `{
                     "Instance"
                 ],
                 "summary": "Logout from instance",
+                "parameters": [
+                    {
+                        "type": "boolean",
+                        "description": "Detach an offline pairing after the primary device was rejected",
+                        "name": "resetRejectedPairing",
+                        "in": "query"
+                    }
+                ],
                 "responses": {
                     "200": {
                         "description": "Instance logged out successfully",

@@ -306,6 +306,7 @@ func (i *instanceHandler) Disconnect(ctx *gin.Context) {
 // @Tags Instance
 // @Accept json
 // @Produce json
+// @Param resetRejectedPairing query boolean false "Detach an offline pairing after the primary device was rejected"
 // @Success 200 {object} gin.H "Instance logged out successfully"
 // @Failure 500 {object} gin.H "Internal server error"
 // @Router /instance/logout [delete]
@@ -316,6 +317,23 @@ func (i *instanceHandler) Logout(ctx *gin.Context) {
 	if !ok {
 		ctx.JSON(http.StatusNotFound, gin.H{"error": "instance not found"})
 		return
+	}
+
+	if value, exists := ctx.GetQuery("resetRejectedPairing"); exists {
+		reset, err := strconv.ParseBool(value)
+		if err != nil {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid resetRejectedPairing option"})
+			return
+		}
+		if reset {
+			err := i.instanceService.ResetRejectedPairing(ctx.Request.Context(), instance.Id)
+			if err != nil {
+				ctx.JSON(instanceErrorStatus(err, http.StatusConflict), gin.H{"error": err.Error()})
+				return
+			}
+			ctx.JSON(http.StatusOK, gin.H{"message": "success"})
+			return
+		}
 	}
 
 	updateInstance, err := i.instanceService.Logout(instance)

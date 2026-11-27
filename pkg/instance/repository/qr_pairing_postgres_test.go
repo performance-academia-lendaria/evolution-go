@@ -17,6 +17,65 @@ func credentialSaved(context.Context, instance_model.QRPairingCheckpoint) (bool,
 	return true, nil
 }
 
+func TestResetRejectedPairingDetachesWithoutConfirmingUnlink(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	if err := db.AutoMigrate(&instance_model.QRInstanceState{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	repo := NewInstanceRepository(db)
+	id, alias, owner := uuid.NewString(), uuid.NewString(), "reset-fixture-"+uuid.NewString()
+	jid, reason := id+":49@s.whatsapp.net", "rejected primary phone"
+	fingerprint := strings.Repeat("a", 64)
+	for _, instanceID := range []string{id, alias} {
+		if _, err := repo.Create(instance_model.Instance{Id: instanceID, Name: instanceID, Token: instanceID,
+			ClientName: owner, Jid: jid, Connected: instanceID == id, DisconnectReason: reason}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	command := QRDelete{InstanceID: alias, OperationID: uuid.NewString(), ClientName: owner, Agent: alias, Fingerprint: fingerprint,
+		Force: true, LookupUnlinkCredential: func(context.Context, string) (instance_model.QRUnlinkCredential, error) {
+			return instance_model.QRUnlinkCredential{Fingerprint: fingerprint}, nil
+		}}
+	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
+		t.Fatalf("could not retain the alias's pending unlink: %v", err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, owner, reason); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("the reset accepted a connected instance: %v", err)
+	}
+	if err := db.Exec(`UPDATE instances SET connected = false, qr_auth_store_id = ?,
+		qr_auth_generation = ?, qr_credential_fingerprint = ?, qr_lease_owner = ?, qr_lease_expires_at = ? WHERE id = ?`,
+		uuid.New(), uuid.New(), fingerprint, uuid.New(), time.Now().Add(time.Minute), id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, owner, reason); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("the reset detached an active lease: %v", err)
+	}
+	if err := db.Exec("UPDATE instances SET qr_lease_owner = NULL WHERE id = ?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, "different-host", reason); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("the reset allowed a foreign host: %v", err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, owner, "ambiguous failure"); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("the reset accepted a different reason: %v", err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, owner, reason); err != nil {
+		t.Fatal(err)
+	}
+	current, err := repo.GetInstanceByID(id)
+	if err != nil || current.Jid != "" || current.HasQRAuthProof() {
+		t.Fatalf("the rejected companion was still assigned: %v", err)
+	}
+	job, err := repo.ClaimQRUnlink(ctx, owner, time.Now())
+	if err != nil || job == nil || job.InstanceID != alias || job.UnlinkCompletedAt != nil {
+		t.Fatalf("the reset acknowledged the unverified device unlink: %v", err)
+	}
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", id+":50@s.whatsapp.net", uuid.NewString()); err != nil {
+		t.Fatalf("a new companion could not reserve pairing: %v", err)
+	}
+}
+
 func TestQRAdvisoryTransactionsReadAfterAcquiringTheLock(t *testing.T) {
 	db := newQRPostgresTestDB(t)
 	if err := db.Connection(func(conn *gorm.DB) error {

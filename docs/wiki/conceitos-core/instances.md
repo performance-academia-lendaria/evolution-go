@@ -311,7 +311,7 @@ Resposta:
 
 ### 7. Logout
 
-**Endpoint**: `POST /instance/logout`
+**Endpoint**: `DELETE /instance/logout`
 
 **Diferença de Disconnect**:
 - **Disconnect**: Desliga mas mantém sessão
@@ -327,6 +327,13 @@ Resposta:
 - Trocar de número
 - Limpar conexão completamente
 - Resetar instância
+
+Se o WhatsApp rejeitar o celular principal com código 403, use
+`DELETE /instance/logout?resetRejectedPairing=true` para autorizar um novo
+pareamento. A instância precisa estar desconectada e sem pareamento em andamento.
+Essa operação remove a associação local com a credencial anterior e preserva
+a credencial no armazenamento de autenticação. Depois, solicite um novo QR em
+`GET /instance/qr`.
 
 ### 8. Deletar
 
@@ -703,7 +710,7 @@ POST /instance/reconnect
 **Solução**:
 ```bash
 # 1. Logout completo
-POST /instance/logout
+DELETE /instance/logout
 
 # 2. Conectar de novo
 POST /instance/connect

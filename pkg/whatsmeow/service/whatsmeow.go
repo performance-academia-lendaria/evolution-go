@@ -71,6 +71,7 @@ type WhatsmeowService interface {
 	ClearInstanceCache(instanceId string, token string) error
 	RemoveQRInstance(context.Context, string, bool, func(func() bool) (string, *instance_model.Instance, error)) error
 	QRUnlinkCredential(context.Context, string) (instance_model.QRUnlinkCredential, error)
+	ResetRejectedPairing(context.Context, string) error
 	CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte)
 	SendToGlobalQueues(event string, jsonData []byte, userId string)
 	ForceUpdateJid(instanceId string, number string) error

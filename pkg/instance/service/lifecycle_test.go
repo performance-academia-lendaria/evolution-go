@@ -47,6 +47,37 @@ func TestLegacyDeleteReceiptCanBeReadWithoutAHostName(t *testing.T) {
 	}
 }
 
+type retiredLegacyDeleteRepository struct {
+	lifecycleRepository
+	instanceID string
+	owner      string
+}
+
+func (*retiredLegacyDeleteRepository) GetInstanceByIDContext(context.Context, string) (*instance_model.Instance, error) {
+	return nil, gorm.ErrRecordNotFound
+}
+
+func (r *retiredLegacyDeleteRepository) ReadQRDeleteReceipt(_ context.Context, id, operationID, owner, _ string) (instance_model.QRDeleteReceipt, error) {
+	if id != r.instanceID || operationID != instance_repository.LegacyQRDeleteOperationID(id) || owner != r.owner {
+		return instance_model.QRDeleteReceipt{}, gorm.ErrRecordNotFound
+	}
+	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: true}, nil
+}
+
+func TestLegacyDeleteReplaysItsReceiptAfterTheInstanceIsGone(t *testing.T) {
+	const id = "ab2874ed-0f43-4c9c-bb07-6701bcb66518"
+	repo := &retiredLegacyDeleteRepository{instanceID: id, owner: "fixture-host"}
+	service := instances{instanceRepository: repo, config: &config.Config{ClientName: repo.owner}}
+	receipt, err := service.Delete(t.Context(), "{"+id+"}")
+	if err != nil || !receipt.UnlinkPending || receipt.OperationID != instance_repository.LegacyQRDeleteOperationID(id) {
+		t.Fatalf("the repeated delete lost its receipt: %v", err)
+	}
+	service.config = &config.Config{ClientName: "different-host"}
+	if _, err := service.Delete(t.Context(), id); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("a host read a foreign deletion receipt: %v", err)
+	}
+}
+
 type legacyDeleteDeadlineRepository struct {
 	lifecycleRepository
 	deadline time.Time

@@ -39,6 +39,7 @@ type InstanceService interface {
 	Reconnect(instance *instance_model.Instance) error
 	Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error)
 	Logout(instance *instance_model.Instance) (*instance_model.Instance, error)
+	ResetRejectedPairing(context.Context, string) error
 	Status(instance *instance_model.Instance) (*StatusStruct, error)
 	GetQr(instance *instance_model.Instance) (*QrcodeStruct, error)
 	Pair(data *PairStruct, instance *instance_model.Instance) (*PairReturnStruct, error)
@@ -414,6 +415,12 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 	return instance, fmt.Errorf("ignoring logout as it was not connected")
 }
 
+func (i instances) ResetRejectedPairing(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return i.whatsmeowService.ResetRejectedPairing(ctx, id)
+}
+
 func (i instances) Status(instance *instance_model.Instance) (*StatusStruct, error) {
 	client := i.clientPointer.Get(instance.Id)
 
@@ -622,6 +629,11 @@ func (i instances) hideExpiredQR(instance *instance_model.Instance) {
 
 func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDeleteReceipt, error) {
 	instance, err := i.instanceRepository.GetInstanceByIDContext(ctx, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if instanceID, parseErr := uuid.Parse(id); parseErr == nil {
+			return i.readLegacyDeleteReceipt(ctx, instanceID.String(), i.config.ClientName)
+		}
+	}
 	if err != nil {
 		return instance_model.QRDeleteReceipt{}, err
 	}
@@ -643,14 +655,23 @@ func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDele
 	if err != nil {
 		return instance_model.QRDeleteReceipt{}, err
 	}
-	operationID := instance_repository.LegacyQRDeleteOperationID(instance.Id)
-	readCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	receipt, err := i.instanceRepository.ReadQRDeleteReceipt(readCtx, instance.Id, operationID, instance.ClientName, "")
+	receipt, err := i.readLegacyDeleteReceipt(ctx, instance.Id, instance.ClientName)
 	if err != nil {
 		// Relational removal committed. Let callers check the durable
 		// receipt if its current unlink state could not be read.
-		receipt = instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: true}
+		receipt = instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: true,
+			OperationID: instance_repository.LegacyQRDeleteOperationID(instance.Id)}
+	}
+	return receipt, nil
+}
+
+func (i instances) readLegacyDeleteReceipt(ctx context.Context, instanceID, owner string) (instance_model.QRDeleteReceipt, error) {
+	operationID := instance_repository.LegacyQRDeleteOperationID(instanceID)
+	readCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	receipt, err := i.instanceRepository.ReadQRDeleteReceipt(readCtx, instanceID, operationID, owner, "")
+	if err != nil {
+		return instance_model.QRDeleteReceipt{}, err
 	}
 	receipt.OperationID = operationID
 	return receipt, nil

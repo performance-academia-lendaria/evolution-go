@@ -121,8 +121,16 @@ func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := connectLegacyPeerFixture(t, peer, configured.Addr().String())
+	serveLegacyPeerFixture(peer, configured.Addr().String())
+	urls := "nats://" + peer.Addr().String() + ",nats://" + configured.Addr().String()
+	legacy, err := nats.Connect(urls, nats.DontRandomize())
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer legacy.Close()
+	if hasNATSEndpoint(legacy.DiscoveredServers(), "nats://"+configured.Addr().String()) {
+		t.Fatal("the fallback must be known through configuration only")
+	}
 	go func() {
 		stalled, err := peer.Accept()
 		if err != nil {
@@ -133,7 +141,7 @@ func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
 		_ = stalled.SetDeadline(time.Now().Add(4 * time.Second))
 		_, _ = io.Copy(io.Discard, stalled)
 	}()
-	checkLogoutCorePublish(t, configured, &natsProducer{url: "nats://" + configured.Addr().String(), conn: legacy}, "fixture", peer.Addr().String())
+	checkLogoutCorePublish(t, configured, &natsProducer{url: urls, conn: legacy}, "fixture", peer.Addr().String())
 }
 
 func TestLogoutContinuesCheckingConfiguredBrokers(t *testing.T) {
@@ -616,6 +624,15 @@ func (listener slowNATSHandshakeListener) Accept() (net.Conn, error) {
 
 func connectLegacyPeerFixture(t *testing.T, peer net.Listener, advertised ...string) *nats.Conn {
 	t.Helper()
+	serveLegacyPeerFixture(peer, advertised...)
+	legacy, err := nats.Connect("nats://" + peer.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return legacy
+}
+
+func serveLegacyPeerFixture(peer net.Listener, advertised ...string) {
 	go func() {
 		legacy, err := peer.Accept()
 		if err != nil {
@@ -635,11 +652,6 @@ func connectLegacyPeerFixture(t *testing.T, peer net.Listener, advertised ...str
 			}
 		}
 	}()
-	legacy, err := nats.Connect("nats://" + peer.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return legacy
 }
 
 func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsProducer, serverInfo ...string) {
