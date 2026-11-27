@@ -153,8 +153,8 @@ func TestQRPairingRecoversExactDeviceFromReopenedAuthStore(t *testing.T) {
 	device.Container = confirmedLogoutStore{
 		DeviceContainer: device.Container,
 		putDevice:       w.guardFirstQRDeviceSave(run, instance.Id, cfg.ClientName, devices, device.Container.PutDevice),
-		beforeDelete: func(_ context.Context, device *store.Device) (func(context.Context), error) {
-			return w.recordClientLogout(run, instance.Id, device.GetJID().String(), "")
+		beforeDelete: func(ctx context.Context, device *store.Device) (func(context.Context), error) {
+			return w.recordClientLogout(ctx, run, instance.Id, device.GetJID().String(), "")
 		},
 	}
 	device.ID = &jid
@@ -245,6 +245,17 @@ func TestQRPairingReleasesAReservedAttemptWithoutTouchingTheAuthStore(t *testing
 	}
 	if recovered, _, err := loadQRPairingDevice(ctx, repo, &instance, instance.ClientName, nil); recovered != nil || err != nil || repo.reserved != nil {
 		t.Fatalf("an unstarted reservation did not release without an auth-store lookup: %v", err)
+	}
+}
+
+func TestRejectedPairingWithoutReservationRetiresDisconnectedClient(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run := &clientRun{ctx: ctx, cancel: cancel}
+	client := MyClient{run: run}
+	client.handleQRPairingError(&events.PairError{Error: whatsmeow.ErrPairRejectedLocally})
+	if ctx.Err() == nil {
+		t.Fatal("the rejected pairing left the disconnected client registered")
 	}
 }
 

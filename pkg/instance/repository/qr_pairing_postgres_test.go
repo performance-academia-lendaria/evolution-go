@@ -160,7 +160,9 @@ func TestPendingQRPairingSurvivesRestartAndProtectsRemoval(t *testing.T) {
 	if err := restarted.UpdatePairing(ctx, id, jid, attempt, nil); err != nil {
 		t.Fatal(err)
 	}
-	command.LookupUnlinkCredential = func(context.Context, string) (string, error) { return strings.Repeat("c", 64), nil }
+	command.LookupUnlinkCredential = func(context.Context, string) (instance_model.QRUnlinkCredential, error) {
+		return instance_model.QRUnlinkCredential{Fingerprint: strings.Repeat("c", 64)}, nil
+	}
 	if outcome, _, err := restarted.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
 		t.Fatalf("explicit removal did not enqueue a device unlink: %s, %v", outcome, err)
 	}
@@ -208,7 +210,7 @@ func TestQRPairingConfirmationIsAtomicAndCanBeRetriedAfterRestart(t *testing.T) 
 	if err != nil || saved.Jid != jid || !saved.Connected || saved.PendingPairingJID != nil || saved.PendingPairingCheckpoint != nil {
 		t.Fatalf("confirmed device was not promoted atomically: %v", err)
 	}
-	if _, err := restarted.UpdateLoggedOut(id, jid, "confirmed logout", "", ""); err != nil {
+	if _, err := restarted.UpdateLoggedOut(id, jid, "confirmed logout", "", instance_model.QRUnlinkCredential{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := restarted.UpdatePairing(ctx, id, jid, attempt, nil); !errors.Is(err, gorm.ErrRecordNotFound) {

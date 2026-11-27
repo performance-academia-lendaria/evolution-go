@@ -42,7 +42,7 @@ type InstanceRepository interface {
 	ClaimQRUnlink(context.Context, string, time.Time) (*instance_model.QRCommand, error)
 	AcknowledgeQRUnlink(context.Context, *instance_model.QRCommand) error
 	CompleteQRUnlink(context.Context, *instance_model.QRCommand) error
-	CompleteQRLogoutCleanup(ctx context.Context, owner, jid, credentialFingerprint string) error
+	CompleteQRLogoutCleanup(ctx context.Context, owner, jid string, credential instance_model.QRUnlinkCredential) error
 	IsQRDeviceAssigned(context.Context, string) (bool, error)
 	CreateQR(context.Context, instance_model.Instance, string, bool, ...QRProxyPin) error
 	DeleteQR(context.Context, QRDelete, func() bool) (string, *instance_model.Instance, error)
@@ -56,7 +56,7 @@ type InstanceRepository interface {
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
-	UpdateLoggedOut(id, jid, reason, credentialFingerprint, executingHost string) (string, error)
+	UpdateLoggedOut(id, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) (string, error)
 	UpdateConnectionSettings(context.Context, *instance_model.Instance, bool) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
@@ -205,7 +205,7 @@ func (i *instanceRepository) UpdateDisconnected(id string, clearEvents bool) err
 	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
 }
 
-func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerprint, executingHost string) (string, error) {
+func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var owner string
@@ -233,7 +233,7 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerpr
 			if owner == "" {
 				owner = executingHost
 			}
-			if err := retainQRLogoutCleanup(tx, id, owner, jid, credentialFingerprint); err != nil {
+			if err := retainQRLogoutCleanup(tx, id, owner, jid, credential); err != nil {
 				return err
 			}
 		}

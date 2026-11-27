@@ -147,9 +147,7 @@ func (p *natsProducer) logoutPeer() natsPeer {
 			active, _ := parseNATSEndpoint(peer.endpoint)
 			seeds := natsFallback(p.url, natsPeer{}, nil)
 			if active != nil && net.ParseIP(active.Hostname()) != nil && len(seeds) == 1 &&
-				slices.ContainsFunc(peer.discovered, func(endpoint string) bool {
-					return sameNATSDialTarget(endpoint, peer.endpoint)
-				}) {
+				hasNATSEndpoint(peer.discovered, peer.endpoint) {
 				seed, err := parseNATSEndpoint(seeds[0].url)
 				if err == nil && net.ParseIP(seed.Hostname()) == nil {
 					peer.tls = peer.tls.Clone()
@@ -179,15 +177,24 @@ func (peer natsPeer) sameRoute(conn *nats.Conn) bool {
 	// reaching the original subscribers. Check the broker and credentials.
 	endpoint := conn.ConnectedUrl()
 	sameServer := peer.serverID != "" && peer.serverID == conn.ConnectedServerId()
-	if !sameServer && !slices.ContainsFunc(peer.discovered, func(advertised string) bool {
-		return sameNATSDialTarget(advertised, endpoint)
-	}) {
-		return false
+	if !sameServer {
+		// The ordinary connection's discovery pool can include servers
+		// from a previous route. This dedicated connection has seen only
+		// its own broker's announcements.
+		if !hasNATSEndpoint(peer.discovered, endpoint) || !hasNATSEndpoint(conn.DiscoveredServers(), peer.endpoint) {
+			return false
+		}
 	}
 	if !sameNATSCredentials(peer.endpoint, endpoint) {
 		return false
 	}
 	return peer.tls == nil || natsConnectionUsesTLS(conn)
+}
+
+func hasNATSEndpoint(endpoints []string, target string) bool {
+	return slices.ContainsFunc(endpoints, func(endpoint string) bool {
+		return sameNATSDialTarget(endpoint, target)
+	})
 }
 
 func natsConnectionUsesTLS(conn *nats.Conn) bool {

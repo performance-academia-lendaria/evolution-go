@@ -13,10 +13,16 @@ type QRCommand struct {
 	CreatedAt                    time.Time  `gorm:"not null"`
 	UnlinkJID                    *string    `gorm:"column:unlink_jid;type:text"`
 	UnlinkCredentialFingerprint  *string    `gorm:"type:text"`
+	UnlinkAuthStore              *string    `gorm:"type:text"`
 	UnlinkReconciliationRequired bool       `gorm:"not null;default:false"`
 	UnlinkProxy                  *string    `gorm:"type:text"`
 	UnlinkDueAt                  *time.Time `gorm:"index:idx_qr_unlink_pending,priority:2"`
 	UnlinkCompletedAt            *time.Time // WhatsApp acknowledged; local cleanup can still be due.
+}
+
+type QRUnlinkCredential struct {
+	Fingerprint string
+	AuthStore   string
 }
 
 // QRDeleteReceipt separates the relational delete from device unlink.

@@ -450,6 +450,16 @@ Recibos novos que aguardam reconciliação ficam marcados com
 `unlink_reconciliation_required`. Eles aparecem como pendentes e o worker só
 trata tarefas com prova da credencial.
 
+Em um banco de autenticação PostgreSQL com identidade verificada, recibos novos
+podem compartilhar a confirmação de desvinculação entre hosts que usam esse
+mesmo banco e geração. Recibos sem essa identidade continuam restritos ao host
+que os criou.
+
+Se a senha de um proxy obrigatório mudar durante uma desvinculação pendente,
+configure `PROXY_PASSWORD` no host para o mesmo protocolo, endereço, porta e
+`PROXY_USERNAME` que o recibo registrou. Se a conexão com a senha gravada falhar,
+o worker tenta a senha atual pelo mesmo proxy.
+
 1. Prepare a autenticação PostgreSQL com `-migrate-qr-auth-schema`. Para SQLite, pare os processos que usam o arquivo antes de rodar o mesmo comando com `-qr-store-offline`.
 2. Pare os processos que servem o banco de instâncias antes de rodar `-migrate-qr-instance-schema -qr-store-offline`.
 3. Execute o candidato com `-check-qr-cutover` usando o `CLIENT_NAME`, os bancos e o arquivo de autenticação do serviço. O comando confere o contrato na configuração existente e encerra. Em caso de falha, corrija a causa antes de iniciar o candidato.

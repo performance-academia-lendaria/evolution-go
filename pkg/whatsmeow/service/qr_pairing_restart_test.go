@@ -17,9 +17,11 @@ import (
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	runtime_registry "github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -188,13 +190,13 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 	}
 	cfg := &config.Config{ClientName: owner, LogDirectory: t.TempDir()}
 	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo}
-	run := &clientRun{}
+	run := &clientRun{ctx: ctx}
 	savedJID := jid.String()
 	run.pairedJID.Store(&savedJID)
 	guard := confirmedLogoutStore{
 		DeviceContainer: devices,
-		beforeDelete: func(_ context.Context, device *store.Device) (func(context.Context), error) {
-			return service.recordClientLogout(run, id, device.GetJID().String(), qrauth.Fingerprint(device))
+		beforeDelete: func(ctx context.Context, device *store.Device) (func(context.Context), error) {
+			return service.recordClientLogout(ctx, run, id, device.GetJID().String(), qrauth.Fingerprint(device))
 		},
 	}
 	var cleanupErr error
@@ -203,6 +205,10 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 		guard.deleteDevice = func(context.Context, *store.Device) error { return cleanupErr }
 	}
 	original.Container = guard
+	if err := original.Delete(ctx); err == nil || original.Deleted {
+		t.Fatal("an unclassified SDK deletion erased an assigned credential")
+	}
+	ctx = context.WithValue(ctx, legacyLogoutCleanupKey{}, true)
 	if cleanupErr != nil {
 		if err := original.Delete(ctx); !errors.Is(err, cleanupErr) {
 			t.Fatalf("expected the inline cleanup to fail: %v", err)
@@ -213,8 +219,13 @@ func checkLegacyLogoutCleanupBeforeRePairing(t *testing.T, repo instance_reposit
 		}
 		return
 	}
-	if err := original.Delete(ctx); err != nil {
+	client := whatsmeow.NewClient(original, nil)
+	service.clientPointer = runtime_registry.NewMap(map[string]*whatsmeow.Client{id: client})
+	if err := service.applyConfirmedLegacyLogout(run, id, client); err != nil {
 		t.Fatal(err)
+	}
+	if saved, err := devices.GetDevice(ctx, jid); saved != nil || err != nil {
+		t.Fatalf("the confirmed remote logout left its credential saved: %v", err)
 	}
 	if err := repo.ReserveQRPairing(ctx, nextID, owner, "", savedJID, uuid.NewString()); err != nil {
 		t.Fatalf("the finished legacy cleanup blocked a new pairing: %v", err)

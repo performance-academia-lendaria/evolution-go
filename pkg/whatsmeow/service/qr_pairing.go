@@ -208,8 +208,19 @@ func (w *whatsmeowService) guardFirstQRDeviceSave(run *clientRun, id, owner stri
 }
 
 func (mycli *MyClient) handleQRPairingError(event *events.PairError) {
+	if errors.Is(event.Error, whatsmeow.ErrPairRejectedLocally) {
+		if run := mycli.run; run != nil {
+			run.pairingGate.Lock()
+			defer run.pairingGate.Unlock()
+			if run.pendingPairing.Load() == nil && run.pairedJID.Load() == nil && !run.pairingCommit.Load() {
+				// The SDK disconnected without posting a Disconnected event.
+				run.cancel()
+			}
+		}
+		return
+	}
 	pending := mycli.pendingQRPairing()
-	if pending == nil || pending.jid != event.ID.String() || errors.Is(event.Error, whatsmeow.ErrPairRejectedLocally) {
+	if pending == nil || pending.jid != event.ID.String() {
 		return
 	}
 	mycli.run.pairingCommit.Store(false)

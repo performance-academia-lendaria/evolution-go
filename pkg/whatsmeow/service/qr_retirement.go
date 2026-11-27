@@ -380,11 +380,35 @@ func (run *clientRun) stopPairingWrites() {
 	run.pairingWrite.Unlock()
 }
 
-func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid, credentialFingerprint string) (func(context.Context), error) {
+var errLegacyLogoutUnconfirmed = errors.New("WhatsApp did not confirm companion revocation")
+
+func (w *whatsmeowService) applyConfirmedLegacyLogout(run *clientRun, id string, client *whatsmeow.Client) error {
+	if run == nil || run.receiptSession != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), 2*time.Second)
+	defer cancel()
+	return w.WithQRInstanceLifecycle(ctx, id, func() error {
+		if w.clientPointer.Get(id) != client || !run.remoteLogout.CompareAndSwap(false, true) {
+			return nil
+		}
+		if container, ok := client.Store.Container.(confirmedLogoutStore); ok {
+			return container.DeleteDevice(context.WithValue(ctx, legacyLogoutCleanupKey{}, true), client.Store)
+		}
+		return nil
+	})
+}
+
+func (w *whatsmeowService) recordClientLogout(ctx context.Context, run *clientRun, id, jid, credentialFingerprint string) (func(context.Context), error) {
 	run.pairingWrite.Lock()
 	defer run.pairingWrite.Unlock()
 	saved := run.pairedJID.Load()
 	established := saved != nil && *saved == jid
+	confirmed := ctx.Value(legacyLogoutCleanupKey{}) == true
+	if !confirmed && (established || run.remoteLogout.Load()) {
+		// The SDK also requests deletion after ambiguous login failures.
+		return nil, errLegacyLogoutUnconfirmed
+	}
 	pending := run.pendingPairing.Load()
 	// A failed write of the pairing acknowledgement can have reached
 	// WhatsApp. Keep saved credentials until the remote outcome is known.
@@ -394,7 +418,21 @@ func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid, credentia
 	if !established && run.pairingWriteJID != jid {
 		return nil, nil
 	}
-	owner, err := w.instanceRepository.UpdateLoggedOut(id, jid, "", credentialFingerprint, w.config.ClientName)
+	if !confirmed {
+		// A provisional pairing can still use its own local rollback.
+		credentialFingerprint = ""
+	}
+	credential := instance_model.QRUnlinkCredential{Fingerprint: credentialFingerprint}
+	if credential.Fingerprint != "" && run.pairingDevices != nil {
+		lookup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		identity, err := run.pairingDevices.UnlinkStoreIdentity(lookup)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		credential.AuthStore = identity
+	}
+	owner, err := w.instanceRepository.UpdateLoggedOut(id, jid, "", w.config.ClientName, credential)
 	if errors.Is(err, gorm.ErrRecordNotFound) && !established && pending == nil {
 		return nil, nil
 	}
@@ -409,7 +447,7 @@ func (w *whatsmeowService) recordClientLogout(run *clientRun, id, jid, credentia
 		return nil, err
 	}
 	return func(ctx context.Context) {
-		if err := w.instanceRepository.CompleteQRLogoutCleanup(ctx, owner, jid, credentialFingerprint); err != nil {
+		if err := w.instanceRepository.CompleteQRLogoutCleanup(ctx, owner, jid, credential); err != nil {
 			w.loggerWrapper.GetLogger(id).LogWarn("[%s] Could not confirm device unlink", id)
 		}
 	}, nil

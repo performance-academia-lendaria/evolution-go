@@ -635,7 +635,7 @@ func (i instances) Delete(id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
-		return i.instanceRepository.Delete(ctx, instance, i.whatsmeowService.QRUnlinkCredentialFingerprint)
+		return i.instanceRepository.Delete(ctx, instance, i.whatsmeowService.QRUnlinkCredential)
 	})
 }
 

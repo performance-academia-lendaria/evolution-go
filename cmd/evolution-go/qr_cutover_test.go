@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -25,6 +29,66 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestQRStartupHandlesSIGTERMInTheCorrectPhase(t *testing.T) {
+	const fixtureMode = "EVOLUTION_QR_STARTUP_SIGNAL_FIXTURE"
+	const ready = "ready for termination"
+	if mode := os.Getenv(fixtureMode); mode != "" {
+		if mode == "preflight" {
+			err := startupQRCheck(func(ctx context.Context) error {
+				fmt.Println(ready)
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("QR startup missed termination: %v", err)
+			}
+			return
+		}
+		if err := startupQRCheck(func(context.Context) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println(ready)
+		<-time.After(time.Minute)
+		t.Fatal("the dependency startup did not terminate")
+	}
+	for _, phase := range []string{"preflight", "dependencies"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQRStartupHandlesSIGTERMInTheCorrectPhase$")
+			cmd.Env = append(os.Environ(), fixtureMode+"="+phase)
+			cmd.Stderr = os.Stderr
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer cmd.Wait()
+			scan := bufio.NewScanner(stdout)
+			for scan.Scan() && scan.Text() != ready {
+			}
+			if scan.Text() != ready {
+				t.Fatalf("startup did not reach the requested phase: %v", scan.Err())
+			}
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			err = cmd.Wait()
+			if phase == "preflight" {
+				if err != nil {
+					t.Fatalf("the preflight did not exit after cancellation: %v", err)
+				}
+				return
+			}
+			if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); !ok || status.Signal() != syscall.SIGTERM {
+				t.Fatalf("dependency initialization outlived SIGTERM: %v", err)
+			}
+		})
+	}
+}
 
 func newQRCutoverTestDB(t *testing.T) (*gorm.DB, *sql.DB) {
 	t.Helper()

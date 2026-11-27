@@ -52,7 +52,7 @@ type QRDelete struct {
 
 // QRUnlinkCredentialLookup reads the saved credential while its instance and JID are locked.
 // An empty fingerprint without an error means no saved credential was found.
-type QRUnlinkCredentialLookup func(context.Context, string) (string, error)
+type QRUnlinkCredentialLookup func(context.Context, string) (instance_model.QRUnlinkCredential, error)
 
 var qrDBLogger = gorm_logger.New(log.New(os.Stderr, "", log.LstdFlags), gorm_logger.Config{
 	LogLevel: gorm_logger.Error, IgnoreRecordNotFoundError: true, ParameterizedQueries: true,
@@ -269,7 +269,7 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 	var outcome string
 	var removed *instance_model.Instance
 	var unlinkJID string
-	var unlinkCredential string
+	var unlinkCredential instance_model.QRUnlinkCredential
 	var committing bool
 	err := i.withQRInstance(ctx, command.InstanceID, func(tx *gorm.DB) error {
 		receipt, err := qrReceipt(tx, command.InstanceID, "delete", command.OperationID)
@@ -359,10 +359,13 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 		if command.Force && removed != nil && unlinkJID != "" {
 			now := time.Now().UTC()
 			receipt.UnlinkJID = &unlinkJID
-			if unlinkCredential == "" {
+			if unlinkCredential.Fingerprint == "" {
 				receipt.UnlinkReconciliationRequired = true
 			} else {
-				receipt.UnlinkCredentialFingerprint = &unlinkCredential
+				receipt.UnlinkCredentialFingerprint = &unlinkCredential.Fingerprint
+				if unlinkCredential.AuthStore != "" {
+					receipt.UnlinkAuthStore = &unlinkCredential.AuthStore
+				}
 				if removed.Proxy != "" && removed.Proxy != "null" {
 					receipt.UnlinkProxy = &removed.Proxy
 				}

@@ -108,6 +108,22 @@ func (w *whatsmeowService) effectiveProxy(proxy ProxyConfig) ProxyConfig {
 	return proxy
 }
 
+func (w *whatsmeowService) rotatedUnlinkProxy(proxy ProxyConfig) (ProxyConfig, bool) {
+	cfg := w.config
+	// Use new deployment credentials only for the same configured route
+	// and login. A required proxy never falls back to a direct connection.
+	if !proxy.Required || cfg.ProxyHost == "" || cfg.ProxyPort == "" ||
+		!strings.EqualFold(strings.TrimSpace(cfg.ProxyHost), strings.TrimSpace(proxy.Host)) ||
+		strings.TrimSpace(cfg.ProxyPort) != strings.TrimSpace(proxy.Port) ||
+		utils.NormalizeProxyProtocol(cfg.ProxyProtocol, cfg.ProxyPort) != utils.NormalizeProxyProtocol(proxy.Protocol, proxy.Port) ||
+		cfg.ProxyUsername == "" || cfg.ProxyUsername != proxy.Username ||
+		cfg.ProxyPassword == "" || cfg.ProxyPassword == proxy.Password {
+		return ProxyConfig{}, false
+	}
+	proxy.Password = cfg.ProxyPassword
+	return proxy, true
+}
+
 func (w *whatsmeowService) openUnlinkDeviceStore(ctx context.Context) (*qrauth.DeviceStore, error) {
 	if err := w.deviceStore.lock(ctx); err != nil {
 		return nil, err
@@ -116,25 +132,27 @@ func (w *whatsmeowService) openUnlinkDeviceStore(ctx context.Context) (*qrauth.D
 	return qrauth.OpenDeviceStoreForUnlink(ctx, w.config.PostgresAuthDB, w.exPath)
 }
 
-func (w *whatsmeowService) QRUnlinkCredentialFingerprint(ctx context.Context, savedJID string) (string, error) {
+func (w *whatsmeowService) QRUnlinkCredential(ctx context.Context, savedJID string) (instance_model.QRUnlinkCredential, error) {
+	var credential instance_model.QRUnlinkCredential
 	jid, ok := utils.ParseJID(savedJID)
 	if !ok || jid.Device == 0 {
-		return "", qrauth.ErrPairingProof
+		return credential, qrauth.ErrPairingProof
 	}
 	container, err := w.openUnlinkDeviceStore(ctx)
 	if err != nil {
-		return "", err
+		return credential, err
 	}
 	defer container.Close()
 	device, err := container.GetUnlinkDevice(ctx, jid)
 	if err != nil || device == nil {
-		return "", err
+		return credential, err
 	}
-	fingerprint := qrauth.Fingerprint(device)
-	if fingerprint == "" {
-		return "", qrauth.ErrPairingProof
+	credential.Fingerprint = qrauth.Fingerprint(device)
+	if credential.Fingerprint == "" {
+		return credential, qrauth.ErrPairingProof
 	}
-	return fingerprint, nil
+	credential.AuthStore, err = container.UnlinkStoreIdentity(ctx)
+	return credential, err
 }
 
 func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance_model.QRCommand) error {
@@ -156,6 +174,15 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		return err
 	}
 	defer container.Close()
+	if job.UnlinkAuthStore != nil {
+		identity, err := container.UnlinkStoreIdentity(ctx)
+		if err != nil {
+			return err
+		}
+		if identity != *job.UnlinkAuthStore {
+			return qrauth.ErrPairingProof
+		}
+	}
 	loadCredential := func() (*store.Device, error) {
 		device, err := container.GetUnlinkDevice(ctx, jid)
 		if err == nil && qrauth.Fingerprint(device) != *job.UnlinkCredentialFingerprint {
@@ -204,12 +231,15 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		}
 	}
 	proxy = w.effectiveProxy(proxy)
-	if proxy.Host != "" {
+	setProxy := func(proxy ProxyConfig) error {
 		address, err := utils.BuildProxyAddress(proxy.Protocol, proxy.Host, proxy.Port, proxy.Username, proxy.Password)
-		if err == nil {
-			err = client.SetProxyAddress(address)
+		if err != nil {
+			return err
 		}
-		if err != nil && proxy.Required {
+		return client.SetProxyAddress(address)
+	}
+	if proxy.Required || proxy.Host != "" {
+		if err := setProxy(proxy); err != nil && proxy.Required {
 			return err
 		}
 	}
@@ -232,9 +262,16 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	})
 	defer client.Disconnect()
 	err = client.ConnectContext(ctx)
-	if err != nil && !proxy.Required && strings.Contains(err.Error(), "username/password authentication failed") {
-		client.SetProxy(nil)
-		err = client.ConnectContext(ctx)
+	if err != nil && ctx.Err() == nil {
+		if rotated, ok := w.rotatedUnlinkProxy(proxy); ok {
+			if err := setProxy(rotated); err != nil {
+				return err
+			}
+			err = client.ConnectContext(ctx)
+		} else if !proxy.Required && strings.Contains(err.Error(), "username/password authentication failed") {
+			client.SetProxy(nil)
+			err = client.ConnectContext(ctx)
+		}
 	}
 	if err != nil {
 		return err

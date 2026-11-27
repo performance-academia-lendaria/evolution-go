@@ -67,7 +67,8 @@ func TestQueuedUnlinkChecksTheOriginalCredential(t *testing.T) {
 		exPath:             dir,
 	}
 	savedJID := jid.String()
-	fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, savedJID)
+	credential, err := service.QRUnlinkCredential(ctx, savedJID)
+	fingerprint := credential.Fingerprint
 	if err != nil || fingerprint != qrauth.Fingerprint(original) {
 		t.Fatalf("could not identify the original credential: %v", err)
 	}
@@ -114,6 +115,30 @@ func TestQueuedUnlinkChecksTheOriginalCredential(t *testing.T) {
 	}
 }
 
+func TestRequiredUnlinkProxyCanUseARotatedPasswordForTheSameRoute(t *testing.T) {
+	service := whatsmeowService{config: &config.Config{
+		ProxyHost: "fixture.test", ProxyPort: "1080", ProxyProtocol: "socks5",
+		ProxyUsername: "fixture", ProxyPassword: "current",
+	}}
+	captured := ProxyConfig{
+		Required: true, Host: "FIXTURE.test", Port: "1080", Protocol: "socks5",
+		Username: "fixture", Password: "obsolete",
+	}
+	updated, ok := service.rotatedUnlinkProxy(captured)
+	if !ok || !updated.Required || updated.Password != "current" || updated.Host != captured.Host || updated.Username != captured.Username {
+		t.Fatal("the saved proxy route could not reuse the rotated password")
+	}
+	for _, changed := range []ProxyConfig{
+		{Required: true, Host: "another.test", Port: "1080", Protocol: "socks5", Username: "fixture"},
+		{Required: true, Host: "fixture.test", Port: "1080", Protocol: "socks5", Username: "another"},
+		{Required: true, Host: "fixture.test", Port: "1080", Protocol: "http", Username: "fixture"},
+	} {
+		if _, ok := service.rotatedUnlinkProxy(changed); ok {
+			t.Fatal("the updated credentials crossed proxy routes or logins")
+		}
+	}
+}
+
 func TestQRUnlinkCredentialLookupHonorsDeadlineDuringSQLiteWrite(t *testing.T) {
 	dir, raw, devices := newQRUnlinkFixtureStore(t)
 	jid := types.JID{User: "15551234567", Device: 46, Server: types.DefaultUserServer}
@@ -133,7 +158,8 @@ func TestQRUnlinkCredentialLookupHonorsDeadlineDuringSQLiteWrite(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, jid.String())
+		credential, err := service.QRUnlinkCredential(ctx, jid.String())
+		fingerprint := credential.Fingerprint
 		if err == nil && fingerprint != qrauth.Fingerprint(device) {
 			err = errors.New("the lookup did not return the expected credential")
 		}
@@ -190,7 +216,8 @@ func checkQRUnlinkLookupUnderExclusiveSQLiteLock(t *testing.T, releaseAfter time
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, jid.String())
+		credential, err := service.QRUnlinkCredential(ctx, jid.String())
+		fingerprint := credential.Fingerprint
 		if err == nil && fingerprint != qrauth.Fingerprint(device) {
 			err = errors.New("the lookup did not return the expected credential")
 		}
@@ -218,7 +245,7 @@ func TestQRUnlinkRejectsBlankAuthStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := whatsmeowService{config: &config.Config{}, exPath: dir}
-	if _, err := service.QRUnlinkCredentialFingerprint(t.Context(), "15551234567:46@s.whatsapp.net"); err == nil {
+	if _, err := service.QRUnlinkCredential(t.Context(), "15551234567:46@s.whatsapp.net"); err == nil {
 		t.Fatal("a blank authentication store was used as proof of absence")
 	}
 	driver, dsn := qrauth.DeviceStoreConnection("", dir)
@@ -242,7 +269,8 @@ func TestQRUnlinkUpgradesAnExistingLegacyAuthSchema(t *testing.T) {
 	saveHistoryTestDevice(t, device)
 	setUnlinkFixtureAuthVersion14(t, raw)
 	service := whatsmeowService{config: &config.Config{}, exPath: dir}
-	fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, jid.String())
+	credential, err := service.QRUnlinkCredential(ctx, jid.String())
+	fingerprint := credential.Fingerprint
 	if err != nil || fingerprint != qrauth.Fingerprint(device) {
 		t.Fatalf("unlink lookup could not read the credential in the older store: %v", err)
 	}

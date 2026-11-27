@@ -133,7 +133,7 @@ func TestLogoutReservesTimeForTheConfiguredServer(t *testing.T) {
 		_ = stalled.SetDeadline(time.Now().Add(4 * time.Second))
 		_, _ = io.Copy(io.Discard, stalled)
 	}()
-	checkLogoutCorePublish(t, configured, &natsProducer{url: "nats://" + configured.Addr().String(), conn: legacy})
+	checkLogoutCorePublish(t, configured, &natsProducer{url: "nats://" + configured.Addr().String(), conn: legacy}, "fixture", peer.Addr().String())
 }
 
 func TestLogoutContinuesCheckingConfiguredBrokers(t *testing.T) {
@@ -189,11 +189,36 @@ func TestLogoutContinuesCheckingConfiguredBrokers(t *testing.T) {
 	}
 	// Both servers advertise the same cluster name, but only one was
 	// discovered through the active server.
-	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: sameCluster}, producer)
+	checkLogoutCorePublish(t, slowNATSHandshakeListener{Listener: sameCluster}, producer, "fixture", active.Addr().String())
 	select {
 	case <-unwanted:
 		t.Fatal("the unrelated account received the logout")
 	default:
+	}
+}
+
+func TestLogoutRejectsStalePeerDiscoveryAfterFailover(t *testing.T) {
+	oldPeer, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldPeer.Close()
+	serveLogoutCoreFixture(oldPeer, "old-peer", "127.0.0.1:3001")
+	oldURL := "nats://" + oldPeer.Addr().String()
+	active := natsPeer{
+		endpoint: "nats://127.0.0.1:3002", serverID: "new-active",
+		discovered: []string{oldURL},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err = withNATSConnection(ctx, oldURL, nil, func(conn *nats.Conn) error {
+		if active.sameRoute(conn) {
+			t.Error("the stale peer was accepted after changing routes")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -617,10 +642,10 @@ func connectLegacyPeerFixture(t *testing.T, peer net.Listener, advertised ...str
 	return legacy
 }
 
-func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsProducer, serverID ...string) {
+func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsProducer, serverInfo ...string) {
 	t.Helper()
 	defer listener.Close()
-	published := serveLogoutCoreFixture(listener, serverID...)
+	published := serveLogoutCoreFixture(listener, serverInfo...)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	if err := producer.PublishLogout(ctx, "fixture.loggedout", []byte("fixture"), "event"); err != nil {
@@ -636,10 +661,12 @@ func checkLogoutCorePublish(t *testing.T, listener net.Listener, producer *natsP
 	}
 }
 
-func serveLogoutCoreFixture(listener net.Listener, serverID ...string) <-chan bool {
+func serveLogoutCoreFixture(listener net.Listener, serverInfo ...string) <-chan bool {
 	id := "fixture"
-	if len(serverID) != 0 {
-		id = serverID[0]
+	var advertised []string
+	if len(serverInfo) != 0 {
+		id = serverInfo[0]
+		advertised = serverInfo[1:]
 	}
 	published := make(chan bool, 1)
 	go func() {
@@ -649,7 +676,11 @@ func serveLogoutCoreFixture(listener net.Listener, serverID ...string) <-chan bo
 		}
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-		_, _ = io.WriteString(conn, "INFO {\"server_id\":\""+id+"\",\"cluster\":\"fixture-cluster\",\"version\":\"2.1.9\",\"proto\":1,\"headers\":false,\"max_payload\":1048576}\r\n")
+		info, _ := json.Marshal(map[string]any{
+			"server_id": id, "cluster": "fixture-cluster", "version": "2.1.9",
+			"proto": 1, "headers": false, "max_payload": 1048576, "connect_urls": advertised,
+		})
+		_, _ = io.WriteString(conn, "INFO "+string(info)+"\r\n")
 		lines := bufio.NewScanner(conn)
 		for lines.Scan() {
 			command := lines.Text()

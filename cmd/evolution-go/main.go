@@ -607,6 +607,55 @@ func waitForQRAuth(ctx context.Context, initial error, validate func(context.Con
 	return ctx.Err()
 }
 
+// startupQRCheck handles signals while the preflight can run the logout relay.
+// The dependency initialization that follows uses the OS termination behavior.
+func startupQRCheck(check func(context.Context) error) error {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-signals:
+			cancel()
+		case <-finished:
+		}
+	}()
+	err := check(ctx)
+	signal.Stop(signals)
+	close(finished)
+	<-stopped
+	// A signal queued during the handoff still terminates this startup.
+	select {
+	case <-signals:
+		cancel()
+	default:
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func checkQRStartup(ctx context.Context, db *gorm.DB, cfg *config.Config, exPath string) error {
+	qrCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	qrErr := configureQRHost(qrCtx, db, cfg, exPath)
+	cancel()
+	if !errors.Is(qrErr, errQRCutoverAuth) {
+		return qrErr
+	}
+
+	logger.LogWarn("QR authentication is unavailable. Resuming committed logout notices while checking the configured store.")
+	recovery := newEventProducers(cfg, nil, true)
+	validate := func(ctx context.Context) error { return configureQRHost(ctx, db, cfg, exPath) }
+	return waitForQRAuth(ctx, qrErr, validate, func(ctx context.Context, stopClaims <-chan struct{}) {
+		whatsmeow_service.RecoverQRLogoutNotifications(ctx, stopClaims, cfg, instance_repository.NewInstanceRepository(db),
+			recovery.rabbitmq, recovery.webhook, recovery.websocket, recovery.nats, recovery.logger)
+	})
+}
+
 func initAuthDB(config *config.Config, exPath string) (*sql.DB, error) {
 	if config.PostgresAuthDB != "" {
 		return nil, nil
@@ -750,31 +799,11 @@ func main() {
 		log.Fatal(err)
 	}
 
-	processCtx, stopProcess := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stopProcess()
-	qrCtx, cancelQRCheck := context.WithTimeout(processCtx, 5*time.Second)
-	qrErr := configureQRHost(qrCtx, db, cfg, exPath)
-	cancelQRCheck()
-	if qrErr != nil && !errors.Is(qrErr, errQRCutoverAuth) {
-		log.Fatal(qrErr)
-	}
-
-	if qrErr != nil {
-		logger.LogWarn("QR authentication is unavailable. Resuming committed logout notices while checking the configured store.")
-		recovery := newEventProducers(cfg, nil, true)
-		validate := func(ctx context.Context) error { return configureQRHost(ctx, db, cfg, exPath) }
-		if err := waitForQRAuth(processCtx, qrErr, validate, func(ctx context.Context, stopClaims <-chan struct{}) {
-			whatsmeow_service.RecoverQRLogoutNotifications(ctx, stopClaims, cfg, instance_repository.NewInstanceRepository(db),
-				recovery.rabbitmq, recovery.webhook, recovery.websocket, recovery.nats, recovery.logger)
-		}); err != nil {
-			if processCtx.Err() != nil {
-				return
-			}
-			log.Fatal(err)
+	if err := startupQRCheck(func(ctx context.Context) error { return checkQRStartup(ctx, db, cfg, exPath) }); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
 		}
-	}
-	if processCtx.Err() != nil {
-		return
+		log.Fatal(err)
 	}
 
 	var conn *amqp.Connection
@@ -834,6 +863,8 @@ func main() {
 	runtimeCtx := core.InitializeRuntime(tier, version, cfg.GlobalApiKey)
 
 	producers := newEventProducers(cfg, conn, false)
+	processCtx, stopProcess := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopProcess()
 	r := setupRouter(processCtx, db, authDB, sqliteDB, cfg, producers, exPath, runtimeCtx)
 
 	core.StartHeartbeat(processCtx, runtimeCtx, startTime)

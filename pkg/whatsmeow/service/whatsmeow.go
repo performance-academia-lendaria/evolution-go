@@ -70,7 +70,7 @@ type WhatsmeowService interface {
 	LogoutClient(context.Context, string, *whatsmeow.Client) error
 	ClearInstanceCache(instanceId string, token string) error
 	RemoveQRInstance(context.Context, string, bool, func(func() bool) (string, *instance_model.Instance, error)) error
-	QRUnlinkCredentialFingerprint(context.Context, string) (string, error)
+	QRUnlinkCredential(context.Context, string) (instance_model.QRUnlinkCredential, error)
 	CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte)
 	SendToGlobalQueues(event string, jsonData []byte, userId string)
 	ForceUpdateJid(instanceId string, number string) error
@@ -160,6 +160,7 @@ type clientRun struct {
 	connectFinished atomic.Bool
 	pairingCommit   atomic.Bool
 	pairingSaved    atomic.Bool
+	remoteLogout    atomic.Bool
 	pairedJID       atomic.Pointer[string]
 	pendingPairing  atomic.Pointer[pendingQRPairing]
 	pairingRetry    atomic.Bool
@@ -708,8 +709,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		owner := w.config.ClientName
 		containerGuard := confirmedLogoutStore{
 			DeviceContainer: container,
-			beforeDelete: func(_ context.Context, device *store.Device) (func(context.Context), error) {
-				return w.recordClientLogout(run, id, device.GetJID().String(), qrauth.Fingerprint(device))
+			beforeDelete: func(ctx context.Context, device *store.Device) (func(context.Context), error) {
+				return w.recordClientLogout(ctx, run, id, device.GetJID().String(), qrauth.Fingerprint(device))
 			},
 		}
 		if receiptIdentity != nil || recoveredProof != nil {
@@ -2229,6 +2230,11 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		doWebhook = true
 		postMap["event"] = "LoggedOut"
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Logged out for reason %s", mycli.userID, evt.Reason.String())
+		if service, ok := mycli.service.(*whatsmeowService); ok && evt.Reason == events.ConnectFailureLoggedOut {
+			if err := service.applyConfirmedLegacyLogout(mycli.run, mycli.userID, mycli.WAClient); err != nil {
+				mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Could not finish confirmed legacy logout cleanup", mycli.userID)
+			}
+		}
 
 		// Limpar cache de userInfo para esta instância
 		mycli.userInfoCache.Delete(mycli.Instance.Token)

@@ -200,11 +200,11 @@ func TestQRForceRemovalUnlinkSurvivesRestart(t *testing.T) {
 		t.Fatalf("force removal accepted an unverified credential: %v", err)
 	}
 	credential := strings.Repeat("c", 64)
-	command.LookupUnlinkCredential = func(_ context.Context, savedJID string) (string, error) {
+	command.LookupUnlinkCredential = func(_ context.Context, savedJID string) (instance_model.QRUnlinkCredential, error) {
 		if savedJID != jid {
 			t.Fatalf("the removal requested proof for the wrong JID: %s", savedJID)
 		}
-		return credential, nil
+		return instance_model.QRUnlinkCredential{Fingerprint: credential}, nil
 	}
 	if outcome, _, err := first.DeleteQR(ctx, command, func() bool { return true }); err != nil || outcome != QRDeleted {
 		t.Fatalf("force removal failed: %s %v", outcome, err)
@@ -344,10 +344,13 @@ func TestConfirmedUnlinkSurvivesRestartForCompanionAliasesOnSameHost(t *testing.
 	ctx := context.Background()
 	jid := "15551234567:31@s.whatsapp.net"
 	owner := "synthetic-shared-auth-" + uuid.NewString()
+	sharedOwner := "same-auth-store-" + uuid.NewString()
 	otherOwner := "other-auth-store-" + uuid.NewString()
+	sharedStore, foreignStore := uuid.NewString(), uuid.NewString()
 	original, replacement := strings.Repeat("c", 64), strings.Repeat("d", 64)
-	for _, alias := range []struct{ owner, credential string }{
-		{owner, original}, {owner, original}, {owner, replacement}, {otherOwner, original},
+	for _, alias := range []struct{ owner, credential, store string }{
+		{owner, original, sharedStore}, {owner, original, ""}, {owner, replacement, sharedStore},
+		{sharedOwner, original, sharedStore}, {otherOwner, original, foreignStore},
 	} {
 		id := uuid.NewString()
 		if _, err := repo.Create(instance_model.Instance{Id: id, Jid: jid, Name: id, Token: id, ClientName: alias.owner}); err != nil {
@@ -355,7 +358,9 @@ func TestConfirmedUnlinkSurvivesRestartForCompanionAliasesOnSameHost(t *testing.
 		}
 		command := QRDelete{InstanceID: id, OperationID: uuid.NewString(), Agent: id,
 			ClientName: alias.owner, Fingerprint: strings.Repeat("a", 64), Force: true,
-			LookupUnlinkCredential: func(context.Context, string) (string, error) { return alias.credential, nil }}
+			LookupUnlinkCredential: func(context.Context, string) (instance_model.QRUnlinkCredential, error) {
+				return instance_model.QRUnlinkCredential{Fingerprint: alias.credential, AuthStore: alias.store}, nil
+			}}
 		if outcome, _, err := repo.DeleteQR(ctx, command, func() bool { return false }); err != nil || outcome != QRDeleted {
 			t.Fatalf("could not persist the unlink: %q %v", outcome, err)
 		}
@@ -387,6 +392,10 @@ func TestConfirmedUnlinkSurvivesRestartForCompanionAliasesOnSameHost(t *testing.
 		*different.UnlinkCredentialFingerprint != replacement {
 		t.Fatalf("confirmation crossed credentials for the same JID: %+v %v", different, err)
 	}
+	shared, err := restarted.ClaimQRUnlink(ctx, sharedOwner, now)
+	if err != nil || shared == nil || shared.UnlinkCompletedAt == nil {
+		t.Fatalf("confirmation did not reach the other host using the same store: %+v %v", shared, err)
+	}
 	foreign, err := restarted.ClaimQRUnlink(ctx, otherOwner, now)
 	if err != nil || foreign == nil || foreign.UnlinkCompletedAt != nil {
 		t.Fatalf("confirmation crossed authentication stores: %+v %v", foreign, err)
@@ -405,7 +414,9 @@ func TestQRForceRemovalRetiresInstanceWithoutSavedDevice(t *testing.T) {
 	}
 	command := QRDelete{InstanceID: id, OperationID: operation, Agent: id, ClientName: owner,
 		Fingerprint: strings.Repeat("a", 64), Force: true,
-		LookupUnlinkCredential: func(context.Context, string) (string, error) { return "", nil }}
+		LookupUnlinkCredential: func(context.Context, string) (instance_model.QRUnlinkCredential, error) {
+			return instance_model.QRUnlinkCredential{}, nil
+		}}
 	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
 		t.Fatalf("a stale instance could not be retired after a successful credential lookup: %s %v", outcome, err)
 	}
@@ -436,10 +447,10 @@ func TestConfirmedLogoutClearsOnlyTheExpectedPairing(t *testing.T) {
 	if _, err := repo.Create(instance_model.Instance{Id: id, Jid: jid, Qrcode: "test", Name: id, Token: id, ClientName: "fixture"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.UpdateLoggedOut(id, "15551234567:31@s.whatsapp.net", "old logout", "", ""); !errors.Is(err, gorm.ErrRecordNotFound) {
+	if _, err := repo.UpdateLoggedOut(id, "15551234567:31@s.whatsapp.net", "old logout", "", instance_model.QRUnlinkCredential{}); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("stale logout could overwrite another pairing: %v", err)
 	}
-	if _, err := repo.UpdateLoggedOut(id, jid, "confirmed logout", "", ""); err != nil {
+	if _, err := repo.UpdateLoggedOut(id, jid, "confirmed logout", "", instance_model.QRUnlinkCredential{}); err != nil {
 		t.Fatal(err)
 	}
 	cleared, err := repo.GetInstanceByID(id)
@@ -461,11 +472,13 @@ func TestConfirmedLogoutAcknowledgesPendingAliasBeforeRemovingDevice(t *testing.
 	credential := strings.Repeat("c", 64)
 	command := QRDelete{InstanceID: first, OperationID: uuid.NewString(), Agent: first,
 		ClientName: owner, Fingerprint: strings.Repeat("a", 64), Force: true,
-		LookupUnlinkCredential: func(context.Context, string) (string, error) { return credential, nil }}
+		LookupUnlinkCredential: func(context.Context, string) (instance_model.QRUnlinkCredential, error) {
+			return instance_model.QRUnlinkCredential{Fingerprint: credential}, nil
+		}}
 	if outcome, _, err := repo.DeleteQR(ctx, command, func() bool { return false }); err != nil || outcome != QRDeleted {
 		t.Fatalf("could not retire the first alias: %s %v", outcome, err)
 	}
-	if _, err := repo.UpdateLoggedOut(second, jid, "confirmed logout", credential, ""); err != nil {
+	if _, err := repo.UpdateLoggedOut(second, jid, "confirmed logout", "", instance_model.QRUnlinkCredential{Fingerprint: credential}); err != nil {
 		t.Fatal(err)
 	}
 	job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().UTC())
@@ -486,7 +499,7 @@ func TestLegacyLogoutRetainsCredentialCleanupAfterRestart(t *testing.T) {
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, Jid: jid, Connected: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.UpdateLoggedOut(id, jid, "confirmed logout", credential, owner); err != nil {
+	if _, err := repo.UpdateLoggedOut(id, jid, "confirmed logout", owner, instance_model.QRUnlinkCredential{Fingerprint: credential}); err != nil {
 		t.Fatal(err)
 	}
 	restarted := NewInstanceRepository(db)

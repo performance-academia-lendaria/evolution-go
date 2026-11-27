@@ -103,7 +103,7 @@ func (i instances) DeleteQR(ctx context.Context, instanceID, operationID string,
 		InstanceID: instanceID, OperationID: operationID, ClientName: i.config.ClientName,
 		Agent: data.Agent, Fingerprint: hex.EncodeToString(digest[:]),
 		Force: data.Mode == "force", Cancel: data.Mode == "cancel", AbsentOnly: data.Mode == "absent",
-		LookupUnlinkCredential: i.whatsmeowService.QRUnlinkCredentialFingerprint,
+		LookupUnlinkCredential: i.whatsmeowService.QRUnlinkCredential,
 	}
 	// A caller timing out can retry the command while this bounded attempt
 	// finishes. The receipt is authoritative for the database mutation.

@@ -64,6 +64,24 @@ func (s *DeviceStore) Identity(ctx context.Context) (Identity, error) {
 	return identity, err
 }
 
+// UnlinkStoreIdentity scopes confirmation across hosts sharing a verified
+// PostgreSQL store. An older store can still use host-local receipts.
+func (s *DeviceStore) UnlinkStoreIdentity(ctx context.Context) (string, error) {
+	if s.db.Dialect != dbutil.Postgres {
+		return "", nil
+	}
+	var available bool
+	err := s.db.QueryRow(ctx, "SELECT to_regclass('qr_auth_store_identity') IS NOT NULL").Scan(&available)
+	if err != nil || !available {
+		return "", err
+	}
+	identity, err := s.Identity(ctx)
+	if err != nil {
+		return "", err
+	}
+	return identity.StoreID.String() + ":" + identity.Generation.String(), nil
+}
+
 func (s *DeviceStore) CheckPairingReceiptSchema(ctx context.Context) error {
 	var available bool
 	if err := s.db.QueryRow(ctx, "SELECT "+s.pairingReceiptSchemaPredicate()).Scan(&available); err != nil {
