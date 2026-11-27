@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -151,6 +150,12 @@ func TestQRUnlinkCredentialLookupHonorsDeadlineDuringSQLiteWrite(t *testing.T) {
 }
 
 func TestQRUnlinkCredentialLookupHonorsDeadlineUnderExclusiveSQLiteLock(t *testing.T) {
+	t.Run("held past deadline", func(t *testing.T) { checkQRUnlinkLookupUnderExclusiveSQLiteLock(t, 0) })
+	t.Run("released before deadline", func(t *testing.T) { checkQRUnlinkLookupUnderExclusiveSQLiteLock(t, 100*time.Millisecond) })
+}
+
+func checkQRUnlinkLookupUnderExclusiveSQLiteLock(t *testing.T, releaseAfter time.Duration) {
+	t.Helper()
 	dir, raw, devices := newQRUnlinkFixtureStore(t)
 	jid := types.JID{User: "15551234567", Device: 46, Server: types.DefaultUserServer}
 	device := devices.NewDevice()
@@ -164,22 +169,67 @@ func TestQRUnlinkCredentialLookupHonorsDeadlineUnderExclusiveSQLiteLock(t *testi
 	if _, err := writer.ExecContext(t.Context(), "PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE"); err != nil {
 		t.Fatal(err)
 	}
-	defer writer.ExecContext(t.Context(), "ROLLBACK")
+	deadline := 50 * time.Millisecond
+	if releaseAfter == 0 {
+		defer writer.ExecContext(t.Context(), "ROLLBACK")
+	} else {
+		deadline = time.Second
+		released := make(chan error, 1)
+		time.AfterFunc(releaseAfter, func() {
+			_, err := writer.ExecContext(t.Context(), "ROLLBACK")
+			released <- err
+		})
+		defer func() {
+			if err := <-released; err != nil {
+				t.Error(err)
+			}
+		}()
+	}
 	service := whatsmeowService{config: &config.Config{}, exPath: dir}
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		_, err := service.QRUnlinkCredentialFingerprint(ctx, jid.String())
+		fingerprint, err := service.QRUnlinkCredentialFingerprint(ctx, jid.String())
+		if err == nil && fingerprint != qrauth.Fingerprint(device) {
+			err = errors.New("the lookup did not return the expected credential")
+		}
 		result <- err
 	}()
 	select {
 	case err := <-result:
-		if err == nil || (!errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "SQLITE_BUSY")) {
-			t.Fatalf("unexpected result from an exclusively locked store: %v", err)
+		if releaseAfter > 0 && err != nil {
+			t.Fatalf("lookup did not retry a brief SQLite lock: %v", err)
 		}
-	case <-time.After(time.Second):
+		if releaseAfter == 0 && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("lookup did not honor its deadline: %v", err)
+		}
+	case <-time.After(deadline + time.Second):
 		t.Fatal("the lookup waited for an exclusive SQLite lock after its deadline")
+	}
+}
+
+func TestQRUnlinkRejectsBlankAuthStore(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "dbdata"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dbdata", "main.db"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	service := whatsmeowService{config: &config.Config{}, exPath: dir}
+	if _, err := service.QRUnlinkCredentialFingerprint(t.Context(), "15551234567:46@s.whatsapp.net"); err == nil {
+		t.Fatal("a blank authentication store was used as proof of absence")
+	}
+	driver, dsn := qrauth.DeviceStoreConnection("", dir)
+	raw, err := sql.Open(driver, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var initialized bool
+	if err := raw.QueryRowContext(t.Context(), `SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'whatsmeow_device')`).Scan(&initialized); err != nil || initialized {
+		t.Fatalf("the unlink initialized a blank authentication store: %v", err)
 	}
 }
 

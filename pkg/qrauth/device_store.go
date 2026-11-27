@@ -17,8 +17,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	"go.mau.fi/util/dbutil"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/store/sqlstore/upgrades"
+	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
@@ -165,9 +167,35 @@ func OpenDeviceStoreForRevocation(postgresDSN, basePath string) (*DeviceStore, e
 	return openExistingDeviceStore(postgresDSN, basePath, 5*time.Second)
 }
 
-// OpenDeviceStoreForUnlink opens the existing store without waiting in SQLite on a file lock.
-func OpenDeviceStoreForUnlink(postgresDSN, basePath string) (*DeviceStore, error) {
-	return openExistingDeviceStore(postgresDSN, basePath, 0)
+// OpenDeviceStoreForUnlink upgrades an initialized store without an unbounded SQLite busy wait.
+func OpenDeviceStoreForUnlink(ctx context.Context, postgresDSN, basePath string) (*DeviceStore, error) {
+	devices, err := openExistingDeviceStore(postgresDSN, basePath, 0)
+	if err != nil {
+		return nil, err
+	}
+	err = devices.retryAuthWrite(ctx, func() error {
+		// A blank store cannot tell us whether the original credential is absent.
+		if _, err := devices.db.Exec(ctx, "SELECT jid FROM whatsmeow_device WHERE false"); err != nil {
+			return err
+		}
+		return devices.Upgrade(ctx)
+	})
+	if err != nil {
+		devices.Close()
+		return nil, err
+	}
+	return devices, nil
+}
+
+// GetUnlinkDevice reads a saved credential while retrying contention within ctx.
+func (s *DeviceStore) GetUnlinkDevice(ctx context.Context, jid types.JID) (*store.Device, error) {
+	var device *store.Device
+	err := s.retryAuthWrite(ctx, func() error {
+		var err error
+		device, err = s.GetDevice(ctx, jid)
+		return err
+	})
+	return device, err
 }
 
 func openExistingDeviceStore(postgresDSN, basePath string, sqliteBusyTimeout time.Duration) (*DeviceStore, error) {

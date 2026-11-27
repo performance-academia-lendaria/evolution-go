@@ -113,15 +113,7 @@ func (w *whatsmeowService) openUnlinkDeviceStore(ctx context.Context) (*qrauth.D
 		return nil, err
 	}
 	defer w.deviceStore.unlock()
-	container, err := qrauth.OpenDeviceStoreForUnlink(w.config.PostgresAuthDB, w.exPath)
-	if err != nil {
-		return nil, err
-	}
-	if err := container.Upgrade(ctx); err != nil {
-		container.Close()
-		return nil, err
-	}
-	return container, nil
+	return qrauth.OpenDeviceStoreForUnlink(ctx, w.config.PostgresAuthDB, w.exPath)
 }
 
 func (w *whatsmeowService) QRUnlinkCredentialFingerprint(ctx context.Context, savedJID string) (string, error) {
@@ -134,7 +126,7 @@ func (w *whatsmeowService) QRUnlinkCredentialFingerprint(ctx context.Context, sa
 		return "", err
 	}
 	defer container.Close()
-	device, err := container.GetDevice(ctx, jid)
+	device, err := container.GetUnlinkDevice(ctx, jid)
 	if err != nil || device == nil {
 		return "", err
 	}
@@ -163,7 +155,7 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	}
 	defer container.Close()
 	loadCredential := func() (*store.Device, error) {
-		device, err := container.GetDevice(ctx, jid)
+		device, err := container.GetUnlinkDevice(ctx, jid)
 		if err == nil && qrauth.Fingerprint(device) != *job.UnlinkCredentialFingerprint {
 			return nil, nil
 		}
