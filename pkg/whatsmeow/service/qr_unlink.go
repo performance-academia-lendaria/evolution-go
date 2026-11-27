@@ -145,9 +145,11 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	if !ok || jid.Device == 0 {
 		return errors.New("invalid saved companion device")
 	}
-	assigned, err := w.instanceRepository.IsQRDeviceAssigned(ctx, jid.String())
-	if err != nil || assigned {
-		return errors.New("companion device assignment not confirmed absent")
+	if job.UnlinkCompletedAt == nil {
+		assigned, err := w.instanceRepository.IsQRDeviceAssigned(ctx, jid.String())
+		if err != nil || assigned {
+			return errors.New("companion device assignment not confirmed absent")
+		}
 	}
 	container, err := w.openUnlinkDeviceStore(ctx)
 	if err != nil {
@@ -248,7 +250,7 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		return ctx.Err()
 	case <-authenticated:
 	}
-	assigned, err = w.instanceRepository.IsQRDeviceAssigned(ctx, jid.String())
+	assigned, err := w.instanceRepository.IsQRDeviceAssigned(ctx, jid.String())
 	if err != nil || assigned {
 		return errors.New("companion device assignment changed")
 	}
@@ -269,7 +271,7 @@ func (retainedUnlinkStore) DeleteDevice(context.Context, *store.Device) error { 
 
 type confirmedLogoutStore struct {
 	store.DeviceContainer
-	beforeDelete func(context.Context, *store.Device) error
+	beforeDelete func(context.Context, *store.Device) (bool, error)
 	putDevice    func(context.Context, *store.Device) error
 	deleteDevice func(context.Context, *store.Device) error
 }
@@ -290,16 +292,16 @@ func (s confirmedLogoutStore) PutDevice(ctx context.Context, device *store.Devic
 }
 
 func (s confirmedLogoutStore) DeleteDevice(ctx context.Context, device *store.Device) error {
-	if err := s.beforeDelete(ctx, device); err != nil {
+	confirmed, err := s.beforeDelete(ctx, device)
+	if err != nil {
 		return err
 	}
 	deleteDevice := s.deleteDevice
 	if deleteDevice == nil {
 		deleteDevice = s.DeviceContainer.DeleteDevice
 	}
-	if ctx.Value(legacyLogoutCleanupKey{}) == true {
-		// An explicit SDK Logout reaches DeleteDevice only after remote
-		// acknowledgement. Give the local deletion its own budget.
+	if confirmed || ctx.Value(legacyLogoutCleanupKey{}) == true {
+		// A recorded or explicit logout is independent of the socket stopping.
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		return deleteDevice(cleanupCtx, device)

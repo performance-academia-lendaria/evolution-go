@@ -300,6 +300,12 @@ func TestQRUnlinkCommitsCleanupAfterRetryingBlockedSQLiteUpgrade(t *testing.T) {
 }
 
 func TestLegacyLogoutFinishesDeviceCleanupAfterDeadline(t *testing.T) {
+	t.Run("explicit", func(t *testing.T) { checkLegacyLogoutCleanupAfterDeadline(t, false) })
+	t.Run("remote", func(t *testing.T) { checkLegacyLogoutCleanupAfterDeadline(t, true) })
+}
+
+func checkLegacyLogoutCleanupAfterDeadline(t *testing.T, confirmed bool) {
+	t.Helper()
 	container, err := sqlstore.New(t.Context(), "sqlite", "file::memory:?_pragma=foreign_keys(1)", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -317,7 +323,7 @@ func TestLegacyLogoutFinishesDeviceCleanupAfterDeadline(t *testing.T) {
 	}
 	device.Container = confirmedLogoutStore{
 		DeviceContainer: container,
-		beforeDelete:    func(context.Context, *store.Device) error { return nil },
+		beforeDelete:    func(context.Context, *store.Device) (bool, error) { return confirmed, nil },
 	}
 	const id = "logout-fixture"
 	client := &whatsmeow.Client{Store: device}
@@ -327,11 +333,17 @@ func TestLegacyLogoutFinishesDeviceCleanupAfterDeadline(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	if err := service.withLegacyQRLogout(ctx, id, client, func(networkCtx context.Context) error {
+	cleanup := func(networkCtx context.Context) error {
 		// Simulate the deadline expiring after the server acknowledges logout.
 		cancel()
 		return device.Delete(networkCtx)
-	}); err != nil {
+	}
+	if confirmed {
+		err = cleanup(ctx)
+	} else {
+		err = service.withLegacyQRLogout(ctx, id, client, cleanup)
+	}
+	if err != nil {
 		t.Fatalf("acknowledged logout did not finish local cleanup: %v", err)
 	}
 	if device, err := container.GetDevice(t.Context(), jid); device != nil || err != nil {
@@ -357,7 +369,7 @@ func TestLogoutGuardSurvivesTheFirstDeviceSave(t *testing.T) {
 	acknowledgement := unavailable
 	device.Container = confirmedLogoutStore{
 		DeviceContainer: device.Container,
-		beforeDelete:    func(context.Context, *store.Device) error { return acknowledgement },
+		beforeDelete:    func(context.Context, *store.Device) (bool, error) { return false, acknowledgement },
 	}
 	if err := device.Save(ctx); err != nil {
 		t.Fatal(err)

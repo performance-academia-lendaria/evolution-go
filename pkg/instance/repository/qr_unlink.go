@@ -6,6 +6,7 @@ import (
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -55,14 +56,33 @@ func (i *instanceRepository) AcknowledgeQRUnlink(ctx context.Context, job *insta
 		}
 		// The same host can have more than one pending receipt for the
 		// same saved companion. Persist the shared proof before erasing it.
-		return acknowledgeQRDeviceUnlinks(tx, job.ClientName, *job.UnlinkJID, *job.UnlinkCredentialFingerprint)
+		return acknowledgeQRDeviceUnlinks(tx, job.ClientName, *job.UnlinkJID, *job.UnlinkCredentialFingerprint).Error
 	})
 }
 
-func acknowledgeQRDeviceUnlinks(tx *gorm.DB, owner, jid, credentialFingerprint string) error {
+func acknowledgeQRDeviceUnlinks(tx *gorm.DB, owner, jid, credentialFingerprint string) *gorm.DB {
 	return tx.Model(&instance_model.QRCommand{}).
 		Where("client_name = ? AND unlink_jid = ? AND unlink_credential_fingerprint = ? AND unlink_due_at IS NOT NULL", owner, jid, credentialFingerprint).
-		Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)")).Error
+		Update("unlink_completed_at", gorm.Expr("COALESCE(unlink_completed_at, CURRENT_TIMESTAMP)"))
+}
+
+func retainQRLogoutCleanup(tx *gorm.DB, instance *instance_model.Instance, jid, credentialFingerprint string) error {
+	if credentialFingerprint == "" {
+		return nil
+	}
+	acknowledged := acknowledgeQRDeviceUnlinks(tx, instance.ClientName, jid, credentialFingerprint)
+	if acknowledged.Error != nil || acknowledged.RowsAffected != 0 {
+		return acknowledged.Error
+	}
+	now := time.Now().UTC()
+	// The device is already revoked remotely. Keep the instance and queue
+	// only the local deletion, using the same receipt as a confirmed unlink.
+	return tx.Create(&instance_model.QRCommand{
+		InstanceID: instance.Id, OperationID: uuid.NewString(), ClientName: instance.ClientName,
+		Action: "delete", Outcome: QRKept, Fingerprint: credentialFingerprint,
+		UnlinkJID: &jid, UnlinkCredentialFingerprint: &credentialFingerprint,
+		UnlinkDueAt: &now, UnlinkCompletedAt: &now,
+	}).Error
 }
 
 func (i *instanceRepository) CompleteQRUnlink(ctx context.Context, job *instance_model.QRCommand) error {

@@ -227,7 +227,7 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, credentialFingerpr
 			if err := lockQRDevice(tx, jid); err != nil {
 				return err
 			}
-			if err := acknowledgeQRDeviceUnlinks(tx, instance.ClientName, jid, credentialFingerprint); err != nil {
+			if err := retainQRLogoutCleanup(tx, &instance, jid, credentialFingerprint); err != nil {
 				return err
 			}
 		}

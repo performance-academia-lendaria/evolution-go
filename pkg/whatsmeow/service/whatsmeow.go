@@ -709,7 +709,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		owner := w.config.ClientName
 		containerGuard := confirmedLogoutStore{
 			DeviceContainer: container,
-			beforeDelete: func(_ context.Context, device *store.Device) error {
+			beforeDelete: func(_ context.Context, device *store.Device) (bool, error) {
 				return w.recordClientLogout(run, id, device.GetJID().String(), qrauth.Fingerprint(device))
 			},
 		}

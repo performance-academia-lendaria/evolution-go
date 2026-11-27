@@ -476,3 +476,33 @@ func TestConfirmedLogoutAcknowledgesPendingAliasBeforeRemovingDevice(t *testing.
 		t.Fatalf("the same transaction did not clear the assignment: %v %v", assigned, err)
 	}
 }
+
+func TestLegacyLogoutRetainsCredentialCleanupAfterRestart(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	repo := NewInstanceRepository(db)
+	ctx := t.Context()
+	id, owner := uuid.NewString(), uuid.NewString()
+	jid, credential := id+":42@s.whatsapp.net", strings.Repeat("c", 64)
+	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner, Jid: jid, Connected: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateLoggedOut(id, jid, "confirmed logout", credential); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewInstanceRepository(db)
+	instance, err := restarted.GetInstanceByID(id)
+	if err != nil || instance.Connected || instance.Jid != "" {
+		t.Fatalf("logout did not clear the old assignment: %+v, %v", instance, err)
+	}
+	job, err := restarted.ClaimQRUnlink(ctx, owner, time.Now().Add(time.Second))
+	if err != nil || job == nil || job.InstanceID != id || job.Outcome != QRKept || job.UnlinkCompletedAt == nil ||
+		job.UnlinkJID == nil || *job.UnlinkJID != jid || job.UnlinkCredentialFingerprint == nil || *job.UnlinkCredentialFingerprint != credential {
+		t.Fatalf("restart lost the confirmed cleanup for the original credential: %+v, %v", job, err)
+	}
+	if err := restarted.CompleteQRUnlink(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if job, err := restarted.ClaimQRUnlink(ctx, owner, time.Now().Add(2*time.Minute)); err != nil || job != nil {
+		t.Fatalf("the completed cleanup was left pending: %+v, %v", job, err)
+	}
+}
