@@ -451,7 +451,9 @@ func (w *whatsmeowService) recordClientLogout(ctx context.Context, run *clientRu
 	saved := run.pairedJID.Load()
 	established := saved != nil && *saved == jid
 	confirmation, _ := ctx.Value(legacyLogoutCleanupKey{}).(*legacyLogoutConfirmation)
-	if confirmation == nil && (established || run.restoredPairing || run.remoteLogout.Load()) {
+	observed := run.pairSuccessJID.Load()
+	pairSucceeded := observed != nil && *observed == jid
+	if confirmation == nil && (established || pairSucceeded || run.restoredPairing || run.remoteLogout.Load()) {
 		// The SDK also requests deletion after ambiguous login failures.
 		return nil, errLegacyLogoutUnconfirmed
 	}

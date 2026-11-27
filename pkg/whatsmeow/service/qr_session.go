@@ -144,6 +144,7 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 		return true
 	case *events.PairSuccess:
 		if pending := mycli.pendingQRPairing(); pending != nil && pending.jid == evt.ID.String() {
+			run.pairSuccessJID.Store(&pending.jid)
 			run.pairingCommit.Store(false)
 		} else if !mycli.hasConfirmedPairing(evt.ID.String()) {
 			return false

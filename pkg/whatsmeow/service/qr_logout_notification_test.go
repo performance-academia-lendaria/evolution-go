@@ -667,6 +667,29 @@ func TestLogoutReachesLastDestinationAfterEarlierTimeouts(t *testing.T) {
 	t.Run("metadata arrives before last destination", func(t *testing.T) { checkLogoutReachesLastDestination(t, true) })
 }
 
+func TestLogoutHonorsTrueForInstanceBrokerDestinations(t *testing.T) {
+	delivered := map[string]bool{}
+	broker := func(name string) logoutFixtureBroker {
+		return logoutFixtureBroker{publish: func(_ context.Context, subject, _ string) error {
+			if subject != "fixture.loggedout" {
+				t.Fatalf("wrong instance subject %q", subject)
+			}
+			delivered[name] = true
+			return nil
+		}}
+	}
+	w := &whatsmeowService{config: &config.Config{}, rabbitmqProducer: broker("rabbitmq"), natsProducer: broker("nats")}
+	instance := &instance_model.Instance{Id: "fixture", Events: "CONNECTION", RabbitmqEnable: "true", NatsEnable: "true"}
+	for _, destination := range w.logoutDestinations(instance) {
+		if err := destination.send(t.Context(), nil, "logout", func(_ bool, publish func() error) error { return publish() }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !delivered["rabbitmq"] || !delivered["nats"] {
+		t.Fatal("logout skipped a broker enabled with true")
+	}
+}
+
 func checkLogoutReachesLastDestination(t *testing.T, refreshMetadata bool) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
@@ -1155,5 +1156,33 @@ func TestRecoveredPairingRejectsAnUnconfirmedSDKDelete(t *testing.T) {
 	run.pendingPairing.Store(&pendingQRPairing{jid: jid})
 	if complete, err := w.recordClientLogout(t.Context(), run, "fixture", jid, "saved"); complete != nil || !errors.Is(err, errLegacyLogoutUnconfirmed) || repo.calls != 0 {
 		t.Fatalf("an unconfirmed SDK deletion touched the recovered credential: %v", err)
+	}
+}
+
+type unpersistedPairingRepository struct {
+	confirmedLogoutTestRepository
+}
+
+func (*unpersistedPairingRepository) UpdatePairing(context.Context, string, string, string, func(context.Context, instance_model.QRPairingCheckpoint) error) error {
+	return errors.New("temporary pairing database failure")
+}
+
+func TestPairSuccessFencesAnUnconfirmedDeleteBeforeThePairingCommits(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	repo := &unpersistedPairingRepository{}
+	service := &whatsmeowService{instanceRepository: repo, config: cfg}
+	jid := types.JID{User: "15551234567", Device: 42, Server: types.DefaultUserServer}
+	run := &clientRun{ctx: ctx, cancel: cancel}
+	run.pendingPairing.Store(&pendingQRPairing{jid: jid.String()})
+	client := &MyClient{run: run, WAClient: whatsmeow.NewClient(&store.Device{ID: &jid}, nil),
+		instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg)}
+	client.myEventHandler(&events.PairSuccess{ID: jid})
+	if run.pairedJID.Load() != nil {
+		t.Fatal("the fixture unexpectedly committed the pairing")
+	}
+	if complete, err := service.recordClientLogout(ctx, run, "fixture", jid.String(), "saved"); complete != nil || !errors.Is(err, errLegacyLogoutUnconfirmed) || repo.calls != 0 {
+		t.Fatalf("unconfirmed deletion erased an acknowledged pairing: %v", err)
 	}
 }

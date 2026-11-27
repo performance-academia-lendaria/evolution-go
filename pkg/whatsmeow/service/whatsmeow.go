@@ -163,6 +163,7 @@ type clientRun struct {
 	pairingSaved    atomic.Bool
 	remoteLogout    atomic.Bool
 	pairedJID       atomic.Pointer[string]
+	pairSuccessJID  atomic.Pointer[string]
 	pendingPairing  atomic.Pointer[pendingQRPairing]
 	pairingRetry    atomic.Bool
 	connectedRetry  atomic.Bool
@@ -1387,6 +1388,9 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		doWebhook = true
 		postMap["event"] = "PairSuccess"
 		jid := evt.ID.String()
+		if pending := mycli.pendingQRPairing(); pending != nil && pending.jid == jid {
+			mycli.run.pairSuccessJID.Store(&pending.jid)
+		}
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("QR Pair Success for user '%s' with JID '%s'", mycli.userID, jid)
 
 		if confirmedJID == "" && !mycli.confirmQRPairing(jid, rawEvt) {

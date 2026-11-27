@@ -401,10 +401,10 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 	subscriptions := w.eventSubscriptions(instance)
 	if contains(subscriptions, "ALL") || contains(subscriptions, "CONNECTION") {
 		subject := instance.Id + ".loggedout"
-		if instance.RabbitmqEnable == "enabled" {
+		if historyDestinationEnabled(instance.RabbitmqEnable) {
 			publish(w.rabbitmqProducer, "rabbitmq", w.config.AmqpUrl, subject)
 		}
-		if instance.NatsEnable == "enabled" {
+		if historyDestinationEnabled(instance.NatsEnable) {
 			publish(w.natsProducer, "nats", w.config.NatsUrl, subject)
 		}
 		if historyDestinationEnabled(instance.WebSocketEnable) {
