@@ -10,6 +10,7 @@ import (
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/gorm"
 )
 
@@ -25,7 +26,7 @@ func TestResetRejectedPairingDetachesWithoutConfirmingUnlink(t *testing.T) {
 	ctx := t.Context()
 	repo := NewInstanceRepository(db)
 	id, alias, owner := uuid.NewString(), uuid.NewString(), "reset-fixture-"+uuid.NewString()
-	jid, reason := id+":49@s.whatsapp.net", "rejected primary phone"
+	jid, reason := id+":49@s.whatsapp.net", events.ConnectFailureMainDeviceGone.String()
 	fingerprint := strings.Repeat("a", 64)
 	for _, instanceID := range []string{id, alias} {
 		if _, err := repo.Create(instance_model.Instance{Id: instanceID, Name: instanceID, Token: instanceID,
@@ -71,8 +72,29 @@ func TestResetRejectedPairingDetachesWithoutConfirmingUnlink(t *testing.T) {
 	if err != nil || job == nil || job.InstanceID != alias || job.UnlinkCompletedAt != nil {
 		t.Fatalf("the reset acknowledged the unverified device unlink: %v", err)
 	}
-	if err := repo.ReserveQRPairing(ctx, id, owner, "", id+":50@s.whatsapp.net", uuid.NewString()); err != nil {
+	nextJID, attempt := id+":50@s.whatsapp.net", uuid.NewString()
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", nextJID, attempt); err != nil {
 		t.Fatalf("a new companion could not reserve pairing: %v", err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, owner, reason); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("the reset cleared a still-unverified reservation: %v", err)
+	}
+	if err := repo.BeginQRPairingCredential(ctx, id, owner, nextJID, attempt, fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResolveQRPairingReservation(ctx, id, owner, nextJID, attempt, credentialSaved); err != nil {
+		t.Fatal(err)
+	}
+	unknownLogout := events.ConnectFailureUnknownLogout.String()
+	if err := repo.UpdateConnected(id, false, unknownLogout); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResetRejectedPairing(ctx, id, owner, reason, unknownLogout); err != nil {
+		t.Fatalf("the 406 rejection could not detach the recovered assignment: %v", err)
+	}
+	current, err = repo.GetInstanceByID(id)
+	if err != nil || current.PendingPairingJID != nil || current.PendingPairingCheckpoint != nil {
+		t.Fatalf("the 406 rejection left the verified credential assigned: %v", err)
 	}
 }
 

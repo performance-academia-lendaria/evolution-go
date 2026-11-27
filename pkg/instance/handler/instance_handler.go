@@ -306,7 +306,7 @@ func (i *instanceHandler) Disconnect(ctx *gin.Context) {
 // @Tags Instance
 // @Accept json
 // @Produce json
-// @Param resetRejectedPairing query boolean false "Detach an offline pairing after the primary device was rejected"
+// @Param resetRejectedPairing query boolean false "Detach an offline pairing after a 403 or 406 login rejection"
 // @Success 200 {object} gin.H "Instance logged out successfully"
 // @Failure 500 {object} gin.H "Internal server error"
 // @Router /instance/logout [delete]

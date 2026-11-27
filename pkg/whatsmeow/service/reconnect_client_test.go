@@ -305,6 +305,25 @@ func TestCanceledLogoutHandlerDoesNotBlockRetirement(t *testing.T) {
 	<-dispatched
 }
 
+func TestRejectedLogoutStopsWithoutOverwritingTheStoredReason(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	kill := make(chan bool, 1)
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	repo := &disconnectedRecordingRepository{}
+	mycli := &MyClient{
+		ctx: ctx, run: &clientRun{ctx: ctx, cancel: cancel}, killSignal: kill, userID: "test",
+		Instance: &instance_model.Instance{Id: "test"}, instanceRepository: repo, config: cfg,
+		userInfoCache: cache.New(time.Minute, time.Minute), loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		service: &archiveCaptureService{calls: make(chan archiveWebhookCall, 1)},
+	}
+	mycli.myEventHandler(&events.LoggedOut{Reason: events.ConnectFailureMainDeviceGone})
+	if ctx.Err() == nil || len(kill) != 0 || repo.writes.Load() != 1 ||
+		mycli.Instance.DisconnectReason != events.ConnectFailureMainDeviceGone.String() {
+		t.Fatal("the worker did not preserve the recorded primary-device rejection")
+	}
+}
+
 func TestStartInstancePreservesActiveWorkerChannel(t *testing.T) {
 	readyForReconnectTest(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1125,5 +1144,16 @@ func TestFailedFirstPairingRollbackDoesNotRequireInstanceDatabase(t *testing.T) 
 	run.pairingWriteJID = jid
 	if confirmed, err := w.recordClientLogout(t.Context(), run, "fixture", jid, ""); confirmed != nil || !errors.Is(err, dbUnavailable) || repo.calls != 1 {
 		t.Fatalf("ambiguous pairing write did not preserve credentials: %v", err)
+	}
+}
+
+func TestRecoveredPairingRejectsAnUnconfirmedSDKDelete(t *testing.T) {
+	repo := &confirmedLogoutTestRepository{}
+	w := &whatsmeowService{instanceRepository: repo, config: &config.Config{}}
+	const jid = "15551234567:42@s.whatsapp.net"
+	run := &clientRun{restoredPairing: true, pairingWriteJID: jid}
+	run.pendingPairing.Store(&pendingQRPairing{jid: jid})
+	if complete, err := w.recordClientLogout(t.Context(), run, "fixture", jid, "saved"); complete != nil || !errors.Is(err, errLegacyLogoutUnconfirmed) || repo.calls != 0 {
+		t.Fatalf("an unconfirmed SDK deletion touched the recovered credential: %v", err)
 	}
 }

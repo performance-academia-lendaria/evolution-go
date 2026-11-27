@@ -127,7 +127,8 @@ func (w *whatsmeowService) ResetRejectedPairing(ctx context.Context, id string) 
 				return err
 			}
 		}
-		return w.instanceRepository.ResetRejectedPairing(ctx, id, w.config.ClientName, events.ConnectFailureMainDeviceGone.String())
+		return w.instanceRepository.ResetRejectedPairing(ctx, id, w.config.ClientName,
+			events.ConnectFailureMainDeviceGone.String(), events.ConnectFailureUnknownLogout.String())
 	})
 }
 
@@ -450,7 +451,7 @@ func (w *whatsmeowService) recordClientLogout(ctx context.Context, run *clientRu
 	saved := run.pairedJID.Load()
 	established := saved != nil && *saved == jid
 	confirmation, _ := ctx.Value(legacyLogoutCleanupKey{}).(*legacyLogoutConfirmation)
-	if confirmation == nil && (established || run.remoteLogout.Load()) {
+	if confirmation == nil && (established || run.restoredPairing || run.remoteLogout.Load()) {
 		// The SDK also requests deletion after ambiguous login failures.
 		return nil, errLegacyLogoutUnconfirmed
 	}

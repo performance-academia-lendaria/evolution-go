@@ -1430,7 +1430,7 @@ const docTemplate = `{
                 "parameters": [
                     {
                         "type": "boolean",
-                        "description": "Detach an offline pairing after the primary device was rejected",
+                        "description": "Detach an offline pairing after a 403 or 406 login rejection",
                         "name": "resetRejectedPairing",
                         "in": "query"
                     }

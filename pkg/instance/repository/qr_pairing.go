@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -105,30 +106,40 @@ func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected 
 	return i.withQRPromotedDevice(ctx, expected, false, func(*gorm.DB) error { return read() })
 }
 
-func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceID, owner, reason string) error {
+func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceID, owner string, reasons ...string) error {
 	return i.withQRInstance(ctx, instanceID, func(tx *gorm.DB) error {
 		var current instance_model.Instance
 		if err := tx.Where("id = ? AND (COALESCE(client_name, '') = '' OR client_name = ?)", instanceID, owner).
 			Take(&current).Error; err != nil {
 			return err
 		}
-		if current.Connected || current.PendingPairingJID != nil || current.PendingPairingCheckpoint != nil {
+		if current.Connected {
 			return ErrQRCommandConflict
 		}
-		if current.Jid == "" && !current.HasQRAuthProof() {
+		jid := current.Jid
+		if current.PendingPairingJID != nil || current.PendingPairingCheckpoint != nil {
+			checkpoint := current.PendingPairingCheckpoint
+			if current.PendingPairingJID == nil || checkpoint == nil || checkpoint.Phase != instance_model.QRPairingCanConfirm ||
+				checkpoint.RollbackKnown || checkpoint.CredentialFingerprint == "" {
+				return ErrQRCommandConflict
+			}
+			jid = *current.PendingPairingJID
+		}
+		if jid == "" && !current.HasQRAuthProof() {
 			return nil
 		}
-		if current.Jid == "" || current.DisconnectReason != reason {
+		if jid == "" || !slices.Contains(reasons, current.DisconnectReason) {
 			return ErrQRCommandConflict
 		}
-		if err := lockQRDevice(tx, current.Jid); err != nil {
+		if err := lockQRDevice(tx, jid); err != nil {
 			return err
 		}
 		// This operator action detaches the assignment. Only a confirmed
 		// revocation is allowed to erase or acknowledge the old credential.
-		updates := map[string]any{"jid": "", "qrcode": "", "disconnect_reason": ""}
+		updates := map[string]any{"jid": "", "qrcode": "", "disconnect_reason": "",
+			"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil}
 		target := tx.Table("instances").Where("id = ?", instanceID)
-		if current.HasQRAuthProof() {
+		if current.QRAuthStoreID != nil || current.QRAuthGeneration != nil || current.QRCredentialFingerprint != nil {
 			target = target.Where("qr_lease_owner IS NULL OR qr_lease_expires_at <= statement_timestamp()")
 			updates["qr_auth_store_id"] = nil
 			updates["qr_auth_generation"] = nil

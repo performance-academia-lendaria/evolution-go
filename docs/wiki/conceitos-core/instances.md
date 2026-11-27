@@ -328,9 +328,10 @@ Resposta:
 - Limpar conexão completamente
 - Resetar instância
 
-Se o WhatsApp rejeitar o celular principal com código 403, use
+Se o WhatsApp rejeitar a sessão com código 403 ou 406, use
 `DELETE /instance/logout?resetRejectedPairing=true` para autorizar um novo
-pareamento. A instância precisa estar desconectada e sem pareamento em andamento.
+pareamento. A instância precisa estar desconectada. Se houver um pareamento
+pendente, ele precisa ter uma credencial já gravada e verificada.
 Essa operação remove a associação local com a credencial anterior e preserva
 a credencial no armazenamento de autenticação. Depois, solicite um novo QR em
 `GET /instance/qr`.

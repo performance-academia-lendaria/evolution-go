@@ -169,6 +169,7 @@ type clientRun struct {
 	pairingGate     sync.Mutex
 	pairingWrite    sync.Mutex
 	pairingWriteJID string // protected by pairingWrite
+	restoredPairing bool   // set before publishing the runtime
 	pairingDevices  *qrauth.DeviceStore
 	receiptSession  *receiptSession
 	receiptAwaiting atomic.Bool
@@ -614,6 +615,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			run.pendingPairing.Store(pending)
 			// This worker loaded a credential instead of starting a ceremony.
 			run.pairingWriteJID = pending.jid
+			run.restoredPairing = true
 		}
 	} else if cd.Instance.HasQRAuthProof() {
 		deviceStore, err = w.restoreReceiptDevice(clientCtx, container, cd.Instance)
@@ -2256,9 +2258,12 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		// A confirmed receipt revocation saves its cleanup and offline
 		// status together, only for the matching credential.
 		appliedReceiptRevocation := mycli.run != nil && mycli.run.receiptSession != nil && mycli.run.receiptSession.historyRevoked.Load()
+		statusRecorded := false
 		if !confirmedLegacy && !appliedReceiptRevocation {
 			if err := mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, false, mycli.Instance.DisconnectReason); err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
+			} else {
+				statusRecorded = true
 			}
 		}
 
@@ -2318,9 +2323,9 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			}
 		}
 
-		// Confirmed revocations retire without the kill channel, whose
-		// shutdown uses an unscoped status update.
-		if confirmedLegacy && !legacyCleanupPending {
+		// Preserve the reason already recorded by the logout handler. The
+		// kill channel uses the worker's original connection snapshot.
+		if mycli.run != nil && ((confirmedLegacy && !legacyCleanupPending) || statusRecorded) {
 			mycli.run.cancel()
 		} else if !confirmedLegacy && !appliedReceiptRevocation {
 			mycli.signalStop()
