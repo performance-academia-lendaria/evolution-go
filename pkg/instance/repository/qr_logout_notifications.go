@@ -441,14 +441,18 @@ func (i *instanceRepository) CompleteQRLogoutNotification(ctx context.Context, j
 				return err
 			}
 		}
-		return updateExistingInstance(qrLogoutClaim(tx, job).Updates(map[string]any{
-			"notification_completed_at":              gorm.Expr("statement_timestamp()"),
-			"notification_due_at":                    nil,
-			"notification_pending_at":                nil,
-			"notification_claim_id":                  nil,
-			"notification_confirmed_destinations":    nil,
-			"notification_webhook_payload":           nil,
-			"notification_webhook_payload_finalized": nil,
-		}))
+		return updateExistingInstance(qrLogoutClaim(tx, job).Updates(qrLogoutCompletion()))
 	})
+}
+
+func qrLogoutCompletion() map[string]any {
+	return map[string]any{
+		"notification_completed_at":              gorm.Expr("statement_timestamp()"),
+		"notification_due_at":                    nil,
+		"notification_pending_at":                nil,
+		"notification_claim_id":                  nil,
+		"notification_confirmed_destinations":    nil,
+		"notification_webhook_payload":           nil,
+		"notification_webhook_payload_finalized": nil,
+	}
 }

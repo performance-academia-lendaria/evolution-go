@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/lib/pq"
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/types"
@@ -166,6 +167,105 @@ func TestReceiptPostgresCancelsUnansweredBegin(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Error("the driver remained in BEGIN after cancellation")
 	}
+}
+
+func TestUnlinkPostgresUsesLegacyInlineTLS(t *testing.T) {
+	peer, err := net.Listen("tcp", "127.0.0.1:0")
+	if errors.Is(err, os.ErrPermission) {
+		t.Skip("loopback unavailable")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	root := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, root, root, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})
+	certificate, err := tls.X509KeyPair(certificatePEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := make(chan error, 1)
+	go func() {
+		socket, err := peer.Accept()
+		if err != nil {
+			server <- err
+			return
+		}
+		defer socket.Close()
+		_ = socket.SetDeadline(time.Now().Add(3 * time.Second))
+		server <- serveUnlinkTLSFixture(socket, certificate)
+	}()
+	params := url.Values{
+		"sslmode": {"verify-full"}, "sslinline": {"true"}, "sslrootcert": {string(certificatePEM)},
+		"sslcert": {string(certificatePEM)}, "sslkey": {string(keyPEM)},
+	}
+	dsn := (&url.URL{Scheme: "postgresql", User: url.User("fixture"), Host: peer.Addr().String(), Path: "/fixture", RawQuery: params.Encode()}).String()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	devices, err := OpenDeviceStoreForUnlink(ctx, dsn, "")
+	if devices != nil {
+		_ = devices.Close()
+	}
+	var databaseErr *pq.Error
+	if !errors.As(err, &databaseErr) || databaseErr.Code != "42P01" {
+		t.Fatalf("unlink did not reach the SDK table check using inline TLS: %v", err)
+	}
+	if err := <-server; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func serveUnlinkTLSFixture(socket net.Conn, certificate tls.Certificate) error {
+	backend := pgproto3.NewBackend(socket, socket)
+	message, err := backend.ReceiveStartupMessage()
+	if err != nil {
+		return err
+	}
+	if _, ok := message.(*pgproto3.SSLRequest); !ok {
+		return fmt.Errorf("expected SSL request, received %T", message)
+	}
+	if _, err := socket.Write([]byte{'S'}); err != nil {
+		return err
+	}
+	tlsSocket := tls.Server(socket, &tls.Config{Certificates: []tls.Certificate{certificate}})
+	backend = pgproto3.NewBackend(tlsSocket, tlsSocket)
+	if _, err := backend.ReceiveStartupMessage(); err != nil {
+		return err
+	}
+	backend.Send(&pgproto3.AuthenticationOk{})
+	backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	if err := backend.Flush(); err != nil {
+		return err
+	}
+	message, err = backend.Receive()
+	if err != nil {
+		return err
+	}
+	query, ok := message.(*pgproto3.Query)
+	if !ok || query.String != "SELECT jid FROM whatsmeow_device WHERE false" {
+		return fmt.Errorf("expected the SDK table check, received %T", message)
+	}
+	backend.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42P01", Message: "fixture has no SDK tables"})
+	backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+	return backend.Flush()
 }
 
 func TestReceiptIdentityRequiresCompleteSQLiteSchema(t *testing.T) {

@@ -201,7 +201,9 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil {
 			return err
 		}
-		if job.NotifyLogout {
+		if job.LogoutHandledLive && !notificationFields {
+			notificationErr = ErrQRLogoutNotificationSchema
+		} else if job.NotifyLogout && !job.LogoutHandledLive {
 			// Stage the intent before the proof can consume the remaining time.
 			pending, notificationErr = tryRecordQRLogoutIntent(tx, job, !existing)
 		}
@@ -227,6 +229,11 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 				return errors.Join(notificationErr, err)
 			}
 			return nil
+		}
+		if job.LogoutHandledLive && notificationFields {
+			return qrHistoryScope(tx.Model(&instance_model.QRHistoryRevocation{}), &job).
+				Where("client_name = ? AND notification_completed_at IS NULL", job.ClientName).
+				Updates(qrLogoutCompletion()).Error
 		}
 		if notificationFields && notificationErr != nil {
 			// A proof recorded previously may still need its first notice.
@@ -299,6 +306,9 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		values["notification_confirmed_destinations"] = nil
 		values["notification_webhook_payload"] = nil
 		values["notification_webhook_payload_finalized"] = nil
+		if proof.LogoutHandledLive {
+			values["notification_completed_at"] = gorm.Expr("statement_timestamp()")
+		}
 	}
 	if notice != qrProofWithoutNotice {
 		assignment := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")

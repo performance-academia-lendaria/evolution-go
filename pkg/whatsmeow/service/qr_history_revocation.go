@@ -72,11 +72,10 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, disp
 			switch {
 			case !emitLive:
 				w.deferredHistoryRevocations.LoadOrStore(key, job)
-			case errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema):
-				// The legacy event can go out, but neither store has
-				// recorded the revocation. Keep the instance proof
-				// pending without scheduling a second notification.
+			case errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema), errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema):
+				// Preserve that the live path already took the notice.
 				job.NotifyLogout = false
+				job.LogoutHandledLive = true
 				w.deferredHistoryRevocations.Store(key, job)
 			}
 		}

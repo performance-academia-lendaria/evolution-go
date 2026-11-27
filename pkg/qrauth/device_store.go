@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ import (
 )
 
 var errReceiptPostgresConfig = errors.New("invalid PostgreSQL authentication store configuration")
+var postgresInlineTLSOption = regexp.MustCompile(`(?:^|[[:space:]])sslinline[[:space:]]*=`)
 
 // ReceiptPostgresConnector uses the caller's context during transaction start.
 func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
@@ -164,7 +166,7 @@ func wrapDeviceStore(raw *sql.DB, driver string, logger waLog.Logger) (*DeviceSt
 // OpenDeviceStoreForRevocation polls the existing schema without initializing
 // the SDK tables or creating a missing SQLite file.
 func OpenDeviceStoreForRevocation(postgresDSN, basePath string) (*DeviceStore, error) {
-	return openExistingDeviceStore(postgresDSN, basePath, 5*time.Second)
+	return openExistingDeviceStore(postgresDSN, basePath, 5*time.Second, openReceiptPostgresDB)
 }
 
 // OpenDeviceStoreForUnlink upgrades an initialized store without an unbounded SQLite busy wait.
@@ -175,7 +177,14 @@ func OpenDeviceStoreForUnlink(ctx context.Context, postgresDSN, basePath string)
 	}
 	var devices *DeviceStore
 	err := retryAuthContention(ctx, dialect, func() error {
-		opened, err := openExistingDeviceStore(postgresDSN, basePath, 0)
+		opened, err := openExistingDeviceStore(postgresDSN, basePath, 0, func(dsn string) (*sql.DB, error) {
+			if hasPostgresInlineTLSOption(dsn) {
+				// The legacy driver accepts PEM in the DSN. Bound the socket
+				// to this attempt, including TLS startup and transaction begin.
+				return OpenPostgresMigration(ctx, dsn)
+			}
+			return openReceiptPostgresDB(dsn)
+		})
 		if err != nil {
 			return err
 		}
@@ -209,15 +218,28 @@ func (s *DeviceStore) GetUnlinkDevice(ctx context.Context, jid types.JID) (*stor
 	return device, err
 }
 
-func openExistingDeviceStore(postgresDSN, basePath string, sqliteBusyTimeout time.Duration) (*DeviceStore, error) {
+func hasPostgresInlineTLSOption(dsn string) bool {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		parsed, err := url.Parse(dsn)
+		return err == nil && parsed.Query().Has("sslinline")
+	}
+	return postgresInlineTLSOption.MatchString(dsn)
+}
+
+func openReceiptPostgresDB(dsn string) (*sql.DB, error) {
+	connector, err := ReceiptPostgresConnector(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(connector), nil
+}
+
+func openExistingDeviceStore(postgresDSN, basePath string, sqliteBusyTimeout time.Duration, openPostgres func(string) (*sql.DB, error)) (*DeviceStore, error) {
 	dialect := "postgres"
 	var raw *sql.DB
+	var err error
 	if postgresDSN != "" {
-		connector, err := ReceiptPostgresConnector(postgresDSN)
-		if err != nil {
-			return nil, err
-		}
-		raw = sql.OpenDB(connector)
+		raw, err = openPostgres(postgresDSN)
 	} else {
 		dialect = "sqlite"
 		dsn, err := sqliteMigrationDSN(basePath, false, sqliteBusyTimeout)
@@ -225,9 +247,9 @@ func openExistingDeviceStore(postgresDSN, basePath string, sqliteBusyTimeout tim
 			return nil, err
 		}
 		raw, err = sql.Open(dialect, strings.Replace(dsn, "&cache=shared&", "&cache=private&", 1))
-		if err != nil {
-			return nil, err
-		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	raw.SetMaxOpenConns(1)
 	devices, err := wrapDeviceStore(raw, dialect, nil)

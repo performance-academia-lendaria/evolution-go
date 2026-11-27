@@ -20,6 +20,7 @@ type QRHistoryRevocation struct {
 	OnConnect             *bool
 	NotificationDueAt     *time.Time `gorm:"-:migration"`
 	NotifyLogout          bool       `gorm:"-"`
+	LogoutHandledLive     bool       `gorm:"-"`
 }
 
 func (QRHistoryRevocation) TableName() string { return "qr_history_revocations" }

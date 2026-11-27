@@ -52,6 +52,8 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 	}
 	identifier := pgx.Identifier{schema}.Sanitize()
 	target.RuntimeParams["search_path"] = identifier
+	// This fixture simulates cutover while its own database pool stays open.
+	target.DefaultQueryExecMode = pgx.QueryExecModeDescribeExec
 	connection := stdlib.OpenDB(*target)
 	defer connection.Close()
 	db, err := gorm.Open(postgres.New(postgres.Config{Conn: connection}), &gorm.Config{})
@@ -475,8 +477,8 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatal(err)
 			}
 			recovery.retryDeferredHistoryRevocations(ctx)
-			if _, pending := recovery.deferredHistoryRevocations.Load(key); pending {
-				t.Fatal("the restored base ledger did not take over the proof-only retry")
+			if _, pending := recovery.deferredHistoryRevocations.Load(key); !pending {
+				t.Fatal("the completion was dropped while the notification schema was unavailable")
 			}
 			assignment, err := repo.GetInstanceByID(id.String())
 			if err != nil {
@@ -500,6 +502,9 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatal(err)
 			}
 			recovery.retryDeferredHistoryRevocations(ctx)
+			if _, pending := recovery.deferredHistoryRevocations.Load(key); pending {
+				t.Fatal("the completed notice remained pending after the migration")
+			}
 			if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_history_revocation_outbox SET retry_at = 0 WHERE instance_id = $1", id); err != nil {
 				t.Fatal(err)
 			}
@@ -519,7 +524,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			}
 			var fallbackCompleted int64
 			if err := db.Model(&instance_model.QRHistoryRevocation{}).
-				Where("instance_id = ? AND auth_store_id = ? AND auth_generation = ? AND jid = ? AND credential_fingerprint = ? AND client_name = ? AND completed_at IS NOT NULL",
+				Where("instance_id = ? AND auth_store_id = ? AND auth_generation = ? AND jid = ? AND credential_fingerprint = ? AND client_name = ? AND completed_at IS NOT NULL AND notification_completed_at IS NOT NULL",
 					id, identity.StoreID, identity.Generation, jid.String(), newFingerprint, receiptTestOwner).
 				Count(&fallbackCompleted).Error; err != nil || fallbackCompleted != 1 {
 				t.Fatalf("deferred cleanup did not complete the durable entry for the replacement credential: %v", err)
