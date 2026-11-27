@@ -393,6 +393,25 @@ func TestConfirmedUnlinkSurvivesRestartForCompanionAliasesOnSameHost(t *testing.
 	}
 }
 
+func TestQRForceRemovalRetiresInstanceWithoutSavedDevice(t *testing.T) {
+	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	id, owner, operation := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	ctx := t.Context()
+	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner,
+		Jid: id + ":42@s.whatsapp.net"}); err != nil {
+		t.Fatal(err)
+	}
+	command := QRDelete{InstanceID: id, OperationID: operation, Agent: id, ClientName: owner,
+		Fingerprint: strings.Repeat("a", 64), Force: true,
+		LookupUnlinkCredential: func(context.Context, string) (string, error) { return "", nil }}
+	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
+		t.Fatalf("a stale instance could not be retired after a successful credential lookup: %s %v", outcome, err)
+	}
+	if status, err := repo.ReadQRDeleteReceipt(ctx, id, operation, owner, ""); err != nil || status.UnlinkPending {
+		t.Fatalf("retiring the stale instance scheduled an unverified unlink: %+v %v", status, err)
+	}
+}
+
 func TestConfirmedLogoutClearsOnlyTheExpectedPairing(t *testing.T) {
 	repo := NewInstanceRepository(newQRPostgresTestDB(t))
 	id := uuid.NewString()

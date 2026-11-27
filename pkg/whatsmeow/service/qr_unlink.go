@@ -27,7 +27,7 @@ func (w *whatsmeowService) openCredentialStore(ctx context.Context, receipts boo
 	if receipts && dialect == "sqlite" {
 		dsn = qrauth.ReceiptSQLiteStoreDSN(w.exPath)
 	}
-	return w.deviceStore.get(receipts, func() (*qrauth.DeviceStore, error) {
+	return w.deviceStore.get(ctx, receipts, func() (*qrauth.DeviceStore, error) {
 		var logger waLog.Logger
 		if w.config.WaDebug != "" {
 			logger = waLog.Stdout("Database", w.config.WaDebug, true)
@@ -122,7 +122,14 @@ func (w *whatsmeowService) QRUnlinkCredentialFingerprint(ctx context.Context, sa
 		return "", err
 	}
 	device, err := container.GetDevice(ctx, jid)
-	return qrauth.Fingerprint(device), err
+	if err != nil || device == nil {
+		return "", err
+	}
+	fingerprint := qrauth.Fingerprint(device)
+	if fingerprint == "" {
+		return "", qrauth.ErrPairingProof
+	}
+	return fingerprint, nil
 }
 
 func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance_model.QRCommand) error {
@@ -143,8 +150,8 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	}
 	loadCredential := func() (*store.Device, error) {
 		device, err := container.GetDevice(ctx, jid)
-		if err == nil && device != nil && qrauth.Fingerprint(device) != *job.UnlinkCredentialFingerprint {
-			return nil, qrauth.ErrPairingProof
+		if err == nil && qrauth.Fingerprint(device) != *job.UnlinkCredentialFingerprint {
+			return nil, nil
 		}
 		return device, err
 	}
@@ -163,8 +170,7 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 		return err
 	}
 	if device == nil {
-		// A lookup on a different auth store can also return no credentials.
-		return errors.New("saved companion device credentials unavailable")
+		return qrauth.ErrPairingProof
 	}
 	acknowledge := func(ctx context.Context) error {
 		save, cancel := context.WithTimeout(ctx, time.Second)
@@ -240,8 +246,10 @@ func (w *whatsmeowService) unlinkStoredDevice(ctx context.Context, job *instance
 	if err != nil || assigned {
 		return errors.New("companion device assignment changed")
 	}
-	if saved, err := loadCredential(); err != nil || saved == nil {
-		return errors.Join(qrauth.ErrPairingProof, err)
+	if saved, err := loadCredential(); err != nil {
+		return err
+	} else if saved == nil {
+		return qrauth.ErrPairingProof
 	}
 	if err := client.Logout(ctx); err != nil {
 		return err

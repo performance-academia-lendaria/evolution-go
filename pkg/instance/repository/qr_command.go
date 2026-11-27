@@ -51,6 +51,7 @@ type QRDelete struct {
 }
 
 // QRUnlinkCredentialLookup reads the saved credential while its instance and JID are locked.
+// An empty fingerprint without an error means no saved credential was found.
 type QRUnlinkCredentialLookup func(context.Context, string) (string, error)
 
 var qrDBLogger = gorm_logger.New(log.New(os.Stderr, "", log.LstdFlags), gorm_logger.Config{
@@ -327,9 +328,6 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 					if err != nil {
 						return err
 					}
-					if unlinkCredential == "" {
-						return ErrQRPairingCredentialUncertain
-					}
 				}
 				if err := deleteInstance(tx, command.InstanceID); err != nil {
 					return err
@@ -358,7 +356,7 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 			InstanceID: command.InstanceID, OperationID: command.OperationID, Action: "delete",
 			ClientName: command.ClientName, Fingerprint: command.Fingerprint, Outcome: outcome,
 		}
-		if command.Force && removed != nil && unlinkJID != "" {
+		if unlinkCredential != "" {
 			now := time.Now().UTC()
 			receipt.UnlinkJID = &unlinkJID
 			receipt.UnlinkCredentialFingerprint = &unlinkCredential

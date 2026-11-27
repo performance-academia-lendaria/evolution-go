@@ -442,6 +442,8 @@ docker stack rm evolution
 
 Use uma troca sequencial para cada `CLIENT_NAME` que compartilha o armazenamento de autenticação. Confirme a saída do processo anterior antes de iniciar o candidato com essa identidade.
 
+Antes de atualizar um banco que já possui `qr_instance_commands`, confira se existem recibos com `unlink_due_at` preenchido e `unlink_credential_fingerprint` ausente. Em versões anteriores à coluna de impressão digital, todos os recibos com `unlink_due_at` preenchido precisam dessa verificação. Conclua ou reconcilie essas tarefas com prova da credencial original antes de rodar a migração. A migração e o startup recusam tarefas pendentes sem essa prova. O JID sozinho não permite identificar a credencial que a tarefa deveria desvincular.
+
 1. Prepare a autenticação PostgreSQL com `-migrate-qr-auth-schema`. Para SQLite, pare os processos que usam o arquivo antes de rodar o mesmo comando com `-qr-store-offline`.
 2. Pare os processos que servem o banco de instâncias antes de rodar `-migrate-qr-instance-schema -qr-store-offline`.
 3. Execute o candidato com `-check-qr-cutover` usando o `CLIENT_NAME`, os bancos e o arquivo de autenticação do serviço. O comando confere o contrato na configuração existente e encerra. Em caso de falha, corrija a causa antes de iniciar o candidato.
@@ -464,9 +466,13 @@ FROM qr_history_revocations
 WHERE client_name = :'client_name'
   AND (notification_due_at IS NOT NULL OR notification_pending_at IS NOT NULL)
   AND notification_completed_at IS NULL;
+
+SELECT count(*) AS pending_unlinks
+FROM qr_instance_commands
+WHERE client_name = :'client_name' AND unlink_due_at IS NOT NULL;
 ```
 
-Execute as consultas no `psql` com `-v client_name=VALOR`. Com ambas as filas
+Execute as consultas no `psql` com `-v client_name=VALOR`. Com as três contagens
 zeradas, pare a versão atual, confirme as contagens novamente e inicie a versão
 anterior. Se restar trabalho, retome a versão atual para concluir a entrega.
 A versão anterior só lê a fila de avisos agendados e não reaproveita o corpo

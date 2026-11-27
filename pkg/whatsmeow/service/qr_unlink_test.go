@@ -62,7 +62,6 @@ func TestQueuedUnlinkChecksTheOriginalCredential(t *testing.T) {
 		confirmed   *time.Time
 	}{
 		{"queued", &fingerprint, nil},
-		{"acknowledged", &fingerprint, &confirmed},
 		{"legacy receipt", nil, &confirmed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -75,6 +74,13 @@ func TestQueuedUnlinkChecksTheOriginalCredential(t *testing.T) {
 				t.Fatalf("unlink changed the replacement credential: %v", err)
 			}
 		})
+	}
+	acknowledged := instance_model.QRCommand{UnlinkJID: &savedJID, UnlinkCredentialFingerprint: &fingerprint, UnlinkCompletedAt: &confirmed}
+	if err := service.unlinkStoredDevice(ctx, &acknowledged); err != nil {
+		t.Fatalf("the acknowledged unlink could not finish after the original credential disappeared: %v", err)
+	}
+	if saved, err := devices.GetDevice(ctx, jid); err != nil || qrauth.Fingerprint(saved) != qrauth.Fingerprint(replacement) {
+		t.Fatalf("acknowledged cleanup changed the replacement credential: %v", err)
 	}
 	currentFingerprint := qrauth.Fingerprint(replacement)
 	job := instance_model.QRCommand{UnlinkJID: &savedJID, UnlinkCredentialFingerprint: &currentFingerprint, UnlinkCompletedAt: &confirmed}

@@ -311,11 +311,24 @@ func migrate(db *gorm.DB) error {
 		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
 			return err
 		}
+		if err := checkPendingLegacyQRUnlinks(tx); err != nil {
+			return err
+		}
 		return installPairingCheckpointGuard(tx)
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted}); err != nil {
 		return err
 	}
 	return db.AutoMigrate(&message_model.Message{}, &label_model.Label{})
+}
+
+func checkPendingLegacyQRUnlinks(db *gorm.DB) error {
+	var pending bool
+	err := db.Raw(`SELECT EXISTS (SELECT 1 FROM qr_instance_commands
+		WHERE unlink_due_at IS NOT NULL AND unlink_credential_fingerprint IS NULL)`).Scan(&pending).Error
+	if err == nil && pending {
+		return errors.New("pending device unlinks without credential proof must be reconciled before upgrading")
+	}
+	return err
 }
 
 func installPairingCheckpointGuard(tx *gorm.DB) error {
@@ -454,6 +467,9 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 		return fmt.Errorf("QR cutover instance database check: %w", err)
 	}
 	if err := instance_repository.CheckQRPairingReceiptSchema(ctx, db); err != nil {
+		return fmt.Errorf("QR cutover instance database check: %w", err)
+	}
+	if err := checkPendingLegacyQRUnlinks(db.WithContext(ctx)); err != nil {
 		return fmt.Errorf("QR cutover instance database check: %w", err)
 	}
 	devices, err := qrauth.OpenDeviceStoreForRevocation(postgresAuthDSN, exPath)

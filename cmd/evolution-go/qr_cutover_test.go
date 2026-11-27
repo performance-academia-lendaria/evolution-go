@@ -83,6 +83,22 @@ func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
 		instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil {
 		t.Fatalf("offline migration changed the existing connection or created a pairing checkpoint: %v", err)
 	}
+	t.Run("unverified pending unlink", func(t *testing.T) {
+		due := time.Now()
+		if err := db.Create(&instance_model.QRCommand{
+			InstanceID: uuid.NewString(), OperationID: uuid.NewString(), Action: "delete", ClientName: host,
+			Fingerprint: strings.Repeat("a", 64), Outcome: "deleted", UnlinkJID: &jid, UnlinkDueAt: &due,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema)
+		if err == nil || !strings.Contains(err.Error(), "pending device unlinks without credential proof") {
+			t.Fatalf("offline migration accepted a pending unlink that cannot be retried safely: %v", err)
+		}
+		if err := migrate(db); err == nil || !strings.Contains(err.Error(), "pending device unlinks without credential proof") {
+			t.Fatalf("server startup accepted a pending unlink that cannot be retried safely: %v", err)
+		}
+	})
 }
 
 func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {

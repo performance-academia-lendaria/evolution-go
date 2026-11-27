@@ -45,6 +45,13 @@ BEGIN
     CREATE INDEX IF NOT EXISTS idx_qr_unlink_pending
         ON qr_instance_commands (client_name, unlink_due_at) WHERE unlink_due_at IS NOT NULL;
 
+    IF EXISTS (
+        SELECT 1 FROM qr_instance_commands
+        WHERE unlink_due_at IS NOT NULL AND unlink_credential_fingerprint IS NULL
+    ) THEN
+        RAISE EXCEPTION 'pending device unlinks without credential proof must be reconciled before upgrading';
+    END IF;
+
     CREATE TABLE IF NOT EXISTS qr_auth_store_bindings (
         store_id uuid PRIMARY KEY,
         generation uuid NOT NULL,
