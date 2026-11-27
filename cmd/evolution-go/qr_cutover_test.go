@@ -26,8 +26,8 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
-	ctx := t.Context()
+func newQRCutoverTestDB(t *testing.T) (*gorm.DB, *sql.DB) {
+	t.Helper()
 	dsn := os.Getenv("EVOLUTION_QR_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set EVOLUTION_QR_TEST_DATABASE_URL for disposable PostgreSQL")
@@ -40,15 +40,54 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 	schema := "cutover_" + uuid.NewString()[:8]
 	target.RuntimeParams["search_path"] = schema
 	connection := stdlib.OpenDB(*target)
-	defer connection.Close()
-	if _, err := connection.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
+	t.Cleanup(func() { connection.Close() })
+	if _, err := connection.ExecContext(t.Context(), "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
-	defer connection.Exec("DROP SCHEMA " + schema + " CASCADE")
+	t.Cleanup(func() {
+		if _, err := connection.Exec("DROP SCHEMA " + schema + " CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
 	db, err := gorm.Open(postgres.New(postgres.Config{Conn: connection}), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	return db, connection
+}
+
+func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
+	ctx := t.Context()
+	db, connection := newQRCutoverTestDB(t)
+	id, host, jid := uuid.NewString(), "legacy-fixture", "15551234567:42@s.whatsapp.net"
+	if err := db.Exec(`CREATE TABLE instances (id uuid PRIMARY KEY, name text, client_name text, jid text, connected boolean)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO instances VALUES (?, 'existing', ?, ?, true)`, id, host, jid).Error; err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stores, err := readSavedQRAuthStores(ctx, db, host)
+	if err != nil || len(stores) != 0 {
+		t.Fatalf("offline migration did not prepare the legacy host for preflight: stores=%v, err=%v", stores, err)
+	}
+	if err := instance_repository.CheckQRPairingReceiptSchema(ctx, db); err != nil {
+		t.Fatalf("offline migration did not install the QR command schema: %v", err)
+	}
+	var instance instance_model.Instance
+	if err := db.First(&instance, "id = ?", id).Error; err != nil || !instance.Connected || instance.Jid != jid ||
+		instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil {
+		t.Fatalf("offline migration changed the existing connection or created a pairing checkpoint: %v", err)
+	}
+}
+
+func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
+	ctx := t.Context()
+	db, connection := newQRCutoverTestDB(t)
 	if err := migrate(db); err != nil {
 		t.Fatal(err)
 	}

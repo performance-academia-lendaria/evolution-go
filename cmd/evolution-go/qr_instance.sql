@@ -10,12 +10,39 @@ BEGIN
     PERFORM set_config('search_path', quote_ident(target_schema), true);
 
     ALTER TABLE instances
+        ADD COLUMN IF NOT EXISTS pending_pairing_jid text,
+        ADD COLUMN IF NOT EXISTS pending_pairing_checkpoint jsonb,
         ADD COLUMN IF NOT EXISTS qr_auth_store_id uuid,
         ADD COLUMN IF NOT EXISTS qr_auth_generation uuid,
         ADD COLUMN IF NOT EXISTS qr_credential_fingerprint text,
         ADD COLUMN IF NOT EXISTS qr_lease_owner uuid,
         ADD COLUMN IF NOT EXISTS qr_lease_generation bigint NOT NULL DEFAULT 0,
         ADD COLUMN IF NOT EXISTS qr_lease_expires_at timestamptz;
+
+    CREATE TABLE IF NOT EXISTS qr_instance_commands (
+        instance_id uuid NOT NULL,
+        action text NOT NULL,
+        operation_id uuid NOT NULL,
+        client_name text NOT NULL,
+        fingerprint char(64) NOT NULL,
+        outcome text NOT NULL,
+        created_at timestamptz NOT NULL,
+        PRIMARY KEY (instance_id, action, operation_id),
+        CONSTRAINT qr_command_action CHECK (action IN ('create', 'delete')),
+        CONSTRAINT qr_command_outcome CHECK (
+            (action = 'create' AND outcome = 'created') OR
+            (action = 'delete' AND outcome IN ('deleted', 'absent', 'kept'))
+        )
+    );
+
+    ALTER TABLE qr_instance_commands
+        ADD COLUMN IF NOT EXISTS unlink_jid text,
+        ADD COLUMN IF NOT EXISTS unlink_proxy text,
+        ADD COLUMN IF NOT EXISTS unlink_due_at timestamptz,
+        ADD COLUMN IF NOT EXISTS unlink_completed_at timestamptz;
+
+    CREATE INDEX IF NOT EXISTS idx_qr_unlink_pending
+        ON qr_instance_commands (client_name, unlink_due_at) WHERE unlink_due_at IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS qr_auth_store_bindings (
         store_id uuid PRIMARY KEY,
