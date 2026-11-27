@@ -13,20 +13,20 @@ import (
 var ErrQRHistoryRevocationSchema = errors.New("QR history revocation store is unavailable")
 var ErrQRHistoryRevoked = errors.New("QR history credential was revoked")
 
-func qrHistoryRevocationTable(db *gorm.DB) (bool, error) {
+func qrHistoryRevocationTable(db *gorm.DB, requireLogged bool) (bool, error) {
 	var colocated bool
 	err := db.Raw(`SELECT EXISTS (
 		SELECT 1 FROM pg_catalog.pg_class AS revocation
 		JOIN pg_catalog.pg_class AS instance ON instance.relnamespace = revocation.relnamespace
 		WHERE revocation.oid = pg_catalog.to_regclass('qr_history_revocations')
-		AND revocation.relpersistence = 'p'
-		AND instance.oid = pg_catalog.to_regclass('instances'))`).Scan(&colocated).Error
+		AND (NOT ? OR revocation.relpersistence = 'p')
+		AND instance.oid = pg_catalog.to_regclass('instances'))`, requireLogged).Scan(&colocated).Error
 	return colocated, err
 }
 
 func (i *instanceRepository) CheckQRHistoryRevocations(ctx context.Context) error {
 	db := i.db.WithContext(ctx)
-	available, err := qrHistoryRevocationTable(db)
+	available, err := qrHistoryRevocationTable(db, true)
 	if err != nil {
 		return err
 	}
@@ -82,7 +82,8 @@ func qrHistoryScope(db *gorm.DB, job *instance_model.QRHistoryRevocation) *gorm.
 }
 
 func checkQRHistoryNotRevoked(tx *gorm.DB, instance *instance_model.Instance, required bool) error {
-	available, err := qrHistoryRevocationTable(tx)
+	// Existing proofs still fence credentials if storage stops being logged.
+	available, err := qrHistoryRevocationTable(tx, false)
 	if err != nil {
 		return err
 	}
@@ -112,7 +113,7 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 	var notificationFields bool
 	var notificationErr error
 	err := i.withQRInstance(ctx, job.InstanceID.String(), func(tx *gorm.DB) error {
-		available, err := qrHistoryRevocationTable(tx)
+		available, err := qrHistoryRevocationTable(tx, true)
 		if err != nil {
 			return err
 		}
@@ -212,6 +213,11 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		assignment := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 		values["on_connect"] = proof.OnConnect
 		values["notification_pending_at"] = gorm.Expr("CASE WHEN EXISTS (?) THEN statement_timestamp() END", assignment)
+		if proof.OnConnect != nil {
+			// No older proof can have supplied competing metadata. An
+			// explicit false distinguishes this from a legacy pending row.
+			values["notification_confirmed_destinations"] = gorm.Expr("jsonb_build_object(?::text, false)", qrLogoutIntentMetadataKey)
+		}
 	}
 	insert := tx.Table("qr_history_revocations").Clauses(clause.OnConflict{DoNothing: true}).Create(values)
 	if insert.Error != nil {
@@ -251,7 +257,7 @@ func (i *instanceRepository) ClaimQRHistoryRevocation(ctx context.Context, owner
 	var job instance_model.QRHistoryRevocation
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
 	err := db.Transaction(func(tx *gorm.DB) error {
-		available, err := qrHistoryRevocationTable(tx)
+		available, err := qrHistoryRevocationTable(tx, true)
 		if err != nil || !available {
 			return err
 		}

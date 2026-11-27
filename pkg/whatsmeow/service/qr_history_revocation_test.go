@@ -1052,9 +1052,6 @@ func checkAtomicLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, schema string
 	if err := db.Exec("ALTER TABLE qr_history_revocations DISABLE TRIGGER reject_atomic_logout_due").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := lock.Commit().Error; err != nil {
-		t.Fatal(err)
-	}
 	cfg := &config.Config{ClientName: owner, LogDirectory: t.TempDir()}
 	worker := &whatsmeowService{
 		config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),

@@ -287,7 +287,7 @@ func tryPromoteQRLogoutIntent(db *gorm.DB, candidate instance_model.QRHistoryRev
 		if !locked {
 			return errQRLogoutIntentBusy
 		}
-		colocated, err := qrHistoryRevocationTable(tx)
+		colocated, err := qrHistoryRevocationTable(tx, true)
 		if err != nil {
 			return err
 		}

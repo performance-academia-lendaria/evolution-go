@@ -50,7 +50,8 @@ const qrLogoutIntentMetadataKey = "intent_metadata_pending"
 const qrLogoutConfirmedDestinations = `COALESCE(NULLIF(notification_confirmed_destinations, 'null'::jsonb), '{}'::jsonb)`
 const qrLogoutProgressWithoutMarker = `CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
 	THEN notification_confirmed_destinations - ?::text ELSE ` + qrLogoutConfirmedDestinations + ` END`
-const qrLogoutResolvedOnConnect = `CASE WHEN notification_pending_at IS NOT NULL OR jsonb_exists(notification_confirmed_destinations, ?)
+const qrLogoutIntentMetadataPending = `COALESCE((notification_confirmed_destinations -> ?::text) = 'true'::jsonb, notification_pending_at IS NOT NULL)`
+const qrLogoutResolvedOnConnect = `CASE WHEN ` + qrLogoutIntentMetadataPending + `
 	THEN COALESCE(?, on_connect) ELSE COALESCE(on_connect, ?) END`
 
 func withQRLogoutSavepoint(db *gorm.DB, statementLimit, deadlineDivisor, commitReserve time.Duration, work func(*gorm.DB) error) error {
@@ -188,10 +189,10 @@ func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRev
 	}
 	if metadataPending {
 		updates["on_connect"] = gorm.Expr("COALESCE(on_connect, ?)", proof.OnConnect)
-		updates["notification_confirmed_destinations"] = gorm.Expr(`CASE WHEN on_connect IS NULL OR notification_pending_at IS NOT NULL THEN
+		updates["notification_confirmed_destinations"] = gorm.Expr(`CASE WHEN on_connect IS NULL OR `+qrLogoutIntentMetadataPending+` THEN
 			(CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
 				THEN notification_confirmed_destinations ELSE '{}'::jsonb END) || jsonb_build_object(?::text, true)
-			ELSE `+qrLogoutConfirmedDestinations+` END`, qrLogoutIntentMetadataKey)
+			ELSE `+qrLogoutProgressWithoutMarker+` END`, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey)
 	}
 	current := qrRevokedAssignment(tx.Session(&gorm.Session{NewDB: true}), proof).Select("1").Where("connected = false")
 	updates["notification_due_at"] = gorm.Expr(`CASE WHEN notification_completed_at IS NULL AND EXISTS (?)
@@ -203,7 +204,7 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 	var job instance_model.QRLogoutNotification
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
 	err := db.Transaction(func(tx *gorm.DB) error {
-		colocated, err := qrHistoryRevocationTable(tx)
+		colocated, err := qrHistoryRevocationTable(tx, true)
 		if err != nil || !colocated {
 			return err
 		}
@@ -216,7 +217,7 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 			query := tx.Table("qr_history_revocations").Select(`instance_id, auth_store_id, auth_generation, jid,
 				credential_fingerprint, client_name, on_connect,
 				`+qrLogoutProgressWithoutMarker+` AS notification_confirmed_destinations,
-				notification_pending_at IS NOT NULL OR COALESCE(jsonb_exists(notification_confirmed_destinations, ?), false) AS intent_metadata_pending,
+				`+qrLogoutIntentMetadataPending+` AS intent_metadata_pending,
 				CASE WHEN notification_webhook_payload_finalized THEN notification_webhook_payload ELSE '' END AS webhook_payload`,
 				qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey).
 				Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
@@ -240,9 +241,11 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 				"notification_claim_id":   token,
 				"notification_due_at":     gorm.Expr("statement_timestamp() + ? * interval '1 millisecond'", lease.Milliseconds()),
 				"notification_pending_at": nil,
-				"notification_confirmed_destinations": gorm.Expr(`CASE WHEN notification_pending_at IS NOT NULL THEN
+				"notification_confirmed_destinations": gorm.Expr(`CASE
+					WHEN notification_pending_at IS NULL THEN notification_confirmed_destinations
+					WHEN `+qrLogoutIntentMetadataPending+` THEN
 					`+qrLogoutConfirmedDestinations+` || jsonb_build_object(?::text, true)
-					ELSE notification_confirmed_destinations END`, qrLogoutIntentMetadataKey),
+					ELSE `+qrLogoutProgressWithoutMarker+` END`, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey),
 			})
 			if result.Error != nil {
 				return result.Error

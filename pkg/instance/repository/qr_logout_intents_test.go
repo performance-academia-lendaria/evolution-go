@@ -413,6 +413,11 @@ func TestQRLogoutIntentRejectsUnloggedStorage(t *testing.T) {
 func TestQRLogoutOutboxRejectsUnloggedProofStorage(t *testing.T) {
 	db := newQRLogoutIntentTestDB(t)
 	proof := insertQRLogoutIntentFixture(t, db, "intent-test-"+uuid.NewString())
+	repo := NewInstanceRepository(db)
+	proof.NotifyLogout = false
+	if _, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Exec("ALTER TABLE qr_history_revocations SET UNLOGGED").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -421,12 +426,18 @@ func TestQRLogoutOutboxRejectsUnloggedProofStorage(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	repo := NewInstanceRepository(db)
 	if err := repo.CheckQRHistoryRevocations(t.Context()); !errors.Is(err, ErrQRHistoryRevocationSchema) {
 		t.Fatalf("cutover accepted an unlogged proof outbox: %v", err)
 	}
 	if changed, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); changed || !errors.Is(err, ErrQRHistoryRevocationSchema) {
 		t.Fatalf("callback reported a durable revocation on an unlogged table: changed=%t, err=%v", changed, err)
+	}
+	instance, err := repo.GetInstanceByID(proof.InstanceID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkQRHistoryNotRevoked(db, instance, false); !errors.Is(err, ErrQRHistoryRevoked) {
+		t.Fatalf("restoring a session ignored its stored revocation: %v", err)
 	}
 }
 
@@ -1153,6 +1164,14 @@ func TestQRLogoutIntentTableLockStillAllowsFreshDirectScheduling(t *testing.T) {
 	notice, err := repo.ClaimQRLogoutNotification(ctx, proof.ClientName, time.Minute)
 	if err != nil || notice == nil || notice.OnConnect == nil || !*notice.OnConnect {
 		t.Fatalf("the direct path did not keep the known metadata: %v", err)
+	}
+	if err := repo.WithQRLogoutAssignment(ctx, notice, func(_ *instance_model.Instance, metadata *bool) error {
+		if metadata == nil || !*metadata {
+			return errors.New("delivery lost the authoritative OnConnect value")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("the fresh notice could not be delivered while intents were locked: %v", err)
 	}
 }
 
