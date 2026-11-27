@@ -261,7 +261,6 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 						return qrLogoutPayloadChanged{pinnedBody: *pinned}
 					}
 				}
-				// Finalization fixes the body for this key. Later fences revalidate the route.
 				if destination.webhook {
 					write := func(current *instance_model.Instance) error {
 						if err := checkRoute(current); err != nil {
@@ -272,7 +271,18 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 						}
 						return dispatch()
 					}
-					err := w.instanceRepository.WithQRLogoutRoute(hold, job, write)
+					var err error
+					if newSnapshot {
+						err = w.instanceRepository.WithQRLogoutAssignment(hold, job, func(current *instance_model.Instance, metadata *bool) error {
+							if err := checkPayload(metadata); err != nil {
+								return err
+							}
+							return write(current)
+						})
+					} else {
+						// A body that may already have been sent stays fixed for this key.
+						err = w.instanceRepository.WithQRLogoutRoute(hold, job, write)
+					}
 					if err != nil && newSnapshot && !dispatched.Load() {
 						cleanup, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 						discardErr := w.instanceRepository.DiscardUnsentQRLogoutWebhookPayload(cleanup, job, string(attempt.body))

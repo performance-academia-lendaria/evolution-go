@@ -116,6 +116,7 @@ type logoutRetryRepository struct {
 	metadata func() *bool
 	save     func(string) error
 	pin      func(string) string
+	finalize func()
 	discard  func()
 	route    func(context.Context) error
 	fences   *atomic.Int32
@@ -127,17 +128,16 @@ func (r logoutRetryRepository) ClaimQRLogoutNotification(_ context.Context, _ st
 }
 
 func (r logoutRetryRepository) WithQRLogoutAssignment(ctx context.Context, job *instance_model.QRLogoutNotification, use func(*instance_model.Instance, *bool) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if r.fences != nil {
-		r.fences.Add(1)
-		defer r.fences.Add(-1)
-	}
-	if r.metadata != nil {
-		return use(r.instance, r.metadata())
-	}
-	return use(r.instance, job.OnConnect)
+	return r.WithQRLogoutRoute(ctx, job, func(current *instance_model.Instance) error {
+		if r.fences != nil {
+			r.fences.Add(1)
+			defer r.fences.Add(-1)
+		}
+		if r.metadata != nil {
+			return use(current, r.metadata())
+		}
+		return use(current, job.OnConnect)
+	})
 }
 
 func (r logoutRetryRepository) WithQRLogoutRoute(ctx context.Context, _ *instance_model.QRLogoutNotification, use func(*instance_model.Instance) error) error {
@@ -178,7 +178,13 @@ func (r logoutRetryRepository) FinalizeQRLogoutWebhookPayload(_ context.Context,
 	if r.metadata != nil {
 		metadata = r.metadata()
 	}
-	return validate(r.instance, metadata)
+	if err := validate(r.instance, metadata); err != nil {
+		return err
+	}
+	if r.finalize != nil {
+		r.finalize()
+	}
+	return nil
 }
 
 func (r logoutRetryRepository) DiscardUnsentQRLogoutWebhookPayload(ctx context.Context, _ *instance_model.QRLogoutNotification, _ string) error {
@@ -407,6 +413,12 @@ func checkLogoutWebhookRefreshAfterRouteRejection(t *testing.T, timeOut bool) {
 }
 
 func TestLogoutWebhookRefreshesMetadataBetweenPinAndFirstWrite(t *testing.T) {
+	t.Run("after pin", func(t *testing.T) { checkLogoutMetadataBeforeFirstWrite(t, false) })
+	t.Run("after finalization", func(t *testing.T) { checkLogoutMetadataBeforeFirstWrite(t, true) })
+}
+
+func checkLogoutMetadataBeforeFirstWrite(t *testing.T, afterFinalization bool) {
+	t.Helper()
 	metadataAvailable := false
 	known := true
 	var sent [][]byte
@@ -414,9 +426,12 @@ func TestLogoutWebhookRefreshesMetadataBetweenPinAndFirstWrite(t *testing.T) {
 		job:      &instance_model.QRLogoutNotification{NotificationConfirmedDestinations: "{}"},
 		instance: &instance_model.Instance{Events: "CONNECTION", Webhook: "https://example.invalid/logout"},
 		pin: func(body string) string {
-			metadataAvailable = true
+			if !afterFinalization {
+				metadataAvailable = true
+			}
 			return body
 		},
+		finalize: func() { metadataAvailable = true },
 		metadata: func() *bool {
 			if metadataAvailable {
 				return &known
