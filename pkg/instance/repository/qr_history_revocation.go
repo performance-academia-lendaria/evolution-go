@@ -160,6 +160,12 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err != nil {
 			return err
 		}
+		if !updated {
+			updated, err = resolveRevokedQRPairing(tx, job, reason)
+			if err != nil {
+				return err
+			}
+		}
 		notificationFields, err = qrLogoutSchemaPresent(tx)
 		if err != nil {
 			return err
@@ -306,6 +312,26 @@ func markQRHistoryRevocationOffline(tx *gorm.DB, job instance_model.QRHistoryRev
 	result := qrRevokedAssignment(tx, job).
 		Where("connected IS DISTINCT FROM false OR disconnect_reason IS DISTINCT FROM ?", reason).
 		Updates(map[string]any{"connected": false, "disconnect_reason": reason})
+	return result.RowsAffected == 1, result.Error
+}
+
+func resolveRevokedQRPairing(tx *gorm.DB, job instance_model.QRHistoryRevocation, reason string) (bool, error) {
+	// Attribute this exact pending credential to the instance for the offline
+	// notice and revocation fence, without ever reporting it as connected.
+	result := tx.Table("instances").
+		Where("id = ? AND client_name = ? AND pending_pairing_jid = ?", job.InstanceID, job.ClientName, job.JID).
+		Where(`pending_pairing_checkpoint->>'auth_store_id' = ? AND pending_pairing_checkpoint->>'auth_generation' = ?
+			AND pending_pairing_checkpoint->>'credential_fingerprint' = ?`, job.AuthStoreID.String(), job.AuthGeneration.String(), job.CredentialFingerprint).
+		Where("pending_pairing_checkpoint->>'phase' = ? AND pending_pairing_checkpoint->>'rollback_known' IS DISTINCT FROM 'true'",
+			instance_model.QRPairingCanConfirm).
+		Where(`((qr_auth_store_id IS NULL AND qr_auth_generation IS NULL AND qr_credential_fingerprint IS NULL)
+			OR (jid = ? AND qr_auth_store_id = ? AND qr_auth_generation = ? AND qr_credential_fingerprint = ?))
+		`, job.JID, job.AuthStoreID, job.AuthGeneration, job.CredentialFingerprint).
+		Updates(map[string]any{
+			"pending_pairing_jid": nil, "pending_pairing_checkpoint": nil, "qrcode": "",
+			"connected": false, "disconnect_reason": reason, "jid": job.JID,
+			"qr_auth_store_id": job.AuthStoreID, "qr_auth_generation": job.AuthGeneration, "qr_credential_fingerprint": job.CredentialFingerprint,
+		})
 	return result.RowsAffected == 1, result.Error
 }
 

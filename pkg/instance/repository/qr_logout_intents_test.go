@@ -78,6 +78,43 @@ func insertQRLogoutIntentFixture(t *testing.T, db *gorm.DB, owner string) instan
 	}
 }
 
+func TestQRLogoutRevokesOnlyTheMatchingRecoveredPairing(t *testing.T) {
+	for _, matches := range []bool{true, false} {
+		name := "matching credential"
+		if !matches {
+			name = "replacement credential"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := newQRLogoutIntentTestDB(t)
+			proof := insertQRLogoutIntentFixture(t, db, "pending-logout-"+uuid.NewString())
+			fingerprint := proof.CredentialFingerprint
+			if !matches {
+				fingerprint = strings.Repeat("b", 64)
+			}
+			if err := db.Exec(`UPDATE instances SET jid = '', connected = false,
+				qr_auth_store_id = NULL, qr_auth_generation = NULL, qr_credential_fingerprint = NULL,
+				pending_pairing_jid = ?, pending_pairing_checkpoint = jsonb_build_object(
+					'attempt_id', ?::text, 'phase', 'can_confirm', 'auth_store_id', ?::text,
+					'auth_generation', ?::text, 'credential_fingerprint', ?::text) WHERE id = ?`,
+				proof.JID, uuid.NewString(), proof.AuthStoreID, proof.AuthGeneration, fingerprint, proof.InstanceID).Error; err != nil {
+				t.Fatal(err)
+			}
+			repo := NewInstanceRepository(db)
+			if updated, err := repo.RecordQRHistoryRevocation(t.Context(), proof, "LoggedOut"); err != nil || updated != matches {
+				t.Fatalf("logout did not resolve the expected pending credential: updated=%t, err=%v", updated, err)
+			}
+			instance, err := repo.GetInstanceByID(proof.InstanceID.String())
+			if err != nil || instance.Connected || (instance.PendingPairingCheckpoint == nil) != matches {
+				t.Fatalf("logout changed the wrong checkpoint or left the instance connected: %+v, %v", instance, err)
+			}
+			notice, err := repo.ClaimQRLogoutNotification(t.Context(), proof.ClientName, time.Minute)
+			if err != nil || (notice != nil) != matches {
+				t.Fatalf("logout queued a notice for the wrong credential: %+v, %v", notice, err)
+			}
+		})
+	}
+}
+
 func rejectQRLogoutIntentSchedule(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.Exec(`CREATE FUNCTION reject_test_intent_schedule() RETURNS trigger LANGUAGE plpgsql AS $$

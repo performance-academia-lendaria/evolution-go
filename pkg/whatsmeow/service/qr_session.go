@@ -258,7 +258,7 @@ func (mycli *MyClient) publishReceiptSocket(jid string) bool {
 func (mycli *MyClient) persistReceiptSession(jid string) error {
 	run := mycli.run
 	proof := run.receiptSession.restored
-	if proof == nil {
+	if proof == nil || proof.ID != uuid.Nil {
 		return mycli.persistQRPairing(jid)
 	}
 	if proof.JID.String() != jid || qrauth.Fingerprint(mycli.WAClient.Store) != proof.Fingerprint {

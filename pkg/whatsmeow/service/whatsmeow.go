@@ -22,7 +22,6 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
-	"github.com/google/uuid"
 	_ "github.com/lib/pq"
 	"github.com/patrickmn/go-cache"
 	"github.com/skip2/go-qrcode"
@@ -764,9 +763,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			} else {
 				run.receiptSession.authIdentity = *receiptIdentity
 			}
-			if recoveredProof != nil && recoveredProof.ID == uuid.Nil {
-				run.receiptSession.restored = recoveredProof
-			}
+			run.receiptSession.restored = recoveredProof
 			client.SynchronousAck = true
 			client.EnableDecryptedEventBuffer = true
 			client.ManualHistorySyncDownload = true

@@ -256,7 +256,7 @@ func terminalQRPairingError(err error) bool {
 func (mycli *MyClient) terminalPairingConfirmation(err error) bool {
 	session := mycli.run.receiptSession
 	return terminalQRPairingError(err) ||
-		(session != nil && session.restored != nil && errors.Is(err, qrauth.ErrPairingProof))
+		(session != nil && session.restored != nil && session.restored.ID == uuid.Nil && errors.Is(err, qrauth.ErrPairingProof))
 }
 
 func (mycli *MyClient) hasConfirmedPairing(jid string) bool {
