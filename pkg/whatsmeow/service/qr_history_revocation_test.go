@@ -1159,6 +1159,29 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 			t.Fatalf("the fallback lock rolled back the offline update: %v", err)
 		}
 	})
+	t.Run("the only notice keeps the remaining write budget", func(t *testing.T) {
+		if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", saved.InstanceID).Error; err != nil {
+			t.Fatal(err)
+		}
+		lock := db.Begin()
+		if err := lock.Exec("SELECT 1 FROM qr_logout_fallbacks WHERE instance_id = ? FOR UPDATE", saved.InstanceID).Error; err != nil {
+			lock.Rollback()
+			t.Fatal(err)
+		}
+		released := make(chan error, 1)
+		time.AfterFunc(650*time.Millisecond, func() { released <- lock.Rollback().Error })
+		deadline, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		onlyCopy := saved
+		onlyCopy.AuthNoticeRetained = false
+		updated, err := repo.RecordQRHistoryRevocation(deadline, onlyCopy, historyRevocationReason.String())
+		if releaseErr := <-released; releaseErr != nil {
+			t.Fatal(releaseErr)
+		}
+		if !updated || err != nil {
+			t.Fatalf("the only fallback could not use the remaining write budget: %v", err)
+		}
+	})
 	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at; ALTER TABLE fixture_logout_intents RENAME TO qr_logout_intents").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -1219,6 +1242,21 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 		if rows, err := repo.PendingQRLogoutFallbacks(ctx, saved.ClientName); err != nil || len(rows) != 1 {
 			t.Fatalf("the stale relay discarded newer metadata: %v", err)
 		}
+		t.Run("busy metadata lets the worker release the lease", func(t *testing.T) {
+			lock := db.Begin()
+			defer lock.Rollback()
+			if err := lock.Exec("LOCK TABLE qr_logout_fallbacks IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+				t.Fatal(err)
+			}
+			read, cancel := context.WithTimeout(t.Context(), 350*time.Millisecond)
+			defer cancel()
+			err := repo.WithQRLogoutAssignment(read, job, func(_ *instance_model.Instance, _ *bool) error {
+				return errors.New("the locked metadata could not be read")
+			})
+			if !errors.Is(err, instance_repository.ErrQRLogoutMetadataBusy) || read.Err() != nil {
+				t.Fatalf("metadata lock did not leave time to retry the claim: %v", err)
+			}
+		})
 		if err := repo.WithQRLogoutAssignment(ctx, job, func(_ *instance_model.Instance, value *bool) error {
 			if value == nil || !*value {
 				return errors.New("the claimed notification did not recover the newer metadata")
