@@ -96,6 +96,7 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 	}
 	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, historyRevocationSaveTimeout)
+	job.AuthNoticeRetained = metadataSaved
 	_, err := repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
 	cancel()
 	if err == nil {
@@ -200,6 +201,15 @@ func (w *whatsmeowService) resumeQRLogoutFallbacks(ctx context.Context, owner st
 		_, err := w.instanceRepository.RecordQRHistoryRevocation(save, job, historyRevocationReason.String())
 		cancel()
 		if err == nil {
+			check, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+			var scheduled bool
+			scheduled, err = w.instanceRepository.HasScheduledQRLogoutNotification(check, job)
+			stop()
+			if err == nil && !scheduled {
+				continue
+			}
+		}
+		if err == nil {
 			clear, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 			err = w.instanceRepository.ClearQRLogoutFallback(clear, job)
 			stop()
@@ -222,7 +232,7 @@ func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, aut
 	revocation := instance_model.QRHistoryRevocation{
 		InstanceID: job.InstanceID, AuthStoreID: job.Proof.StoreID, AuthGeneration: job.Proof.Generation,
 		JID: job.Proof.JID.String(), CredentialFingerprint: job.Proof.Fingerprint, ClientName: owner,
-		OnConnect: job.OnConnect, NotifyLogout: !w.config.QRReceiptSchemasUnavailable,
+		OnConnect: job.OnConnect, NotifyLogout: !w.config.QRReceiptSchemasUnavailable, AuthNoticeRetained: true,
 	}
 	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, historyRevocationSaveTimeout)

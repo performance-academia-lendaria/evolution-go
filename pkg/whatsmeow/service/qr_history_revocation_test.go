@@ -1107,14 +1107,52 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 	if err := db.Create(&instance).Error; err != nil {
 		t.Fatal(err)
 	}
+	proof := instance_model.QRHistoryRevocation{
+		InstanceID: id, AuthStoreID: uuid.New(), AuthGeneration: uuid.New(), JID: instance.Jid,
+		CredentialFingerprint: strings.Repeat("b", 64), ClientName: owner, NotifyLogout: true,
+	}
 	if err := db.Exec("UPDATE instances SET qr_auth_store_id = ?, qr_auth_generation = ?, qr_credential_fingerprint = ? WHERE id = ?",
-		uuid.New(), uuid.New(), strings.Repeat("b", 64), id).Error; err != nil {
+		proof.AuthStoreID, proof.AuthGeneration, proof.CredentialFingerprint, id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RecordQRLogoutFallback(ctx, proof); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN notification_due_at TO fixture_due_at; ALTER TABLE qr_logout_intents RENAME TO fixture_logout_intents").Error; err != nil {
 		t.Fatal(err)
 	}
 	killAfterQRHistoryRevocation(t, schema, id, "EVOLUTION_QR_INTERRUPT_LIVE_LOGOUT=1")
+	cfg := &config.Config{ClientName: owner, LogDirectory: t.TempDir()}
+	worker := &whatsmeowService{config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		webhookProducer: webhook_producer.NewWebhookProducer("", nil)}
+	// Polling before the outbox schema returns must keep the only notice.
+	_ = worker.resumeQRLogoutFallbacks(ctx, owner, nil)
+	if pending, err := repo.PendingQRLogoutFallbacks(ctx, owner); err != nil || len(pending) != 1 {
+		t.Fatalf("the relay discarded a notice before the outbox was ready: %v", err)
+	}
+	if err := db.Exec("ALTER TABLE qr_logout_fallbacks SET UNLOGGED").Error; err != nil {
+		t.Fatal(err)
+	}
+	saved := proof
+	saved.InstanceID = uuid.New()
+	saved.ClientName = "staged-auth-fixture"
+	saved.JID = "15551234567:48@s.whatsapp.net"
+	saved.AuthNoticeRetained = true
+	if err := db.Exec(`INSERT INTO instances (id, name, token, jid, client_name, connected,
+		qr_auth_store_id, qr_auth_generation, qr_credential_fingerprint) VALUES (?, ?, ?, ?, ?, true, ?, ?, ?)`,
+		saved.InstanceID, saved.InstanceID.String(), saved.InstanceID.String(), saved.JID, saved.ClientName,
+		saved.AuthStoreID, saved.AuthGeneration, saved.CredentialFingerprint).Error; err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := repo.RecordQRHistoryRevocation(ctx, saved, historyRevocationReason.String()); !updated || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
+		t.Fatalf("the durable auth notice did not allow the offline update: %v", err)
+	}
+	if instance, err := repo.GetInstanceByID(saved.InstanceID.String()); err != nil || instance.Connected {
+		t.Fatalf("a failed fallback write rolled back the offline update: %v", err)
+	}
+	if err := db.Exec("ALTER TABLE qr_logout_fallbacks SET LOGGED").Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at; ALTER TABLE fixture_logout_intents RENAME TO qr_logout_intents").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -1122,9 +1160,6 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 	if err := db.Where("instance_id = ?", id).Take(&staged).Error; err != nil || staged.OnConnect == nil || !*staged.OnConnect {
 		t.Fatalf("a retryable notice with its metadata was not retained: %v", err)
 	}
-	cfg := &config.Config{ClientName: owner, LogDirectory: t.TempDir()}
-	worker := &whatsmeowService{config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
-		webhookProducer: webhook_producer.NewWebhookProducer("", nil)}
 	stopClaims := make(chan struct{})
 	close(stopClaims)
 	if err := worker.resumeQRLogoutFallbacks(ctx, owner, stopClaims); err != nil {

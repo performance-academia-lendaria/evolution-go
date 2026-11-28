@@ -21,6 +21,7 @@ type QRHistoryRevocation struct {
 	NotificationDueAt     *time.Time `gorm:"-:migration"`
 	NotifyLogout          bool       `gorm:"-"`
 	LogoutHandledLive     bool       `gorm:"-"`
+	AuthNoticeRetained    bool       `gorm:"-"`
 }
 
 func (QRHistoryRevocation) TableName() string { return "qr_history_revocations" }

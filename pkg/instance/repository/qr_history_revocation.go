@@ -103,9 +103,10 @@ func CheckQRLogoutFallbackTable(ctx context.Context, db *gorm.DB) error {
 	var allowed bool
 	err := db.Raw(`SELECT pg_catalog.has_table_privilege('qr_logout_fallbacks', 'SELECT')
 		AND pg_catalog.has_table_privilege('qr_logout_fallbacks', 'INSERT')
+		AND pg_catalog.has_column_privilege('qr_logout_fallbacks', 'on_connect', 'UPDATE')
 		AND pg_catalog.has_table_privilege('qr_logout_fallbacks', 'DELETE')`).Scan(&allowed).Error
 	if err == nil && !allowed {
-		return errors.New("QR fallback logout storage requires SELECT, INSERT and DELETE privileges")
+		return errors.New("QR fallback logout storage requires SELECT, INSERT, UPDATE on on_connect, and DELETE privileges")
 	}
 	if err != nil {
 		return err
@@ -152,7 +153,13 @@ func recordQRLogoutFallback(db *gorm.DB, job instance_model.QRHistoryRevocation)
 		InstanceID: job.InstanceID, AuthStoreID: job.AuthStoreID, AuthGeneration: job.AuthGeneration,
 		JID: job.JID, CredentialFingerprint: job.CredentialFingerprint, ClientName: job.ClientName, OnConnect: job.OnConnect,
 	}
-	insert := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+	insert := db.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "instance_id"}, {Name: "auth_store_id"}, {Name: "auth_generation"},
+			{Name: "jid"}, {Name: "credential_fingerprint"}},
+		DoUpdates: clause.AssignmentColumns([]string{"on_connect"}),
+		Where: clause.Where{Exprs: []clause.Expression{gorm.Expr(`qr_logout_fallbacks.client_name = excluded.client_name
+			AND qr_logout_fallbacks.on_connect IS NULL AND excluded.on_connect IS NOT NULL`)}},
+	}).Create(&row)
 	if insert.Error != nil || insert.RowsAffected == 1 {
 		return insert.Error
 	}
@@ -330,10 +337,15 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			pending, notificationErr = tryRecordQRLogoutIntent(tx, job, !existing)
 			if notificationErr != nil && !notificationFields {
 				// Commit the fallback with the proof while regular notice storage is missing.
-				if err := recordQRLogoutFallback(tx, job); err != nil {
-					return errors.Join(ErrQRLogoutNotificationSchema, notificationErr, err)
+				err := tx.Transaction(func(save *gorm.DB) error { return recordQRLogoutFallback(save, job) })
+				if err == nil {
+					notificationErr = nil
+				} else {
+					notificationErr = errors.Join(notificationErr, err)
+					if !job.AuthNoticeRetained {
+						return errors.Join(ErrQRLogoutNotificationSchema, notificationErr)
+					}
 				}
-				notificationErr = nil
 			}
 		}
 		if !existing {

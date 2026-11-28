@@ -270,7 +270,7 @@ func TestAuthMigrationPostgres(t *testing.T) {
 		if _, err := store.PrepareLegacyPairingIdentity(ctx); !errors.Is(err, ErrPairingProof) {
 			t.Fatalf("a read-only receipt writer could be selected: %v", err)
 		}
-		if _, err := db.ExecContext(ctx, "RESET ROLE; GRANT INSERT ON qr_auth_pairing_attempts TO "+role+"; SET ROLE "+role); err != nil {
+		if _, err := db.ExecContext(ctx, "RESET ROLE; GRANT INSERT (attempt_id,generation,jid,credential_fingerprint,status) ON qr_auth_pairing_attempts TO "+role+"; SET ROLE "+role); err != nil {
 			t.Fatal(err)
 		}
 		if recovered, err := store.PrepareLegacyPairingIdentity(ctx); err != nil || recovered != identity {

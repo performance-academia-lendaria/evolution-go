@@ -70,8 +70,9 @@ func (s *DeviceStore) PrepareLegacyPairingIdentity(ctx context.Context) (Identit
 	if s.db.Dialect == dbutil.Postgres {
 		var allowed bool
 		err := s.db.QueryRow(ctx, `SELECT COALESCE(
-			pg_catalog.has_table_privilege(pg_catalog.to_regclass('qr_auth_pairing_attempts'), 'INSERT') AND
-			pg_catalog.has_column_privilege(pg_catalog.to_regclass('qr_auth_pairing_attempts'), 'status', 'UPDATE'), false)`).Scan(&allowed)
+			pg_catalog.has_column_privilege(pg_catalog.to_regclass('qr_auth_pairing_attempts'), 'status', 'UPDATE') AND
+			(SELECT bool_and(pg_catalog.has_column_privilege(pg_catalog.to_regclass('qr_auth_pairing_attempts'), name, 'INSERT'))
+			 FROM unnest(ARRAY['attempt_id','generation','jid','credential_fingerprint','status']) AS cols(name)), false)`).Scan(&allowed)
 		if err != nil {
 			return Identity{}, err
 		}
