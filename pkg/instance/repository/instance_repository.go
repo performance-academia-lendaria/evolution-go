@@ -82,7 +82,7 @@ type InstanceRepository interface {
 	UpdateJid(userId string, jid string) error
 	GetInstancesToRestore(clientName string) ([]*instance_model.Instance, error)
 	GetAll(clientName string) ([]*instance_model.Instance, error)
-	Delete(ctx context.Context, instance *instance_model.Instance, lookup QRUnlinkCredentialLookup) (string, *instance_model.Instance, error)
+	Delete(ctx context.Context, instance *instance_model.Instance, executingHost string, lookup QRUnlinkCredentialLookup) (string, *instance_model.Instance, error)
 	GetAdvancedSettings(instanceId string) (*instance_model.AdvancedSettings, error)
 	UpdateAdvancedSettings(instanceId string, settings *instance_model.AdvancedSettings) error
 }
@@ -227,6 +227,9 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost stri
 			Take(&instance).Error; err != nil {
 			return err
 		}
+		if !instance.AllowsLegacyHost(executingHost) {
+			return gorm.ErrRecordNotFound
+		}
 		if instance.HasQRAuthProof() && !confirmedLegacyWriteLogout(&instance, jid, reason, executingHost, credential) {
 			return ErrQRPairingCredentialUncertain
 		}
@@ -234,10 +237,7 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost stri
 			if err := lockQRDevice(tx, jid); err != nil {
 				return err
 			}
-			owner = instance.ClientName
-			if owner == "" {
-				owner = executingHost
-			}
+			owner = executingHost
 			if err := retainQRLogoutCleanup(tx, id, owner, jid, credential); err != nil {
 				return err
 			}
@@ -366,15 +366,19 @@ func (i *instanceRepository) GetAll(clientName string) ([]*instance_model.Instan
 	return instances, nil
 }
 
-func (i *instanceRepository) Delete(ctx context.Context, instance *instance_model.Instance, lookup QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
+func (i *instanceRepository) Delete(ctx context.Context, instance *instance_model.Instance, executingHost string, lookup QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
+	if !instance.AllowsLegacyHost(executingHost) {
+		return "", nil, gorm.ErrRecordNotFound
+	}
 	// Use a separate deterministic command ID for the legacy endpoint. A
 	// durable tombstone prevents an old runtime from writing into a reused ID.
 	commandID := LegacyQRDeleteOperationID(instance.Id)
 	sum := sha256.Sum256([]byte(instance.Name))
 	digest := hex.EncodeToString(sum[:])
 	command := QRDelete{
-		InstanceID: instance.Id, OperationID: commandID, ClientName: instance.ClientName,
+		InstanceID: instance.Id, OperationID: commandID, ClientName: executingHost,
 		Agent: instance.Name, Fingerprint: digest, Force: true, LookupUnlinkCredential: lookup,
+		legacyOwner: &instance.ClientName,
 	}
 	return i.DeleteQR(ctx, command, nil)
 }

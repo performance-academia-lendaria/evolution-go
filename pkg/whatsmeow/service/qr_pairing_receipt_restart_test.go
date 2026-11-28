@@ -538,7 +538,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 		DeviceContainer: devices, putDevice: service.guardRecoveredDeviceSave(run, devices, *proof),
 	}
 	checkPairedReceiptSave(t, ctx, db, raw, recovered, identity)
-	if _, _, err := repo.Delete(ctx, promoted, nil); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
+	if _, _, err := repo.Delete(ctx, promoted, promoted.ClientName, nil); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
 		t.Fatalf("legacy DELETE did not preserve the protected credential: %v", err)
 	}
 	if _, err := repo.UpdateLoggedOut(id, jid, "fixture", "", instance_model.QRUnlinkCredential{}); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {

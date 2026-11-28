@@ -30,7 +30,7 @@ func (*lifecycleRepository) GetInstanceByID(id string) (*instance_model.Instance
 func (r *lifecycleRepository) GetInstanceByIDContext(_ context.Context, id string) (*instance_model.Instance, error) {
 	return r.GetInstanceByID(id)
 }
-func (*lifecycleRepository) Delete(context.Context, *instance_model.Instance, instance_repository.QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
+func (*lifecycleRepository) Delete(context.Context, *instance_model.Instance, string, instance_repository.QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
 	return instance_repository.QRDeleted, nil, nil
 }
 func (*lifecycleRepository) ReadQRDeleteReceipt(context.Context, string, string, string, string) (instance_model.QRDeleteReceipt, error) {
@@ -109,7 +109,7 @@ type legacyDeleteDeadlineRepository struct {
 	deadline time.Time
 }
 
-func (r *legacyDeleteDeadlineRepository) Delete(ctx context.Context, instance *instance_model.Instance, lookup instance_repository.QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
+func (r *legacyDeleteDeadlineRepository) Delete(ctx context.Context, instance *instance_model.Instance, _ string, lookup instance_repository.QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
 	r.deadline, _ = ctx.Deadline()
 	_, err := lookup(ctx, instance.Jid)
 	return instance_repository.QRDeleted, nil, err

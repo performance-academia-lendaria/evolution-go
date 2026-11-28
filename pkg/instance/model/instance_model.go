@@ -56,6 +56,11 @@ func (m *Instance) HasQRAuthProof() bool {
 		m.PendingPairingCheckpoint.HasQRAuthProof()
 }
 
+func (m *Instance) AllowsLegacyHost(host string) bool {
+	return m.ClientName == host || (m.PendingPairingJID == nil && m.PendingPairingCheckpoint == nil && !m.HasQRAuthProof() &&
+		(host == "" || m.ClientName == ""))
+}
+
 func (c *QRPairingCheckpoint) HasQRAuthProof() bool {
 	return c != nil && (c.AuthStoreID != nil || c.AuthGeneration != nil)
 }

@@ -253,12 +253,8 @@ func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instanc
 }
 
 func (i instances) connect(data *ConnectStruct, instance *instance_model.Instance, preserveWebhook bool) (*instance_model.Instance, string, string, error) {
-	protectedPairing := instance.PendingPairingJID != nil || instance.HasQRAuthProof()
-	if instance.ClientName != "" || protectedPairing {
-		host := i.config.ClientName
-		if instance.ClientName != host && (host != "" || protectedPairing) {
-			return nil, "", "", gorm.ErrRecordNotFound
-		}
+	if !instance.AllowsLegacyHost(i.legacyHost()) {
+		return nil, "", "", gorm.ErrRecordNotFound
 	}
 	if !whatsmeow_service.WAVersionReady() {
 		return nil, "", "", whatsmeow_service.ErrWAVersionNotReady
@@ -639,21 +635,19 @@ func (i instances) hideExpiredQR(instance *instance_model.Instance) {
 }
 
 func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDeleteReceipt, error) {
+	host := i.legacyHost()
 	instance, err := i.instanceRepository.GetInstanceByIDContext(ctx, id)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		if instanceID, parseErr := uuid.Parse(id); parseErr == nil {
-			return i.readLegacyDeleteReceipt(ctx, instanceID.String(), i.config.ClientName)
+			return i.readLegacyDeleteReceipt(ctx, instanceID.String(), host)
 		}
 	}
 	if err != nil {
 		return instance_model.QRDeleteReceipt{}, err
 	}
 
-	if instance.ClientName != "" && instance.ClientName != i.config.ClientName {
+	if !instance.AllowsLegacyHost(host) {
 		return instance_model.QRDeleteReceipt{}, gorm.ErrRecordNotFound
-	}
-	if instance.ClientName == "" && i.config != nil {
-		instance.ClientName = i.config.ClientName
 	}
 	lookup := func(ctx context.Context, jid string) (instance_model.QRUnlinkCredential, error) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -661,12 +655,12 @@ func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDele
 		return i.whatsmeowService.QRUnlinkCredential(ctx, jid)
 	}
 	err = i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
-		return i.instanceRepository.Delete(ctx, instance, lookup)
+		return i.instanceRepository.Delete(ctx, instance, host, lookup)
 	})
 	if err != nil {
 		return instance_model.QRDeleteReceipt{}, err
 	}
-	receipt, err := i.readLegacyDeleteReceipt(ctx, instance.Id, instance.ClientName)
+	receipt, err := i.readLegacyDeleteReceipt(ctx, instance.Id, host)
 	if err != nil {
 		// Relational removal committed. Let callers check the durable
 		// receipt if its current unlink state could not be read.
@@ -674,6 +668,13 @@ func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDele
 			OperationID: instance_repository.LegacyQRDeleteOperationID(instance.Id)}
 	}
 	return receipt, nil
+}
+
+func (i instances) legacyHost() string {
+	if i.config == nil {
+		return ""
+	}
+	return i.config.ClientName
 }
 
 func (i instances) readLegacyDeleteReceipt(ctx context.Context, instanceID, owner string) (instance_model.QRDeleteReceipt, error) {

@@ -114,7 +114,7 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 	if err != nil || current.Webhook != winner || current.Jid != jid || current.Proxy != "synthetic-proxy" {
 		t.Fatal("a stale pairing callback must preserve the claimed webhook")
 	}
-	if _, _, err := repository.Delete(context.Background(), current, func(context.Context, string) (instance_model.QRUnlinkCredential, error) {
+	if _, _, err := repository.Delete(context.Background(), current, current.ClientName, func(context.Context, string) (instance_model.QRUnlinkCredential, error) {
 		return instance_model.QRUnlinkCredential{Fingerprint: strings.Repeat("c", 64)}, nil
 	}); err != nil {
 		t.Fatal(err)

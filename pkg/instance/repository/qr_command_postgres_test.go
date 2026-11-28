@@ -482,7 +482,7 @@ func TestConfirmedLogoutAcknowledgesPendingAliasBeforeRemovingDevice(t *testing.
 	if outcome, _, err := repo.DeleteQR(ctx, command, func() bool { return false }); err != nil || outcome != QRDeleted {
 		t.Fatalf("could not retire the first alias: %s %v", outcome, err)
 	}
-	if _, err := repo.UpdateLoggedOut(second, jid, "confirmed logout", "", instance_model.QRUnlinkCredential{Fingerprint: credential}); err != nil {
+	if _, err := repo.UpdateLoggedOut(second, jid, "confirmed logout", owner, instance_model.QRUnlinkCredential{Fingerprint: credential}); err != nil {
 		t.Fatal(err)
 	}
 	job, err := repo.ClaimQRUnlink(ctx, owner, time.Now().UTC())
@@ -516,8 +516,7 @@ func TestLegacyLogoutRetainsCredentialCleanupAfterRestart(t *testing.T) {
 		job.UnlinkJID == nil || *job.UnlinkJID != jid || job.UnlinkCredentialFingerprint == nil || *job.UnlinkCredentialFingerprint != credential {
 		t.Fatalf("restart lost the confirmed cleanup for the original credential: %+v, %v", job, err)
 	}
-	instance.ClientName = owner
-	if outcome, _, err := restarted.Delete(ctx, instance, nil); err != nil || outcome != QRDeleted {
+	if outcome, _, err := restarted.Delete(ctx, instance, owner, nil); err != nil || outcome != QRDeleted {
 		t.Fatalf("could not retire the disconnected instance: %v", err)
 	}
 	status, err := restarted.ReadQRDeleteReceipt(ctx, id, LegacyQRDeleteOperationID(id), owner, "")
@@ -533,6 +532,39 @@ func TestLegacyLogoutRetainsCredentialCleanupAfterRestart(t *testing.T) {
 	status, err = restarted.ReadQRDeleteReceipt(ctx, id, LegacyQRDeleteOperationID(id), owner, "")
 	if err != nil || status.UnlinkPending {
 		t.Fatalf("the deletion receipt did not reflect completion of the earlier cleanup: %v", err)
+	}
+}
+
+func TestUnnamedLegacyHostCanRetireRestoredInstanceAndClaimLogoutCleanup(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	repo := NewInstanceRepository(db)
+	ctx := t.Context()
+	id, savedOwner := uuid.NewString(), uuid.NewString()
+	jid := id + ":42@s.whatsapp.net"
+	legacy := instance_model.Instance{Id: id, Name: id, Token: id, Jid: jid, ClientName: savedOwner, Connected: true}
+	if _, err := repo.Create(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if owner, err := repo.UpdateLoggedOut(id, jid, "confirmed logout", "", instance_model.QRUnlinkCredential{
+		Fingerprint: strings.Repeat("c", 64),
+	}); err != nil || owner != "" {
+		t.Fatalf("logout cleanup was assigned away from the executing host: owner=%q err=%v", owner, err)
+	}
+	restarted := NewInstanceRepository(db)
+	job, err := restarted.ClaimQRUnlink(ctx, "", time.Now().Add(time.Second))
+	if err != nil || job == nil || job.InstanceID != id || job.UnlinkCompletedAt == nil || job.UnlinkJID == nil || *job.UnlinkJID != jid {
+		t.Fatalf("unnamed restart could not claim its logout work: %+v %v", job, err)
+	}
+	restored, err := restarted.GetInstanceByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome, _, err := restarted.Delete(ctx, restored, "", nil); err != nil || outcome != QRDeleted {
+		t.Fatalf("legacy deletion of the restored instance failed: %q %v", outcome, err)
+	}
+	receipt, err := restarted.ReadQRDeleteReceipt(ctx, id, LegacyQRDeleteOperationID(id), "", "")
+	if err != nil || !receipt.UnlinkPending {
+		t.Fatalf("legacy deletion hid its pending work from the executing host: %+v %v", receipt, err)
 	}
 }
 
