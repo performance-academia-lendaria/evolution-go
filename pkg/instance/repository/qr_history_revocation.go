@@ -182,7 +182,8 @@ func (i *instanceRepository) PendingQRLogoutFallbacks(ctx context.Context, owner
 
 func (i *instanceRepository) ClearQRLogoutFallback(ctx context.Context, job instance_model.QRHistoryRevocation) error {
 	db := i.db.WithContext(ctx)
-	return qrLogoutFallbackScope(db, job).Delete(&instance_model.QRLogoutFallback{}).Error
+	return qrLogoutFallbackScope(db, job).Where("on_connect IS NOT DISTINCT FROM ?", job.OnConnect).
+		Delete(&instance_model.QRLogoutFallback{}).Error
 }
 
 func qrReceiptRevocationComplete(tx *gorm.DB, instance *instance_model.Instance) (bool, error) {
@@ -337,7 +338,8 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			pending, notificationErr = tryRecordQRLogoutIntent(tx, job, !existing)
 			if notificationErr != nil && !notificationFields {
 				// Commit the fallback with the proof while regular notice storage is missing.
-				err := tx.Transaction(func(save *gorm.DB) error { return recordQRLogoutFallback(save, job) })
+				err := withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutFallbackBudgetDivisor,
+					qrLogoutRevocationCommitReserve, func(save *gorm.DB) error { return recordQRLogoutFallback(save, job) })
 				if err == nil {
 					notificationErr = nil
 				} else {

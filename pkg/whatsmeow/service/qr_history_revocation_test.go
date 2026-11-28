@@ -1130,9 +1130,6 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 	if pending, err := repo.PendingQRLogoutFallbacks(ctx, owner); err != nil || len(pending) != 1 {
 		t.Fatalf("the relay discarded a notice before the outbox was ready: %v", err)
 	}
-	if err := db.Exec("ALTER TABLE qr_logout_fallbacks SET UNLOGGED").Error; err != nil {
-		t.Fatal(err)
-	}
 	saved := proof
 	saved.InstanceID = uuid.New()
 	saved.ClientName = "staged-auth-fixture"
@@ -1144,15 +1141,24 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 		saved.AuthStoreID, saved.AuthGeneration, saved.CredentialFingerprint).Error; err != nil {
 		t.Fatal(err)
 	}
-	if updated, err := repo.RecordQRHistoryRevocation(ctx, saved, historyRevocationReason.String()); !updated || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
-		t.Fatalf("the durable auth notice did not allow the offline update: %v", err)
-	}
-	if instance, err := repo.GetInstanceByID(saved.InstanceID.String()); err != nil || instance.Connected {
-		t.Fatalf("a failed fallback write rolled back the offline update: %v", err)
-	}
-	if err := db.Exec("ALTER TABLE qr_logout_fallbacks SET LOGGED").Error; err != nil {
+	if err := repo.RecordQRLogoutFallback(ctx, saved); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("busy fallback leaves time to commit the proof", func(t *testing.T) {
+		lock := db.Begin()
+		defer lock.Rollback()
+		if err := lock.Exec("SELECT 1 FROM qr_logout_fallbacks WHERE instance_id = ? FOR UPDATE", saved.InstanceID).Error; err != nil {
+			t.Fatal(err)
+		}
+		deadline, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
+		defer cancel()
+		if updated, err := repo.RecordQRHistoryRevocation(deadline, saved, historyRevocationReason.String()); !updated || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
+			t.Fatalf("the durable auth notice did not allow the offline update: %v", err)
+		}
+		if instance, err := repo.GetInstanceByID(saved.InstanceID.String()); err != nil || instance.Connected {
+			t.Fatalf("the fallback lock rolled back the offline update: %v", err)
+		}
+	})
 	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at; ALTER TABLE fixture_logout_intents RENAME TO qr_logout_intents").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -1192,6 +1198,36 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 	if delivered, err := worker.deliverNextQRLogout(ctx, owner); err != nil || delivered {
 		t.Fatalf("transferring the fallback published a duplicate notice: %v", err)
 	}
+	t.Run("fallback metadata arrives after scheduling", func(t *testing.T) {
+		ctx := t.Context()
+		if _, err := repo.RecordQRHistoryRevocation(ctx, saved, historyRevocationReason.String()); err != nil {
+			t.Fatal(err)
+		}
+		job, err := repo.ClaimQRLogoutNotification(ctx, saved.ClientName, time.Minute)
+		if err != nil || job == nil || job.OnConnect != nil {
+			t.Fatalf("expected to claim a notification with missing metadata: %v", err)
+		}
+		newer := saved
+		onConnect := true
+		newer.OnConnect = &onConnect
+		if err := repo.RecordQRLogoutFallback(ctx, newer); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.ClearQRLogoutFallback(ctx, saved); err != nil {
+			t.Fatal(err)
+		}
+		if rows, err := repo.PendingQRLogoutFallbacks(ctx, saved.ClientName); err != nil || len(rows) != 1 {
+			t.Fatalf("the stale relay discarded newer metadata: %v", err)
+		}
+		if err := repo.WithQRLogoutAssignment(ctx, job, func(_ *instance_model.Instance, value *bool) error {
+			if value == nil || !*value {
+				return errors.New("the claimed notification did not recover the newer metadata")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func killAfterQRHistoryRevocation(t *testing.T, schema string, id uuid.UUID, extra ...string) {
