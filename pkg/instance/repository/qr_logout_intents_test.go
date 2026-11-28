@@ -1468,13 +1468,14 @@ func TestQRLogoutIntentReservesTimeToCommitTheRevocation(t *testing.T) {
 		}
 	})
 	// The proof can still commit. Another savepoint would spend the remaining time on the connection.
-	savepoints := 0
+	intentLocked := false
 	if err := db.Callback().Raw().Before("gorm:raw").Register("test:delay_second_savepoint", func(tx *gorm.DB) {
-		if strings.HasPrefix(tx.Statement.SQL.String(), "SAVEPOINT ") {
-			savepoints++
-			if savepoints == 2 {
-				<-tx.Statement.Context.Done()
-			}
+		statement := tx.Statement.SQL.String()
+		if statement == "LOCK TABLE qr_logout_intents IN ROW EXCLUSIVE MODE NOWAIT" {
+			intentLocked = true
+		}
+		if intentLocked && strings.HasPrefix(statement, "SAVEPOINT ") {
+			<-tx.Statement.Context.Done()
 		}
 	}); err != nil {
 		t.Fatal(err)
@@ -1508,13 +1509,14 @@ func TestQRLogoutIntentCommitsBeforeAttemptingTheTransfer(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	savepoints := 0
+	intentLocked := false
 	if err := db.Callback().Raw().Before("gorm:raw").Register("test:delay_optional_transfer", func(tx *gorm.DB) {
-		if strings.HasPrefix(tx.Statement.SQL.String(), "SAVEPOINT ") {
-			savepoints++
-			if savepoints == 2 {
-				<-tx.Statement.Context.Done()
-			}
+		statement := tx.Statement.SQL.String()
+		if statement == "LOCK TABLE qr_logout_intents IN ROW EXCLUSIVE MODE NOWAIT" {
+			intentLocked = true
+		}
+		if intentLocked && strings.HasPrefix(statement, "SAVEPOINT ") {
+			<-tx.Statement.Context.Done()
 		}
 	}); err != nil {
 		t.Fatal(err)

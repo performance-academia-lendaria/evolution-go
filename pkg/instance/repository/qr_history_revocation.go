@@ -159,6 +159,9 @@ func lookupQRLogoutFallbackForReplay(tx *gorm.DB, proof instance_model.QRHistory
 		fallback, err = readQRLogoutFallback(read, proof)
 		return err
 	})
+	if qrLogoutIntentPermissionDenied(err) {
+		return nil, nil
+	}
 	if qrLogoutIntentLockUnavailable(err) {
 		return nil, ErrQRLogoutMetadataBusy
 	}
