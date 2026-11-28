@@ -295,7 +295,7 @@ func migrate(db *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0))").Error; err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
+		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}, &instance_model.QRLiveLogoutCompletion{}); err != nil {
 			return err
 		}
 		return installPairingCheckpointGuard(tx)

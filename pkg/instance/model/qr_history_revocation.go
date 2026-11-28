@@ -24,3 +24,14 @@ type QRHistoryRevocation struct {
 }
 
 func (QRHistoryRevocation) TableName() string { return "qr_history_revocations" }
+
+// QRLiveLogoutCompletion records an admitted live notice while the outbox
+// schema is unavailable. It is installed with the base instance tables.
+type QRLiveLogoutCompletion struct {
+	InstanceID            uuid.UUID `gorm:"primaryKey;type:uuid"`
+	AuthStoreID           uuid.UUID `gorm:"primaryKey;type:uuid"`
+	AuthGeneration        uuid.UUID `gorm:"primaryKey;type:uuid"`
+	JID                   string    `gorm:"primaryKey;column:jid"`
+	CredentialFingerprint string    `gorm:"primaryKey"`
+	ClientName            string    `gorm:"not null;index"`
+}

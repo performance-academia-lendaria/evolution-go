@@ -73,9 +73,12 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, disp
 			case !emitLive:
 				w.deferredHistoryRevocations.LoadOrStore(key, job)
 			case errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema), errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema):
-				// Preserve that the live path already took the notice.
 				job.NotifyLogout = false
 				job.LogoutHandledLive = true
+				save, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), historyDatabaseTimeout)
+				saveErr := mycli.instanceRepository.RecordQRLiveLogoutCompletion(save, job.QRHistoryRevocation)
+				cancel()
+				err = errors.Join(err, saveErr)
 				w.deferredHistoryRevocations.Store(key, job)
 			}
 		}
@@ -110,6 +113,13 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 	save, cancel := context.WithTimeout(ctx, historyRevocationSaveTimeout)
 	current, err := repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
 	cancel()
+	if err != nil && job.LogoutHandledLive {
+		// Keep the admitted live notice across the offline migration even if
+		// the first write failed or the final notification columns are missing.
+		retry, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+		err = errors.Join(err, repo.RecordQRLiveLogoutCompletion(retry, job.QRHistoryRevocation))
+		stop()
+	}
 	authMayReconcile := proofSaved || (errors.Is(authErr, dbutil.ErrTxnCommit) && !errors.Is(authErr, qrauth.ErrPairingRolledBack))
 	if err == nil {
 		return true, false, nil
@@ -174,6 +184,11 @@ func (w *whatsmeowService) ResumeQRHistoryRevocations(ctx context.Context) {
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		w.retryDeferredHistoryRevocations(ctx)
+		if !w.config.QRReceiptSchemasUnavailable {
+			if err := w.resumeQRLiveLogoutCompletions(ctx, owner); err != nil && ctx.Err() == nil {
+				w.loggerWrapper.GetLogger(owner).LogWarn("QR live logout completion remains pending")
+			}
+		}
 		if auth != nil {
 			if err := w.reconcileQRHistoryRevocation(ctx, auth, owner); err != nil && ctx.Err() == nil {
 				w.loggerWrapper.GetLogger(owner).LogWarn("QR history revocation reconciliation remains pending")
@@ -188,6 +203,32 @@ func (w *whatsmeowService) ResumeQRHistoryRevocations(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (w *whatsmeowService) resumeQRLiveLogoutCompletions(ctx context.Context, owner string) error {
+	read, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+	pending, err := w.instanceRepository.PendingQRLiveLogoutCompletions(read, owner)
+	stop()
+	if err != nil {
+		return err
+	}
+	var failures error
+	for _, job := range pending {
+		if ctx.Err() != nil {
+			return errors.Join(failures, ctx.Err())
+		}
+		job.LogoutHandledLive = true
+		save, cancel := context.WithTimeout(ctx, historyRevocationSaveTimeout)
+		_, err := w.instanceRepository.RecordQRHistoryRevocation(save, job, historyRevocationReason.String())
+		cancel()
+		if err == nil {
+			clear, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+			err = w.instanceRepository.ClearQRLiveLogoutCompletion(clear, job)
+			stop()
+		}
+		failures = errors.Join(failures, err)
+	}
+	return failures
 }
 
 func (w *whatsmeowService) reconcileQRHistoryRevocation(ctx context.Context, auth *qrauth.DeviceStore, owner string) error {

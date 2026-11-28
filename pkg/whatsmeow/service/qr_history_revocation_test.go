@@ -120,7 +120,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Exec("DROP SCHEMA " + identifier + " CASCADE")
-	if err := db.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
+	if err := db.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}, &instance_model.QRLiveLogoutCompletion{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.AutoMigrate(&instance_model.QRInstanceState{}, &instance_model.QRAuthStoreBinding{}); err != nil {
@@ -458,6 +458,16 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if retry := pending.(deferredHistoryRevocation); retry.NotifyLogout {
 				t.Fatal("the revocation retry would queue another notification")
 			}
+			assignment, err := repo.GetInstanceByID(id.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.WithQRPromotedDevice(ctx, assignment, func() error {
+				t.Fatal("the live completion let a revoked credential reconnect before either outbox returned")
+				return nil
+			}); !errors.Is(err, instance_repository.ErrQRHistoryRevoked) {
+				t.Fatalf("the live completion did not fence the revoked credential: %v", err)
+			}
 			if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_revocation_outbox RENAME TO qr_auth_history_revocation_outbox"); err != nil {
 				t.Fatal(err)
 			}
@@ -480,7 +490,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if _, pending := recovery.deferredHistoryRevocations.Load(key); !pending {
 				t.Fatal("the completion was dropped while the notification schema was unavailable")
 			}
-			assignment, err := repo.GetInstanceByID(id.String())
+			assignment, err = repo.GetInstanceByID(id.String())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -501,9 +511,13 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at; ALTER TABLE fixture_logout_intents RENAME TO qr_logout_intents").Error; err != nil {
 				t.Fatal(err)
 			}
-			recovery.retryDeferredHistoryRevocations(ctx)
-			if _, pending := recovery.deferredHistoryRevocations.Load(key); pending {
-				t.Fatal("the completed notice remained pending after the migration")
+			// A fresh service has no in-memory retry after the offline migration.
+			recovery = &whatsmeowService{config: client.config, instanceRepository: repo}
+			if err := recovery.resumeQRLiveLogoutCompletions(ctx, receiptTestOwner); err != nil {
+				t.Fatal(err)
+			}
+			if completions, err := repo.PendingQRLiveLogoutCompletions(ctx, receiptTestOwner); err != nil || len(completions) != 0 {
+				t.Fatalf("the completed notice remained pending after the migration: %v", err)
 			}
 			if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_history_revocation_outbox SET retry_at = 0 WHERE instance_id = $1", id); err != nil {
 				t.Fatal(err)
