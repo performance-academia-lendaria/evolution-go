@@ -464,7 +464,7 @@ func TestConfirmedLogoutClearsOnlyTheExpectedPairing(t *testing.T) {
 }
 
 func TestLegacyLogoutDoesNotClearAConcurrentPairingAssignment(t *testing.T) {
-	db := newQRPostgresTestDB(t)
+	db := openQRPostgresTestDB(t, "concurrent_logout_"+uuid.NewString()[:8])
 	repo := NewInstanceRepository(db)
 	id := uuid.NewString()
 	jid := "15551234567:32@s.whatsapp.net"
