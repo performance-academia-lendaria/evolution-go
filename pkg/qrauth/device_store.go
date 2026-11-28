@@ -182,12 +182,8 @@ func OpenDeviceStoreForUnlink(ctx context.Context, postgresDSN, basePath string)
 	var devices *DeviceStore
 	err := retryAuthContention(ctx, dialect, func() error {
 		opened, err := openExistingDeviceStore(postgresDSN, basePath, 0, func(dsn string) (*sql.DB, error) {
-			if legacy, inline := postgresInlineTLSDSN(dsn); inline {
-				// The legacy driver accepts PEM in the DSN. Bound the socket
-				// to this attempt, including TLS startup and transaction begin.
-				return OpenPostgresMigration(ctx, legacy)
-			}
-			return openReceiptPostgresDB(dsn)
+			// Use the same TLS settings as the live legacy credential store.
+			return OpenPostgresMigration(ctx, dsn)
 		})
 		if err != nil {
 			return err

@@ -12,6 +12,7 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
 	"go.mau.fi/whatsmeow"
@@ -170,6 +171,63 @@ func TestExactConnectRequiresAnOwningHost(t *testing.T) {
 	svc = instances{config: &config.Config{ClientName: "another-host"}, instanceRepository: &lifecycleRepository{}}
 	if _, _, _, err := svc.ConnectByID(&ConnectStruct{}, "exact"); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("a foreign host may not start exact provisioning: %v", err)
+	}
+}
+
+type legacyConnectRepository struct {
+	lifecycleRepository
+	configured instance_model.Instance
+}
+
+func (r *legacyConnectRepository) UpdateConnectionSettings(_ context.Context, desired *instance_model.Instance, _ bool) error {
+	r.configured = *desired
+	return nil
+}
+
+type legacyConnectRuntime struct {
+	lifecycleService
+	started string
+}
+
+func (r *legacyConnectRuntime) StartConfiguredInstance(id string) error {
+	r.started = id
+	return nil
+}
+
+func TestLegacyConnectCanConfigureRestoredInstanceOnUnnamedHost(t *testing.T) {
+	if os.Getenv("EVOLUTION_LEGACY_CONNECT_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLegacyConnectCanConfigureRestoredInstanceOnUnnamedHost$")
+		cmd.Env = append(os.Environ(), "EVOLUTION_LEGACY_CONNECT_CHILD=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("initialized connection test: %v\n%s", err, output)
+		}
+		return
+	}
+	cfg := &config.Config{LogDirectory: t.TempDir(), WhatsappVersionMajor: 2, WhatsappVersionMinor: 3000, WhatsappVersionPatch: 1052878631}
+	if err := whatsmeow_service.InitializeWAVersion(cfg); err != nil {
+		t.Fatal(err)
+	}
+	repo := &legacyConnectRepository{}
+	runtime := &legacyConnectRuntime{}
+	svc := instances{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg), instanceRepository: repo, whatsmeowService: runtime}
+	instance := instance_model.Instance{Id: "fixture", ClientName: "saved-host", Connected: true, Jid: "15551234567:3@s.whatsapp.net"}
+	data := &ConnectStruct{WebhookUrl: "http://fixture.invalid", Subscribe: []string{"CONNECTION"}}
+	if _, _, _, err := svc.Connect(data, &instance); err != nil {
+		t.Fatalf("unnamed legacy host could not update its restored instance: %v", err)
+	}
+	if repo.configured.ClientName != "saved-host" || repo.configured.Webhook != data.WebhookUrl ||
+		repo.configured.Events != "CONNECTION" || runtime.started != instance.Id {
+		t.Fatal("the legacy webhook or subscriptions were not applied")
+	}
+	pending := instance.Jid
+	instance.PendingPairingJID = &pending
+	if _, _, _, err := svc.Connect(data, &instance); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("unnamed host accessed a foreign pending pairing: %v", err)
+	}
+	instance.PendingPairingJID = nil
+	svc.config.ClientName = "other-host"
+	if _, _, _, err := svc.Connect(data, &instance); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("named host accessed a foreign instance: %v", err)
 	}
 }
 

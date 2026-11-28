@@ -253,7 +253,9 @@ func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instanc
 }
 
 func (i instances) connect(data *ConnectStruct, instance *instance_model.Instance, preserveWebhook bool) (*instance_model.Instance, string, string, error) {
-	if instance.ClientName != "" && instance.ClientName != i.config.ClientName {
+	bothHostsNamed := i.config.ClientName != "" && instance.ClientName != ""
+	protectedPairing := instance.PendingPairingJID != nil || instance.HasQRAuthProof()
+	if instance.ClientName != i.config.ClientName && (bothHostsNamed || protectedPairing) {
 		return nil, "", "", gorm.ErrRecordNotFound
 	}
 	if !whatsmeow_service.WAVersionReady() {

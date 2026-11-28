@@ -13,6 +13,9 @@ import (
 // OpenPostgresMigration uses the same configuration parser as the credential store.
 // Closing the socket on cancellation also interrupts lib/pq during startup and BEGIN.
 func OpenPostgresMigration(ctx context.Context, dsn string) (*sql.DB, error) {
+	if normalized, inline := postgresInlineTLSDSN(dsn); inline {
+		dsn = normalized
+	}
 	connector, err := pq.NewConnector(dsn)
 	if err != nil {
 		return nil, errors.New("invalid PostgreSQL device store configuration")

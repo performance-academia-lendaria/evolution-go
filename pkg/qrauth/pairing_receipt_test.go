@@ -198,17 +198,52 @@ func TestUnlinkPostgresUsesLegacyInlineTLS(t *testing.T) {
 		"sslmode": {"require"}, "sslinline": {"true"}, "sslrootcert": {string(certificatePEM)},
 		"sslcert": {string(certificatePEM)}, "sslkey": {string(keyPEM)},
 	}
-	var databaseErr *pq.Error
-	if err := checkUnlinkTLSFixture(t, certificate, params); !errors.As(err, &databaseErr) || databaseErr.Code != "42P01" {
-		t.Fatalf("unlink did not reach the SDK table check using inline TLS: %v", err)
+	unlink := func(ctx context.Context, dsn string) error {
+		devices, err := OpenDeviceStoreForUnlink(ctx, dsn, "")
+		if devices != nil {
+			_ = devices.Close()
+		}
+		return err
 	}
-	params.Set("sslrootcert", "invalid fixture PEM")
-	if err := checkUnlinkTLSFixture(t, certificate, params); err == nil || !strings.Contains(err.Error(), "parse pem in sslrootcert") {
-		t.Fatalf("unlink did not reject the invalid inline CA in require mode: %v", err)
+	for _, path := range []struct {
+		name string
+		open func(context.Context, string) error
+	}{
+		{"unlink", unlink},
+		{"migration", func(ctx context.Context, dsn string) error {
+			db, err := OpenPostgresMigration(ctx, dsn)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			_, err = db.ExecContext(ctx, "SELECT jid FROM whatsmeow_device WHERE false")
+			return err
+		}},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			params.Set("sslrootcert", string(certificatePEM))
+			var databaseErr *pq.Error
+			if err := checkPostgresTLSFixture(t, certificate, params, path.open); !errors.As(err, &databaseErr) || databaseErr.Code != "42P01" {
+				t.Fatalf("the connection did not reach the SDK table check using inline TLS: %v", err)
+			}
+			params.Set("sslrootcert", "invalid fixture PEM")
+			if err := checkPostgresTLSFixture(t, certificate, params, path.open); err == nil || !strings.Contains(err.Error(), "parse pem in sslrootcert") {
+				t.Fatalf("the connection did not reject the invalid inline CA in require mode: %v", err)
+			}
+		})
 	}
+
+	t.Run("an absent optional client certificate is ignored", func(t *testing.T) {
+		params := url.Values{"sslmode": {"require"}, "sslcert": {filepath.Join(t.TempDir(), "unused-client.crt")}}
+		err := checkPostgresTLSFixture(t, certificate, params, unlink)
+		var databaseErr *pq.Error
+		if !errors.As(err, &databaseErr) || databaseErr.Code != "42P01" {
+			t.Fatalf("the optional client certificate prevented access to the SDK table: %v", err)
+		}
+	})
 }
 
-func checkUnlinkTLSFixture(t *testing.T, certificate tls.Certificate, params url.Values) error {
+func checkPostgresTLSFixture(t *testing.T, certificate tls.Certificate, params url.Values, check func(context.Context, string) error) error {
 	t.Helper()
 	peer, err := net.Listen("tcp", "127.0.0.1:0")
 	if errors.Is(err, os.ErrPermission) {
@@ -232,10 +267,7 @@ func checkUnlinkTLSFixture(t *testing.T, certificate tls.Certificate, params url
 	dsn := (&url.URL{Scheme: "postgresql", User: url.User("fixture"), Host: peer.Addr().String(), Path: "/fixture", RawQuery: params.Encode()}).String()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	devices, err := OpenDeviceStoreForUnlink(ctx, dsn, "")
-	if devices != nil {
-		_ = devices.Close()
-	}
+	err = check(ctx, dsn)
 	_ = peer.Close()
 	<-server
 	return err
