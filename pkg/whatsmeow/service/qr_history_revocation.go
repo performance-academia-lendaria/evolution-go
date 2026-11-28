@@ -10,7 +10,6 @@ import (
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/google/uuid"
-	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
@@ -64,36 +63,16 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, disp
 	if run.pairingDevices != nil {
 		job.queue = run.pairingDevices.HistoryQueue(id, proof)
 	}
-	handedOff, liveFallback, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job)
-	var emitLive bool
-	if liveFallback && run.ctx.Err() == nil {
-		stage, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), historyDatabaseTimeout)
-		staged, stageErr := mycli.instanceRepository.StageQRLiveLogout(stage, job.QRHistoryRevocation, historyRevocationSaveTimeout)
-		cancel()
-		err = errors.Join(err, stageErr)
-		emitLive = stageErr == nil && staged && run.ctx.Err() == nil && dispatch()
-	}
+	handedOff, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job)
 	if !handedOff {
 		if w, ok := mycli.service.(*whatsmeowService); ok {
-			key := historyRevocationKey{id, proof}
-			switch {
-			case !emitLive:
-				w.deferredHistoryRevocations.LoadOrStore(key, job)
-			case errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema), errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema):
-				job.NotifyLogout = false
-				job.LogoutHandledLive = true
-				save, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), historyDatabaseTimeout)
-				saveErr := mycli.instanceRepository.RecordQRLiveLogoutCompletion(save, job.QRHistoryRevocation)
-				cancel()
-				err = errors.Join(err, saveErr)
-				w.deferredHistoryRevocations.Store(key, job)
-			}
+			w.deferredHistoryRevocations.LoadOrStore(historyRevocationKey{id, proof}, job)
 		}
 	}
-	return emitLive, err
+	return false, err
 }
 
-func persistHistoryRevocation(ctx context.Context, repo instance_repository.InstanceRepository, job deferredHistoryRevocation) (handedOff, liveFallback bool, err error) {
+func persistHistoryRevocation(ctx context.Context, repo instance_repository.InstanceRepository, job deferredHistoryRevocation) (bool, error) {
 	var authErr error
 	var metadataSaved bool
 	var proofSaved bool
@@ -110,53 +89,45 @@ func persistHistoryRevocation(ctx context.Context, repo instance_repository.Inst
 		proofSaved = authErr == nil
 		if proofSaved && job.NotifyLogout {
 			purge, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
-			// The durable workers can retry a failed purge independently of
-			// this socket. Never undo a recorded proof after an I/O error.
+			// The durable workers can retry a failed purge independently.
 			_ = job.queue.PurgeRevoked(purge)
 			cancel()
 		}
 	}
 	reason := historyRevocationReason.String()
 	save, cancel := context.WithTimeout(ctx, historyRevocationSaveTimeout)
-	current, err := repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
+	_, err := repo.RecordQRHistoryRevocation(save, job.QRHistoryRevocation, reason)
 	cancel()
-	if err != nil && job.LogoutHandledLive {
-		// Keep the admitted live notice across the offline migration even if
-		// the first write failed or the final notification columns are missing.
-		retry, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
-		err = errors.Join(err, repo.RecordQRLiveLogoutCompletion(retry, job.QRHistoryRevocation))
-		stop()
-	}
-	authMayReconcile := proofSaved || (errors.Is(authErr, dbutil.ErrTxnCommit) && !errors.Is(authErr, qrauth.ErrPairingRolledBack))
 	if err == nil {
-		return true, false, nil
+		return true, nil
 	}
-	if !job.NotifyLogout {
-		return false, false, errors.Join(err, authErr)
+	missingProof := errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema)
+	missingNotice := errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema)
+	if !job.NotifyLogout || (!missingProof && !missingNotice) {
+		return metadataSaved, errors.Join(err, authErr)
 	}
-	if errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
-		// The instance proof is already committed. If neither store can
-		// persist the notice, the matching live socket can still notify.
-		// A prior auth layout can queue a notice with unknown OnConnect.
-		return metadataSaved, current && !authMayReconcile, err
+	// A live publisher can admit a message and die before sending it. Keep
+	// the notice replayable until the ordinary outbox records its delivery.
+	retained := metadataSaved
+	if !retained {
+		stage, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+		stageErr := repo.RecordQRLogoutFallback(stage, job.QRHistoryRevocation)
+		stop()
+		retained = stageErr == nil
+		err = errors.Join(err, stageErr)
 	}
-	if job.queue != nil && errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
-		if !proofSaved {
-			// Keep the exact legacy cleanup during a staggered migration.
-			// The durable confirmation still needs to be retried.
-			purge, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
-			purgeErr := job.queue.PurgeRevoked(purge)
-			cancel()
-			if purgeErr != nil {
-				return false, false, errors.Join(err, authErr, purgeErr)
-			}
+	if missingProof {
+		if job.queue != nil && !proofSaved {
+			purge, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+			err = errors.Join(err, job.queue.PurgeRevoked(purge))
+			stop()
 		}
 		status, finish := context.WithTimeout(ctx, historyDatabaseTimeout)
-		defer finish()
-		current, statusErr := repo.MarkQRHistoryRevocationOffline(status, job.QRHistoryRevocation, reason)
-		return metadataSaved, statusErr == nil && current && !authMayReconcile, errors.Join(err, authErr, statusErr)
+		_, statusErr := repo.MarkQRHistoryRevocationOffline(status, job.QRHistoryRevocation, reason)
+		finish()
+		err = errors.Join(err, statusErr)
 	}
-	return metadataSaved, false, errors.Join(err, authErr)
+	return retained, errors.Join(err, authErr)
 }
 
 func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) {
@@ -165,7 +136,7 @@ func (w *whatsmeowService) retryDeferredHistoryRevocations(ctx context.Context) 
 			return false
 		}
 		pending := value.(deferredHistoryRevocation)
-		handedOff, _, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending)
+		handedOff, _ := persistHistoryRevocation(ctx, w.instanceRepository, pending)
 		if handedOff {
 			w.deferredHistoryRevocations.CompareAndDelete(key, value)
 		}
@@ -191,11 +162,6 @@ func (w *whatsmeowService) ResumeQRHistoryRevocations(ctx context.Context) {
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		w.retryDeferredHistoryRevocations(ctx)
-		if !w.config.QRReceiptSchemasUnavailable {
-			if err := w.resumeQRLiveLogoutCompletions(ctx, owner); err != nil && ctx.Err() == nil {
-				w.loggerWrapper.GetLogger(owner).LogWarn("QR live logout completion remains pending")
-			}
-		}
 		if auth != nil {
 			if err := w.reconcileQRHistoryRevocation(ctx, auth, owner); err != nil && ctx.Err() == nil {
 				w.loggerWrapper.GetLogger(owner).LogWarn("QR history revocation reconciliation remains pending")
@@ -212,9 +178,9 @@ func (w *whatsmeowService) ResumeQRHistoryRevocations(ctx context.Context) {
 	}
 }
 
-func (w *whatsmeowService) resumeQRLiveLogoutCompletions(ctx context.Context, owner string) error {
+func (w *whatsmeowService) resumeQRLogoutFallbacks(ctx context.Context, owner string) error {
 	read, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
-	pending, err := w.instanceRepository.PendingQRLiveLogoutCompletions(read, owner)
+	pending, err := w.instanceRepository.PendingQRLogoutFallbacks(read, owner)
 	stop()
 	if err != nil {
 		return err
@@ -230,7 +196,7 @@ func (w *whatsmeowService) resumeQRLiveLogoutCompletions(ctx context.Context, ow
 		cancel()
 		if err == nil {
 			clear, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
-			err = w.instanceRepository.ClearQRLiveLogoutCompletion(clear, job)
+			err = w.instanceRepository.ClearQRLogoutFallback(clear, job)
 			stop()
 		}
 		failures = errors.Join(failures, err)

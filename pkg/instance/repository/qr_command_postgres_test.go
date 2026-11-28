@@ -9,6 +9,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
+	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/gorm"
 )
 
@@ -532,5 +533,44 @@ func TestLegacyLogoutRetainsCredentialCleanupAfterRestart(t *testing.T) {
 	status, err = restarted.ReadQRDeleteReceipt(ctx, id, LegacyQRDeleteOperationID(id), owner, "")
 	if err != nil || status.UnlinkPending {
 		t.Fatalf("the deletion receipt did not reflect completion of the earlier cleanup: %v", err)
+	}
+}
+
+func TestConfirmedLogoutClearsAnExactRecoveredLegacyWrite(t *testing.T) {
+	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	ctx := t.Context()
+	id, owner := uuid.NewString(), uuid.NewString()
+	jid := id + ":42@s.whatsapp.net"
+	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: owner}); err != nil {
+		t.Fatal(err)
+	}
+	store, generation := uuid.New(), uuid.New()
+	checkpoint := instance_model.QRPairingCheckpoint{AttemptID: uuid.NewString(), LegacyWrite: true,
+		AuthStoreID: &store, AuthGeneration: &generation, CredentialFingerprint: strings.Repeat("c", 64)}
+	if err := repo.ReserveQRPairing(ctx, id, owner, "", jid, checkpoint.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.BeginQRPairingReceipt(ctx, id, owner, jid, checkpoint, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ResolveQRPairingReservation(ctx, id, owner, jid, checkpoint.AttemptID,
+		func(context.Context, instance_model.QRPairingCheckpoint) (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	reason := events.ConnectFailureLoggedOut.String()
+	credential := instance_model.QRUnlinkCredential{Fingerprint: checkpoint.CredentialFingerprint, AuthStore: store.String() + ":" + generation.String()}
+	wrong := credential
+	wrong.Fingerprint = strings.Repeat("d", 64)
+	if _, err := repo.UpdateLoggedOut(id, jid, reason, owner, wrong); !errors.Is(err, ErrQRPairingCredentialUncertain) {
+		t.Fatalf("a replacement credential cleared the pending assignment: %v", err)
+	}
+	if _, err := repo.UpdateLoggedOut(id, jid, "", owner, credential); !errors.Is(err, ErrQRPairingCredentialUncertain) {
+		t.Fatalf("an unconfirmed logout cleared the pending assignment: %v", err)
+	}
+	if _, err := repo.UpdateLoggedOut(id, jid, reason, owner, credential); err != nil {
+		t.Fatal(err)
+	}
+	if instance, err := repo.GetInstanceByID(id); err != nil || instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil {
+		t.Fatalf("the confirmed logout left the legacy write pending: %v", err)
 	}
 }

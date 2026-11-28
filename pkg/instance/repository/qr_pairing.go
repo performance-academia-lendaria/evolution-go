@@ -109,6 +109,18 @@ func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected 
 
 var qrPairingRejections = [...]string{events.ConnectFailureMainDeviceGone.String(), events.ConnectFailureUnknownLogout.String()}
 
+func confirmedLegacyWriteLogout(instance *instance_model.Instance, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) bool {
+	checkpoint := instance.PendingPairingCheckpoint
+	if !checkpoint.IsLegacyWrite() || checkpoint.RollbackKnown || checkpoint.Phase != instance_model.QRPairingCanConfirm ||
+		checkpoint.AuthStoreID == nil || checkpoint.AuthGeneration == nil || checkpoint.CredentialFingerprint == "" ||
+		instance.PendingPairingJID == nil || *instance.PendingPairingJID != jid || instance.ClientName != executingHost ||
+		instance.QRAuthStoreID != nil || instance.QRAuthGeneration != nil || instance.QRCredentialFingerprint != nil ||
+		reason != events.ConnectFailureLoggedOut.String() || credential.Fingerprint != checkpoint.CredentialFingerprint {
+		return false
+	}
+	return credential.AuthStore == "" || credential.AuthStore == checkpoint.AuthStoreID.String()+":"+checkpoint.AuthGeneration.String()
+}
+
 func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceID, owner string) error {
 	return i.withQRInstance(ctx, instanceID, func(tx *gorm.DB) error {
 		var current instance_model.Instance

@@ -465,10 +465,11 @@ o worker tenta a senha atual pelo mesmo proxy.
 3. Execute o candidato com `-check-qr-cutover` usando o `CLIENT_NAME`, os bancos e o arquivo de autenticação do serviço. O comando confere o contrato na configuração existente e encerra. Em caso de falha, corrija a causa antes de iniciar o candidato.
 4. Suba o candidato com o mesmo armazenamento de autenticação. Se a reconexão estiver habilitada, confirme que as sessões válidas voltaram e que o envio e o recebimento funcionam.
 
-A migração de instâncias instala `qr_live_logout_completions`. A conta de serviço
-precisa de `SELECT`, `INSERT`, `UPDATE` e `DELETE` nessa tabela. O serviço grava um
-aviso pendente antes de iniciar a entrega pelo fluxo legado quando o outbox está
-indisponível. Depois da migração, retoma os avisos cujo despacho ficou incerto.
+A migração de instâncias instala `qr_logout_fallbacks`. A conta de serviço
+precisa de `SELECT`, `INSERT` e `DELETE` nessa tabela. Se as filas normais estiverem
+indisponíveis durante a migração, o serviço guarda o aviso nessa tabela.
+Assim que a fila de entrega estiver disponível, o worker transfere o aviso e
+acompanha a entrega pelo outbox.
 
 Em hosts nomeados com os schemas de QR disponíveis, novas gravações de
 pareamento legado identificam a geração exata do banco de autenticação. Após
@@ -489,7 +490,7 @@ FROM qr_logout_intents
 WHERE client_name = :'client_name';
 
 SELECT count(*) AS pending_live_notices
-FROM qr_live_logout_completions
+FROM qr_logout_fallbacks
 WHERE client_name = :'client_name';
 
 SELECT count(*) AS pending_notifications

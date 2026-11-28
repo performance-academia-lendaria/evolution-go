@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -298,7 +299,7 @@ func migrate(db *gorm.DB) error {
 		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
 			return err
 		}
-		if err := instance_repository.EnsureQRLiveLogoutTable(tx); err != nil {
+		if err := instance_repository.EnsureQRLogoutFallbackTable(tx); err != nil {
 			return err
 		}
 		return installPairingCheckpointGuard(tx)
@@ -411,8 +412,9 @@ func installQRInstanceSchema(ctx context.Context, dsn string) error {
 }
 
 type qrSavedAuthStore struct {
-	StoreID    string
-	Generation string
+	StoreID     string
+	Generation  string
+	LegacyWrite bool
 }
 
 func readSavedQRAuthStores(ctx context.Context, db *gorm.DB, clientName string) ([]qrSavedAuthStore, error) {
@@ -422,8 +424,9 @@ func readSavedQRAuthStores(ctx context.Context, db *gorm.DB, clientName string) 
 		COALESCE(CASE WHEN i.pending_pairing_jid IS NULL THEN to_jsonb(i)->>'qr_auth_store_id'
 			ELSE i.pending_pairing_checkpoint->>'auth_store_id' END, '') AS store_id,
 		COALESCE(CASE WHEN i.pending_pairing_jid IS NULL THEN to_jsonb(i)->>'qr_auth_generation'
-			ELSE i.pending_pairing_checkpoint->>'auth_generation' END, '') AS generation
-		FROM instances i WHERE i.client_name = ? AND (i.pending_pairing_checkpoint->>'legacy_write') IS DISTINCT FROM 'true' AND (
+			ELSE i.pending_pairing_checkpoint->>'auth_generation' END, '') AS generation,
+		i.pending_pairing_jid IS NOT NULL AND COALESCE(i.pending_pairing_checkpoint->>'legacy_write' = 'true', false) AS legacy_write
+		FROM instances i WHERE i.client_name = ? AND (
 			to_jsonb(i)->>'qr_auth_store_id' IS NOT NULL OR
 			to_jsonb(i)->>'qr_auth_generation' IS NOT NULL OR
 			to_jsonb(i)->>'qr_credential_fingerprint' IS NOT NULL OR
@@ -451,7 +454,7 @@ func (err qrCutoverAuthError) Unwrap() error        { return err.cause }
 
 func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath string, stores []qrSavedAuthStore) error {
 	instances := instance_repository.NewInstanceRepository(db)
-	if err := instance_repository.CheckQRLiveLogoutTable(ctx, db); err != nil {
+	if err := instance_repository.CheckQRLogoutFallbackTable(ctx, db); err != nil {
 		return fmt.Errorf("QR cutover instance database check: %w", err)
 	}
 	if err := instances.CheckQRHistoryRevocations(ctx); err != nil {
@@ -486,10 +489,16 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 			return qrCutoverAuthError{stage: "device store identity check failed", cause: errors.New("saved receipts belong to a different authentication store or generation")}
 		}
 	}
-	if err := instances.CheckQRAuthStore(ctx, identity.StoreID, identity.Generation); err != nil {
-		return fmt.Errorf("QR cutover instance database check: %w", err)
+	if hasSavedReceiptSessions(stores) {
+		if err := instances.CheckQRAuthStore(ctx, identity.StoreID, identity.Generation); err != nil {
+			return fmt.Errorf("QR cutover instance database check: %w", err)
+		}
 	}
 	return nil
+}
+
+func hasSavedReceiptSessions(stores []qrSavedAuthStore) bool {
+	return slices.ContainsFunc(stores, func(store qrSavedAuthStore) bool { return !store.LegacyWrite })
 }
 
 func preflightQRCutover(ctx context.Context, instanceDSN, postgresAuthDSN, clientName string) error {
@@ -538,7 +547,7 @@ func configureQRHost(ctx context.Context, db *gorm.DB, cfg *config.Config, exPat
 		return err
 	}
 	if err := checkQRCutover(ctx, db, cfg.PostgresAuthDB, exPath, stores); err != nil {
-		if cfg.QRPairingReceipts || len(stores) != 0 {
+		if cfg.QRPairingReceipts || hasSavedReceiptSessions(stores) {
 			return err
 		}
 		return nil

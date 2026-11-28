@@ -323,6 +323,26 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 	if err := configureQRHost(ctx, db, cfg, basePath); err == nil || !cfg.QRReceiptSchemasUnavailable {
 		t.Fatal("cutover approved a store with a blocked binding")
 	}
+	t.Run("legacy write checks its store without enabling history", func(t *testing.T) {
+		const owner = "legacy-write-fixture"
+		pendingID := uuid.New()
+		if err := db.Exec(`INSERT INTO instances (id, client_name, pending_pairing_jid, pending_pairing_checkpoint)
+			VALUES (?, ?, '15551234567:46@s.whatsapp.net', jsonb_build_object('legacy_write', true,
+			'auth_store_id', ?::text, 'auth_generation', ?::text))`, pendingID, owner, storeID, generation).Error; err != nil {
+			t.Fatal(err)
+		}
+		stores, err := readSavedQRAuthStores(ctx, db, owner)
+		if err != nil || len(stores) != 1 || !stores[0].LegacyWrite {
+			t.Fatalf("preflight lost the legacy writer's identity: %v", err)
+		}
+		if err := checkQRCutover(ctx, db, "", basePath, stores); err != nil {
+			t.Fatalf("a legacy write depended on a history binding: %v", err)
+		}
+		stores[0].Generation = wrongGeneration.String()
+		if err := checkQRCutover(ctx, db, "", basePath, stores); !errors.Is(err, errQRCutoverAuth) {
+			t.Fatalf("preflight accepted a replacement store generation for a legacy write: %v", err)
+		}
+	})
 	if err := db.Exec("UPDATE qr_auth_store_bindings SET status = 'active' WHERE store_id = ?", storeID).Error; err != nil {
 		t.Fatal(err)
 	}

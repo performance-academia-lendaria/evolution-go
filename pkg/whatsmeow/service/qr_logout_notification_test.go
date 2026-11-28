@@ -759,6 +759,10 @@ func (r logoutDrainRepository) PromoteQRLogoutIntent(context.Context, string, *i
 	return false, nil
 }
 
+func (r logoutDrainRepository) PendingQRLogoutFallbacks(context.Context, string) ([]instance_model.QRLogoutFallback, error) {
+	return nil, nil
+}
+
 func (r logoutDrainRepository) ClaimQRLogoutNotification(context.Context, string, time.Duration) (*instance_model.QRLogoutNotification, error) {
 	select {
 	case job := <-r.jobs:

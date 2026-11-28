@@ -594,8 +594,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 	useReceipts := w.usesReceiptStore(cd.Instance)
 	legacyCheckpoint := cd.Instance.PendingPairingCheckpoint.IsLegacyWrite()
-	newLegacyWrite := !useReceipts && !w.config.QRReceiptSchemasUnavailable && strings.TrimSpace(w.config.ClientName) != "" &&
-		cd.Instance.Jid == "" && cd.Instance.PendingPairingJID == nil
+	legacyWriteAvailable := !useReceipts && !w.config.QRReceiptSchemasUnavailable && strings.TrimSpace(w.config.ClientName) != ""
+	newLegacyWrite := legacyWriteAvailable && cd.Instance.Jid == "" && cd.Instance.PendingPairingJID == nil
 	container, err := w.openCredentialStore(clientCtx, useReceipts || legacyCheckpoint || newLegacyWrite)
 	if err != nil && newLegacyWrite {
 		// DSNs accepted only by the legacy driver still use the original writer.
@@ -655,6 +655,13 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			return
 		}
 		staleJID = cd.Instance.Jid
+		if legacyWriteAvailable && !newLegacyWrite {
+			if proofStore, err := w.openCredentialStore(clientCtx, true); err == nil {
+				container = proofStore
+				run.pairingDevices = proofStore
+				newLegacyWrite = true
+			}
+		}
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] No store found. Creating new one", cd.Instance.Id)
 		deviceStore = container.NewDevice()
 

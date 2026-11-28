@@ -25,10 +25,9 @@ type InstanceRepository interface {
 	CheckQRHistoryRevocations(context.Context) error
 	WithQRActiveHistory(context.Context, *instance_model.Instance, func(*instance_model.Instance) error) error
 	RecordQRHistoryRevocation(context.Context, instance_model.QRHistoryRevocation, string) (bool, error)
-	StageQRLiveLogout(context.Context, instance_model.QRHistoryRevocation, time.Duration) (bool, error)
-	RecordQRLiveLogoutCompletion(context.Context, instance_model.QRHistoryRevocation) error
-	PendingQRLiveLogoutCompletions(context.Context, string) ([]instance_model.QRLiveLogoutCompletion, error)
-	ClearQRLiveLogoutCompletion(context.Context, instance_model.QRHistoryRevocation) error
+	RecordQRLogoutFallback(context.Context, instance_model.QRHistoryRevocation) error
+	PendingQRLogoutFallbacks(context.Context, string) ([]instance_model.QRLogoutFallback, error)
+	ClearQRLogoutFallback(context.Context, instance_model.QRHistoryRevocation) error
 	MarkQRHistoryRevocationOffline(context.Context, instance_model.QRHistoryRevocation, string) (bool, error)
 	ClaimQRHistoryRevocation(context.Context, string) (*instance_model.QRHistoryRevocation, error)
 	CompleteQRHistoryRevocation(context.Context, *instance_model.QRHistoryRevocation) error
@@ -228,7 +227,7 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost stri
 			Take(&instance).Error; err != nil {
 			return err
 		}
-		if instance.HasQRAuthProof() {
+		if instance.HasQRAuthProof() && !confirmedLegacyWriteLogout(&instance, jid, reason, executingHost, credential) {
 			return ErrQRPairingCredentialUncertain
 		}
 		if jid != "" {

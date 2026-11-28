@@ -25,9 +25,8 @@ type QRHistoryRevocation struct {
 
 func (QRHistoryRevocation) TableName() string { return "qr_history_revocations" }
 
-// QRLiveLogoutCompletion records an admitted live notice while the outbox
-// schema is unavailable. It is installed with the base instance tables.
-type QRLiveLogoutCompletion struct {
+// QRLogoutFallback retains the exact notice until the outbox schema is available.
+type QRLogoutFallback struct {
 	InstanceID            uuid.UUID `gorm:"primaryKey;type:uuid"`
 	AuthStoreID           uuid.UUID `gorm:"primaryKey;type:uuid"`
 	AuthGeneration        uuid.UUID `gorm:"primaryKey;type:uuid"`
@@ -35,14 +34,12 @@ type QRLiveLogoutCompletion struct {
 	CredentialFingerprint string    `gorm:"primaryKey"`
 	ClientName            string
 	OnConnect             *bool
-	Handled               bool
-	RetryAt               time.Time `gorm:"default:statement_timestamp()"`
 }
 
-func (q QRLiveLogoutCompletion) Revocation() QRHistoryRevocation {
+func (q QRLogoutFallback) Revocation() QRHistoryRevocation {
 	return QRHistoryRevocation{
 		InstanceID: q.InstanceID, AuthStoreID: q.AuthStoreID, AuthGeneration: q.AuthGeneration,
 		JID: q.JID, CredentialFingerprint: q.CredentialFingerprint, ClientName: q.ClientName,
-		OnConnect: q.OnConnect, NotifyLogout: !q.Handled, LogoutHandledLive: q.Handled,
+		OnConnect: q.OnConnect, NotifyLogout: true,
 	}
 }
