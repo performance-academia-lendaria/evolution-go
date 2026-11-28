@@ -555,6 +555,17 @@ func TestUnnamedLegacyHostCanRetireRestoredInstanceAndClaimLogoutCleanup(t *test
 	if err != nil || job == nil || job.InstanceID != id || job.UnlinkCompletedAt == nil || job.UnlinkJID == nil || *job.UnlinkJID != jid {
 		t.Fatalf("unnamed restart could not claim its logout work: %+v %v", job, err)
 	}
+	loggedOut, err := restarted.GetInstanceByID(id)
+	if err != nil || loggedOut.LegacyLogoutReceiptID == nil || loggedOut.LegacyLogoutReceiptID.String() != job.OperationID {
+		t.Fatalf("the instance lost the exact logout receipt: %v", err)
+	}
+	if outcome, _, err := restarted.Delete(ctx, loggedOut, "", nil); err != nil || outcome != QRDeleted {
+		t.Fatalf("the unnamed host lost delete access after confirmed logout: %q %v", outcome, err)
+	}
+	receipt, err := restarted.ReadQRDeleteReceipt(ctx, id, LegacyQRDeleteOperationID(id), "", "")
+	if err != nil || !receipt.UnlinkPending {
+		t.Fatalf("the delete receipt hid the earlier cleanup: %+v %v", receipt, err)
+	}
 	restoredID := uuid.NewString()
 	restored, err := repo.Create(instance_model.Instance{
 		Id: restoredID, Name: restoredID, Token: restoredID, Jid: restoredID + ":43@s.whatsapp.net",
@@ -576,7 +587,7 @@ func TestUnnamedLegacyHostCanRetireRestoredInstanceAndClaimLogoutCleanup(t *test
 	}); err != nil || outcome != QRDeleted {
 		t.Fatalf("legacy deletion of the restored instance failed: %q %v", outcome, err)
 	}
-	receipt, err := restarted.ReadQRDeleteReceipt(ctx, restoredID, LegacyQRDeleteOperationID(restoredID), "", "")
+	receipt, err = restarted.ReadQRDeleteReceipt(ctx, restoredID, LegacyQRDeleteOperationID(restoredID), "", "")
 	if err != nil || !receipt.UnlinkPending {
 		t.Fatalf("legacy deletion hid its pending work from the executing host: %+v %v", receipt, err)
 	}

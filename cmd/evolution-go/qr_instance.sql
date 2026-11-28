@@ -15,6 +15,7 @@ BEGIN
         ADD COLUMN IF NOT EXISTS qr_auth_store_id uuid,
         ADD COLUMN IF NOT EXISTS qr_auth_generation uuid,
         ADD COLUMN IF NOT EXISTS qr_credential_fingerprint text,
+        ADD COLUMN IF NOT EXISTS legacy_logout_receipt_id uuid,
         ADD COLUMN IF NOT EXISTS qr_lease_owner uuid,
         ADD COLUMN IF NOT EXISTS qr_lease_generation bigint NOT NULL DEFAULT 0,
         ADD COLUMN IF NOT EXISTS qr_lease_expires_at timestamptz;

@@ -337,12 +337,17 @@ const pairingCheckpointGuardDDL = `CREATE OR REPLACE FUNCTION clear_stale_pairin
 				END IF;
 				NEW.pending_pairing_checkpoint := NULL;
 			END IF;
+			IF (NEW.client_name IS DISTINCT FROM OLD.client_name OR NEW.jid IS DISTINCT FROM OLD.jid
+				OR NEW.pending_pairing_jid IS DISTINCT FROM OLD.pending_pairing_jid)
+				AND NEW.legacy_logout_receipt_id IS NOT DISTINCT FROM OLD.legacy_logout_receipt_id THEN
+				NEW.legacy_logout_receipt_id := NULL;
+			END IF;
 			RETURN NEW;
 		END;
 		$$;
 		DROP TRIGGER IF EXISTS instances_clear_stale_pairing_checkpoint ON instances;
 		CREATE TRIGGER instances_clear_stale_pairing_checkpoint
-		BEFORE UPDATE OF pending_pairing_jid, jid OR DELETE ON instances
+		BEFORE UPDATE OF pending_pairing_jid, jid, client_name OR DELETE ON instances
 		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint();`
 
 func pairingCheckpointGuardInstalled(db *gorm.DB) (bool, error) {
@@ -357,7 +362,9 @@ func pairingCheckpointGuardInstalled(db *gorm.DB) (bool, error) {
 		AND t.tgqual IS NULL AND (
 			SELECT array_agg(a.attname::text ORDER BY a.attname::text)
 			FROM pg_catalog.pg_attribute a WHERE a.attrelid = t.tgrelid AND a.attnum = ANY(t.tgattr::smallint[])
-		) = ARRAY['jid', 'pending_pairing_jid']
+		) = ARRAY['client_name', 'jid', 'pending_pairing_jid']
+		AND EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = t.tgrelid
+			AND a.attname = 'legacy_logout_receipt_id' AND NOT a.attisdropped AND a.atttypid = 'uuid'::regtype)
 	)`).Scan(&installed).Error
 	return installed, err
 }

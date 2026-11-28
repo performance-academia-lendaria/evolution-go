@@ -505,7 +505,8 @@ func (w *whatsmeowService) HasAuthenticatedSession(id, jid string) bool {
 	run := value.(*clientRun)
 	paired := run.pairedJID.Load()
 	client := run.socket.Load()
-	return paired != nil && *paired == jid && client != nil && run.live() && client.IsLoggedIn()
+	return paired != nil && *paired == jid && run.ctx.Err() == nil && !run.qrEnding.Load() &&
+		!run.remoteLogout.Load() && client.IsLoggedIn()
 }
 
 func (run *clientRun) live() bool {

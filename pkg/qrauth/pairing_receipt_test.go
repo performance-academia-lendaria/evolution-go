@@ -314,11 +314,12 @@ func TestUnlinkPostgresInlineTLSOptions(t *testing.T) {
 }
 
 func TestReceiptPostgresPreservesEscapedInlineTLSConnectionOptions(t *testing.T) {
-	config, err := receiptPostgresConfig(`host=127.0.0.1 sslmode=disable sslinline=true password=two\ words application_name='client\'s \\ label'`)
+	config, err := receiptPostgresConfig(`host=127.0.0.1 sslmode=disable sslinline=true password=two\ words application_name='client\'s \\ label' user=fixture` + "\vdbname=qr_fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.Password != "two words" || config.RuntimeParams["application_name"] != `client's \ label` {
+	if config.Password != "two words" || config.RuntimeParams["application_name"] != `client's \ label` ||
+		config.User != "fixture" || config.Database != "qr_fixture" {
 		t.Fatal("the inline TLS connector changed an escaped PostgreSQL connection parameter")
 	}
 }

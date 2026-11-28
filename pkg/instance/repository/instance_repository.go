@@ -238,8 +238,14 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost stri
 				return err
 			}
 			owner = executingHost
-			if err := retainQRLogoutCleanup(tx, id, owner, jid, credential); err != nil {
+			updates["legacy_logout_receipt_id"] = nil
+			restoredOnUnnamedHost := owner == "" && instance.ClientName != ""
+			receiptID, err := retainQRLogoutCleanup(tx, id, owner, jid, credential, restoredOnUnnamedHost)
+			if err != nil {
 				return err
+			}
+			if restoredOnUnnamedHost {
+				updates["legacy_logout_receipt_id"] = receiptID
 			}
 		}
 		return updateExistingInstance(tx.Model(&instance).Updates(updates))

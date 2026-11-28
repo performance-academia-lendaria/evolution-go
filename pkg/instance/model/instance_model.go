@@ -31,6 +31,7 @@ type Instance struct {
 	QRAuthStoreID            *uuid.UUID           `json:"-" gorm:"->;-:migration;column:qr_auth_store_id"`
 	QRAuthGeneration         *uuid.UUID           `json:"-" gorm:"->;-:migration;column:qr_auth_generation"`
 	QRCredentialFingerprint  *string              `json:"-" gorm:"->;-:migration;column:qr_credential_fingerprint"`
+	LegacyLogoutReceiptID    *uuid.UUID           `json:"-" gorm:"type:uuid"`
 
 	// Advanced Settings
 	AlwaysOnline  bool   `json:"alwaysOnline" gorm:"default:false"`

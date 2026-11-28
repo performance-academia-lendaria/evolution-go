@@ -466,8 +466,9 @@ o worker tenta a senha atual pelo mesmo proxy.
 4. Suba o candidato com o mesmo armazenamento de autenticação. Se a reconexão estiver habilitada, confirme que as sessões válidas voltaram e que o envio e o recebimento funcionam.
 
 A migração de instâncias instala o gatilho que protege checkpoints de
-pareamento de atualizações legadas e cria `qr_logout_fallbacks`. O preflight
-confere que o gatilho está ativo. A conta de serviço
+pareamento de atualizações legadas e cria `qr_logout_fallbacks`. O gatilho também
+invalida a autorização para excluir uma instância após logout quando o pareamento
+ou o host muda. O preflight confere que o gatilho está ativo. A conta de serviço
 precisa de `SELECT`, `INSERT`, `UPDATE` em `on_connect` e `DELETE` nessa tabela. Se as filas normais estiverem
 indisponíveis durante a migração, o serviço guarda o aviso nessa tabela.
 Assim que a fila de entrega estiver disponível, o worker transfere o aviso e

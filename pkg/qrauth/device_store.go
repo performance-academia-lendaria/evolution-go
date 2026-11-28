@@ -29,7 +29,7 @@ import (
 var errReceiptPostgresConfig = errors.New("invalid PostgreSQL authentication store configuration")
 
 // Consume each quoted or escaped value before looking for the next option.
-var postgresKeywordOption = regexp.MustCompile(`(?s)^[\s\pZ]*([^=\s\pZ]+)[\s\pZ]*=[\s\pZ]*('(?:[^'\\]|\\.)*'|(?:\\.|[^'\\\s\pZ])(?:\\.|[^\\\s\pZ])*|$)`)
+var postgresKeywordOption = regexp.MustCompile(`(?s)^[\s\v\pZ]*([^=\s\v\pZ]+)[\s\v\pZ]*=[\s\v\pZ]*('(?:[^'\\]|\\.)*'|(?:\\.|[^'\\\s\v\pZ])(?:\\.|[^\\\s\v\pZ])*|$)`)
 var postgresOptionEscape = regexp.MustCompile(`(?s)\\(.)`)
 var postgresOptionQuote = strings.NewReplacer(`\`, `\\`, "'", `\'`)
 

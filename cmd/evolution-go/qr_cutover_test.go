@@ -150,6 +150,23 @@ func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
 		instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil {
 		t.Fatalf("offline migration changed the existing connection or created a pairing checkpoint: %v", err)
 	}
+	t.Run("legacy writes invalidate earlier logout authority", func(t *testing.T) {
+		for _, changed := range []string{"jid = 'new-jid'", "client_name = 'other-host'"} {
+			fixture := uuid.New()
+			if err := db.Exec("INSERT INTO instances (id, jid, client_name, legacy_logout_receipt_id) VALUES (?, '', ?, ?)",
+				fixture, host, uuid.New()).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec("UPDATE instances SET "+changed+" WHERE id = ?", fixture).Error; err != nil {
+				t.Fatal(err)
+			}
+			var cleared bool
+			if err := db.Raw("SELECT legacy_logout_receipt_id IS NULL FROM instances WHERE id = ?", fixture).
+				Scan(&cleared).Error; err != nil || !cleared {
+				t.Fatalf("legacy write left earlier logout authority in place: %v", err)
+			}
+		}
+	})
 	t.Run("unverified pending unlink", func(t *testing.T) {
 		due := time.Now()
 		legacy := instance_model.QRCommand{

@@ -297,8 +297,25 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 				return ErrQRCommandConflict
 			}
 			restoredOnUnnamedHost := command.legacyOwner != nil && command.ClientName == "" && current.ClientName != ""
-			if restoredOnUnnamedHost && (current.Jid == "" || current.Jid != command.legacyJID) {
-				return ErrQRPairingCredentialUncertain
+			if restoredOnUnnamedHost {
+				if current.Jid != command.legacyJID {
+					return ErrQRPairingCredentialUncertain
+				}
+				if current.Jid == "" {
+					if current.Connected || current.LegacyLogoutReceiptID == nil {
+						return ErrQRPairingCredentialUncertain
+					}
+					logout, err := qrReceipt(tx, command.InstanceID, "delete", current.LegacyLogoutReceiptID.String())
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return ErrQRPairingCredentialUncertain
+					}
+					if err != nil {
+						return err
+					}
+					if logout.Outcome != QRKept || logout.ClientName != command.ClientName || logout.UnlinkCompletedAt == nil {
+						return ErrQRPairingCredentialUncertain
+					}
+				}
 			}
 			unlinkJID = current.Jid
 			if current.PendingPairingJID != nil {
