@@ -320,15 +320,8 @@ func checkPendingLegacyQRUnlinks(ctx context.Context, db *gorm.DB, clientName st
 	return err
 }
 
-func installPairingCheckpointGuard(tx *gorm.DB) error {
-	var exists bool
-	if err := tx.Raw(`SELECT EXISTS (
-		SELECT 1 FROM pg_trigger WHERE tgrelid = 'instances'::regclass
-		AND tgname = 'instances_clear_stale_pairing_checkpoint' AND (tgtype & 8) = 8 AND NOT tgisinternal)`).Scan(&exists).Error; err != nil || exists {
-		return err
-	}
-	// Old producers write only the JID and cannot verify this proof.
-	if err := tx.Exec(`CREATE OR REPLACE FUNCTION clear_stale_pairing_checkpoint() RETURNS trigger
+// Old producers write only the JID and cannot verify the saved pairing proof.
+const pairingCheckpointGuardDDL = `CREATE OR REPLACE FUNCTION clear_stale_pairing_checkpoint() RETURNS trigger
 		LANGUAGE plpgsql AS $$
 		BEGIN
 			IF TG_OP = 'DELETE' THEN
@@ -346,15 +339,30 @@ func installPairingCheckpointGuard(tx *gorm.DB) error {
 			END IF;
 			RETURN NEW;
 		END;
-		$$`).Error; err != nil {
-		return err
-	}
-	if err := tx.Exec("DROP TRIGGER IF EXISTS instances_clear_stale_pairing_checkpoint ON instances").Error; err != nil {
-		return err
-	}
-	return tx.Exec(`CREATE TRIGGER instances_clear_stale_pairing_checkpoint
+		$$;
+		DROP TRIGGER IF EXISTS instances_clear_stale_pairing_checkpoint ON instances;
+		CREATE TRIGGER instances_clear_stale_pairing_checkpoint
 		BEFORE UPDATE OF pending_pairing_jid, jid OR DELETE ON instances
-		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint()`).Error
+		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint();`
+
+func pairingCheckpointGuardInstalled(db *gorm.DB) (bool, error) {
+	var installed bool
+	err := db.Raw(`SELECT EXISTS (
+		SELECT 1 FROM pg_catalog.pg_trigger t
+		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+		JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+		WHERE t.tgrelid = 'instances'::regclass AND t.tgname = 'instances_clear_stale_pairing_checkpoint'
+		AND NOT t.tgisinternal AND t.tgtype = 27 AND t.tgenabled IN ('O', 'A')
+		AND p.proname = 'clear_stale_pairing_checkpoint' AND p.pronamespace = c.relnamespace
+	)`).Scan(&installed).Error
+	return installed, err
+}
+
+func installPairingCheckpointGuard(tx *gorm.DB) error {
+	if installed, err := pairingCheckpointGuardInstalled(tx); err != nil || installed {
+		return err
+	}
+	return tx.Exec(pairingCheckpointGuardDDL).Error
 }
 
 func installQRAuthSchema(ctx context.Context, postgresDSN string, createSQLite bool) error {
@@ -408,7 +416,11 @@ func installQRInstanceSchema(ctx context.Context, dsn string) error {
 	}
 	connection := stdlib.OpenDB(*target)
 	defer connection.Close()
-	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema)
+	return applyQRInstanceSchema(ctx, connection)
+}
+
+func applyQRInstanceSchema(ctx context.Context, connection *sql.DB) error {
+	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema+pairingCheckpointGuardDDL)
 }
 
 type qrSavedAuthStore struct {
@@ -465,6 +477,11 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 	}
 	if err := instance_repository.CheckQRPairingReceiptSchema(ctx, db); err != nil {
 		return fmt.Errorf("QR cutover instance database check: %w", err)
+	}
+	if installed, err := pairingCheckpointGuardInstalled(db.WithContext(ctx)); err != nil {
+		return fmt.Errorf("QR cutover pairing checkpoint guard check: %w", err)
+	} else if !installed {
+		return errors.New("QR cutover requires the pairing checkpoint guard")
 	}
 	devices, err := qrauth.OpenDeviceStoreForRevocation(postgresAuthDSN, exPath)
 	if err != nil {

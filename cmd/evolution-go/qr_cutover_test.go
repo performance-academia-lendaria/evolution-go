@@ -131,9 +131,12 @@ func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema); err != nil {
+		if err := applyQRInstanceSchema(ctx, connection); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if installed, err := pairingCheckpointGuardInstalled(db); err != nil || !installed {
+		t.Fatalf("offline migration did not install the pairing checkpoint guard: %v", err)
 	}
 	stores, err := readSavedQRAuthStores(ctx, db, host)
 	if err != nil || len(stores) != 0 {
@@ -156,7 +159,7 @@ func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
 		if err := db.Create(&legacy).Error; err != nil {
 			t.Fatal(err)
 		}
-		err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema)
+		err := applyQRInstanceSchema(t.Context(), connection)
 		if err == nil || !strings.Contains(err.Error(), "pending device unlinks without credential proof") {
 			t.Fatalf("offline migration accepted a pending unlink that cannot be retried safely: %v", err)
 		}
@@ -226,7 +229,7 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 	if err := configureQRHost(ctx, db, pendingHost, basePath); !errors.Is(err, instance_repository.ErrQRHistoryRevocationSchema) {
 		t.Fatalf("a pending receipt allowed startup before the instance migration: %v", err)
 	}
-	if err := qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema); err != nil {
+	if err := applyQRInstanceSchema(ctx, connection); err != nil {
 		t.Fatal(err)
 	}
 	id := uuid.New()
@@ -377,6 +380,11 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			name:    "instance proof column",
 			hide:    "ALTER TABLE instances RENAME COLUMN qr_credential_fingerprint TO fixture_fingerprint",
 			restore: "ALTER TABLE instances RENAME COLUMN fixture_fingerprint TO qr_credential_fingerprint",
+		},
+		{
+			name:    "pairing checkpoint guard",
+			hide:    "ALTER TABLE instances DISABLE TRIGGER instances_clear_stale_pairing_checkpoint",
+			restore: "ALTER TABLE instances ENABLE TRIGGER instances_clear_stale_pairing_checkpoint",
 		},
 		{
 			name:    "unlink receipts",

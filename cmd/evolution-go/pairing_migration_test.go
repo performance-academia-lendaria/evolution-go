@@ -7,8 +7,6 @@ import (
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
-	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
-	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -43,7 +41,7 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertQRMigrationRejectsFallbackSchema(t, target, db)
-	if err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema); err != nil {
+	if err := applyQRInstanceSchema(t.Context(), connection); err != nil {
 		t.Fatal(err)
 	}
 	// Use the previous physical layout of the instance table in this fixture.
@@ -82,7 +80,7 @@ func TestPairingMigrationPreservesExistingInstances(t *testing.T) {
 	results := make(chan error, 2)
 	for range 2 {
 		go func() {
-			results <- qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema)
+			results <- applyQRInstanceSchema(t.Context(), connection)
 		}()
 	}
 	for range 2 {
@@ -188,7 +186,7 @@ func assertQRMigrationRejectsFallbackSchema(t *testing.T, base *pgx.ConnConfig, 
 	target.RuntimeParams["search_path"] = emptySchema + "," + baseSchema
 	connection := stdlib.OpenDB(*target)
 	defer connection.Close()
-	if err := qrauth.MigratePostgres(t.Context(), connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema); err == nil {
+	if err := applyQRInstanceSchema(t.Context(), connection); err == nil {
 		t.Fatal("migration accepted an instances table from a fallback schema")
 	}
 	if db.Migrator().HasColumn("instances", "qr_lease_generation") {

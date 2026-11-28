@@ -42,6 +42,10 @@ func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
 }
 
 func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
+	inline := readInlinePostgresTLS(dsn)
+	if inline != nil {
+		dsn = inline.driverDSN
+	}
 	dsn, err := withLegacyPostgresDefaults(dsn)
 	if err != nil {
 		return nil, err
@@ -57,6 +61,11 @@ func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 		return fallback.TLSConfig != nil
 	})
 	if hasTLS {
+		if inline != nil {
+			if err := inline.configure(config); err != nil {
+				return nil, err
+			}
+		}
 		network, _ := pgconn.NetworkAddress(config.Host, config.Port)
 		if config.TLSConfig == nil && network == "tcp" {
 			return nil, errReceiptPostgresConfig
@@ -218,50 +227,104 @@ func (s *DeviceStore) GetUnlinkDevice(ctx context.Context, jid types.JID) (*stor
 	return device, err
 }
 
+type inlinePostgresTLS struct {
+	legacyDSN  string
+	driverDSN  string
+	root       string
+	clientCert string
+	clientKey  string
+}
+
 func postgresInlineTLSDSN(dsn string) (string, bool) {
+	inline := readInlinePostgresTLS(dsn)
+	if inline == nil {
+		return "", false
+	}
+	return inline.legacyDSN, true
+}
+
+func readInlinePostgresTLS(dsn string) *inlinePostgresTLS {
 	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
 		var err error
 		dsn, err = pq.ParseURL(dsn)
 		if err != nil {
-			return "", false
+			return nil
 		}
 	}
 	if !strings.Contains(dsn, "sslinline") {
-		return "", false
+		return nil
 	}
-	settings := make(map[string]string, 3)
+	settings := map[string]string{
+		"sslmode": os.Getenv("PGSSLMODE"), "sslrootcert": os.Getenv("PGSSLROOTCERT"),
+		"sslcert": os.Getenv("PGSSLCERT"), "sslkey": os.Getenv("PGSSLKEY"),
+	}
+	var driverDSN strings.Builder
 	for remaining := strings.TrimSpace(dsn); remaining != ""; {
 		option := postgresKeywordOption.FindStringSubmatch(remaining)
 		if option == nil {
-			return "", false
+			return nil
 		}
 		key, value := option[1], option[2]
 		switch key {
-		case "sslinline", "sslmode", "sslrootcert":
+		case "sslinline", "sslmode", "sslrootcert", "sslcert", "sslkey":
 			if strings.HasPrefix(value, "'") {
 				value = value[1 : len(value)-1]
 			}
 			settings[key] = postgresOptionEscape.ReplaceAllString(value, "$1")
+		default:
+			driverDSN.WriteString(strings.TrimSpace(option[0]))
+			driverDSN.WriteByte(' ')
 		}
 		remaining = strings.TrimSpace(remaining[len(option[0]):])
 	}
 	if settings["sslinline"] != "true" {
-		return "", false
+		return nil
 	}
-	mode, explicitMode := settings["sslmode"]
-	if !explicitMode {
-		mode = os.Getenv("PGSSLMODE")
+	mode, root := settings["sslmode"], settings["sslrootcert"]
+	if mode == "" {
+		mode = "require"
 	}
-	root, explicitRoot := settings["sslrootcert"]
-	if !explicitRoot {
-		root = os.Getenv("PGSSLROOTCERT")
-	}
-	if root != "" && (mode == "" || mode == "require") {
+	if root != "" && mode == "require" {
 		// lib/pq's require mode checks for a file even with sslinline enabled.
 		// Select explicit chain verification so the configured PEM is honored.
-		dsn += " sslmode=verify-ca"
+		mode = "verify-ca"
+		dsn += " sslmode=" + mode
 	}
-	return dsn, true
+	// pgx builds the verification policy from sslmode. Load the supplied PEM
+	// into that policy without interpreting it, or inherited TLS values, as paths.
+	driverDSN.WriteString("sslrootcert='' sslcert='' sslkey='' sslmode=")
+	driverDSN.WriteByte('\'')
+	driverDSN.WriteString(strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(mode))
+	driverDSN.WriteByte('\'')
+	return &inlinePostgresTLS{
+		legacyDSN: dsn, driverDSN: driverDSN.String(), root: root,
+		clientCert: settings["sslcert"], clientKey: settings["sslkey"],
+	}
+}
+
+func (i *inlinePostgresTLS) configure(config *pgx.ConnConfig) error {
+	certificate, err := tls.X509KeyPair([]byte(i.clientCert), []byte(i.clientKey))
+	if err != nil {
+		return errors.New("invalid inline PostgreSQL client certificate or key")
+	}
+	var roots *x509.CertPool
+	if i.root != "" {
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM([]byte(i.root)) {
+			return errors.New("invalid inline PostgreSQL root certificate")
+		}
+	}
+	apply := func(target *tls.Config) {
+		if target != nil {
+			target.Certificates = []tls.Certificate{certificate}
+			target.RootCAs = roots
+		}
+	}
+	apply(config.TLSConfig)
+	for _, fallback := range config.Fallbacks {
+		apply(fallback.TLSConfig)
+	}
+	return nil
 }
 
 func openReceiptPostgresDB(dsn string) (*sql.DB, error) {

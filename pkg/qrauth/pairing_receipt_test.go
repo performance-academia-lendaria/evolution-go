@@ -219,15 +219,25 @@ func TestUnlinkPostgresUsesLegacyInlineTLS(t *testing.T) {
 			_, err = db.ExecContext(ctx, "SELECT jid FROM whatsmeow_device WHERE false")
 			return err
 		}},
+		{"cutover and revocation", func(ctx context.Context, dsn string) error {
+			devices, err := OpenDeviceStoreForRevocation(dsn, "")
+			if err != nil {
+				return err
+			}
+			defer devices.Close()
+			_, err = devices.db.Exec(ctx, "SELECT jid FROM whatsmeow_device WHERE false")
+			return err
+		}},
 	} {
 		t.Run(path.name, func(t *testing.T) {
 			params.Set("sslrootcert", string(certificatePEM))
-			var databaseErr *pq.Error
-			if err := checkPostgresTLSFixture(t, certificate, params, path.open); !errors.As(err, &databaseErr) || databaseErr.Code != "42P01" {
+			var databaseErr interface{ SQLState() string }
+			if err := checkPostgresTLSFixture(t, certificate, params, path.open); !errors.As(err, &databaseErr) || databaseErr.SQLState() != "42P01" {
 				t.Fatalf("the connection did not reach the SDK table check using inline TLS: %v", err)
 			}
 			params.Set("sslrootcert", "invalid fixture PEM")
-			if err := checkPostgresTLSFixture(t, certificate, params, path.open); err == nil || !strings.Contains(err.Error(), "parse pem in sslrootcert") {
+			if err := checkPostgresTLSFixture(t, certificate, params, path.open); err == nil ||
+				(!strings.Contains(err.Error(), "parse pem in sslrootcert") && !strings.Contains(err.Error(), "invalid inline PostgreSQL root certificate")) {
 				t.Fatalf("the connection did not reject the invalid inline CA in require mode: %v", err)
 			}
 		})
