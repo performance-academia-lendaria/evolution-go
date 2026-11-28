@@ -229,17 +229,34 @@ func (w *whatsmeowService) qrRemovalWorker(ctx context.Context, id string) (bool
 	if run.pairingCommit.Load() || !run.connectFinished.Load() {
 		return run.ctx.Err() == nil, run
 	}
+	if run.ctx.Err() != nil || run.qrEnding.Load() {
+		return false, run
+	}
+	connected, observed := run.probeSocket(ctx, run.socket.Load())
+	return !observed || connected, run
+}
+
+func (run *clientRun) probeSocket(ctx context.Context, client *whatsmeow.Client) (connected, observed bool) {
+	if client == nil {
+		return false, true
+	}
+	if ctx.Err() != nil || !run.socketProbe.TryLock() {
+		return false, false
+	}
 	result := make(chan bool, 1)
-	go func() { result <- run.live() }()
+	go func() {
+		defer run.socketProbe.Unlock()
+		result <- client.IsConnected()
+	}()
 	timer := time.NewTimer(50 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case live := <-result:
-		return live, run
+		return live, true
 	case <-timer.C:
-		return true, run
+		return false, false
 	case <-ctx.Done():
-		return true, run
+		return false, false
 	}
 }
 

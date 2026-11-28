@@ -337,6 +337,18 @@ const pairingCheckpointGuardDDL = `CREATE OR REPLACE FUNCTION clear_stale_pairin
 				END IF;
 				NEW.pending_pairing_checkpoint := NULL;
 			END IF;
+			RETURN NEW;
+		END;
+		$$;
+		DROP TRIGGER IF EXISTS instances_clear_stale_pairing_checkpoint ON instances;
+		CREATE TRIGGER instances_clear_stale_pairing_checkpoint
+		BEFORE UPDATE OF pending_pairing_jid, jid OR DELETE ON instances
+		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint();`
+
+// Keep this independent so an older producer can replace its checkpoint guard.
+const legacyLogoutReceiptGuardDDL = `CREATE OR REPLACE FUNCTION clear_stale_legacy_logout_receipt() RETURNS trigger
+		LANGUAGE plpgsql AS $$
+		BEGIN
 			IF (NEW.client_name IS DISTINCT FROM OLD.client_name OR NEW.jid IS DISTINCT FROM OLD.jid
 				OR NEW.pending_pairing_jid IS DISTINCT FROM OLD.pending_pairing_jid)
 				AND NEW.legacy_logout_receipt_id IS NOT DISTINCT FROM OLD.legacy_logout_receipt_id THEN
@@ -345,27 +357,31 @@ const pairingCheckpointGuardDDL = `CREATE OR REPLACE FUNCTION clear_stale_pairin
 			RETURN NEW;
 		END;
 		$$;
-		DROP TRIGGER IF EXISTS instances_clear_stale_pairing_checkpoint ON instances;
-		CREATE TRIGGER instances_clear_stale_pairing_checkpoint
-		BEFORE UPDATE OF pending_pairing_jid, jid, client_name OR DELETE ON instances
-		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint();`
+		DROP TRIGGER IF EXISTS instances_clear_stale_legacy_logout_receipt ON instances;
+		CREATE TRIGGER instances_clear_stale_legacy_logout_receipt
+		BEFORE UPDATE OF pending_pairing_jid, jid, client_name ON instances
+		FOR EACH ROW EXECUTE FUNCTION clear_stale_legacy_logout_receipt();`
 
 func pairingCheckpointGuardInstalled(db *gorm.DB) (bool, error) {
 	var installed bool
-	err := db.Raw(`SELECT EXISTS (
-		SELECT 1 FROM pg_catalog.pg_trigger t
+	err := db.Raw(`WITH guards AS (
+		SELECT t.tgname, t.tgtype, p.proname, ARRAY(
+			SELECT a.attname::text FROM pg_catalog.pg_attribute a
+			WHERE a.attrelid = t.tgrelid AND a.attnum = ANY(t.tgattr::smallint[]) ORDER BY a.attname::text
+		) AS columns
+		FROM pg_catalog.pg_trigger t
 		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
 		JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
-		WHERE t.tgrelid = 'instances'::regclass AND t.tgname = 'instances_clear_stale_pairing_checkpoint'
-		AND NOT t.tgisinternal AND t.tgtype = 27 AND t.tgenabled IN ('O', 'A')
-		AND p.proname = 'clear_stale_pairing_checkpoint' AND p.pronamespace = c.relnamespace
-		AND t.tgqual IS NULL AND (
-			SELECT array_agg(a.attname::text ORDER BY a.attname::text)
-			FROM pg_catalog.pg_attribute a WHERE a.attrelid = t.tgrelid AND a.attnum = ANY(t.tgattr::smallint[])
-		) = ARRAY['client_name', 'jid', 'pending_pairing_jid']
-		AND EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = t.tgrelid
+		WHERE t.tgrelid = 'instances'::regclass AND NOT t.tgisinternal
+		AND t.tgenabled IN ('O', 'A') AND p.pronamespace = c.relnamespace AND t.tgqual IS NULL
+	)
+	SELECT EXISTS (SELECT FROM guards WHERE tgname = 'instances_clear_stale_pairing_checkpoint'
+		AND proname = 'clear_stale_pairing_checkpoint' AND tgtype = 27 AND columns = ARRAY['jid', 'pending_pairing_jid'])
+	AND EXISTS (SELECT FROM guards WHERE tgname = 'instances_clear_stale_legacy_logout_receipt'
+		AND proname = 'clear_stale_legacy_logout_receipt' AND tgtype = 19 AND columns = ARRAY['client_name', 'jid', 'pending_pairing_jid'])
+	AND EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'instances'::regclass
 			AND a.attname = 'legacy_logout_receipt_id' AND NOT a.attisdropped AND a.atttypid = 'uuid'::regtype)
-	)`).Scan(&installed).Error
+	`).Scan(&installed).Error
 	return installed, err
 }
 
@@ -373,7 +389,7 @@ func installPairingCheckpointGuard(tx *gorm.DB) error {
 	if installed, err := pairingCheckpointGuardInstalled(tx); err != nil || installed {
 		return err
 	}
-	return tx.Exec(pairingCheckpointGuardDDL).Error
+	return tx.Exec(pairingCheckpointGuardDDL + legacyLogoutReceiptGuardDDL).Error
 }
 
 func installQRAuthSchema(ctx context.Context, postgresDSN string, createSQLite bool) error {
@@ -431,7 +447,8 @@ func installQRInstanceSchema(ctx context.Context, dsn string) error {
 }
 
 func applyQRInstanceSchema(ctx context.Context, connection *sql.DB) error {
-	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema+pairingCheckpointGuardDDL)
+	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema+
+		pairingCheckpointGuardDDL+legacyLogoutReceiptGuardDDL)
 }
 
 type qrSavedAuthStore struct {

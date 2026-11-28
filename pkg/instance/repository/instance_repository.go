@@ -13,6 +13,7 @@ import (
 	"github.com/gomessguii/logger"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	label_model "github.com/evolution-foundation/evolution-go/pkg/label/model"
 	label_repository "github.com/evolution-foundation/evolution-go/pkg/label/repository"
@@ -222,7 +223,7 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost stri
 			updates["disconnect_reason"] = reason
 		}
 		var instance instance_model.Instance
-		if err := tx.
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ? AND ((pending_pairing_jid IS NULL AND COALESCE(jid, '') = ?) OR pending_pairing_jid = ?)", id, jid, jid).
 			Take(&instance).Error; err != nil {
 			return err

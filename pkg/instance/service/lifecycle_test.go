@@ -162,7 +162,9 @@ func (s *lifecycleService) ClearInstanceCache(string, string) error   { return s
 func (s *lifecycleService) ForceUpdateJid(string, string) error       { return nil }
 func (s *lifecycleService) ReconnectClient(string) error              { return s.reconnect() }
 func (s *lifecycleService) StartClient(*whatsmeow_service.ClientData) { s.directStarts++ }
-func (*lifecycleService) HasAuthenticatedSession(string, string) bool { return false }
+func (*lifecycleService) SnapshotAuthenticatedSession(context.Context, string, string) func() bool {
+	return nil
+}
 
 type foreignLegacyDeleteRepository struct {
 	lifecycleRepository

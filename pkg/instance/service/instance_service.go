@@ -654,10 +654,16 @@ func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDele
 		defer cancel()
 		return i.whatsmeowService.QRUnlinkCredential(ctx, jid)
 	}
+	var verifySession func() bool
+	loggedOut := instance.Jid == "" && !instance.Connected && instance.LegacyLogoutReceiptID != nil
+	if host == "" && instance.ClientName != "" && !loggedOut {
+		verifySession = i.whatsmeowService.SnapshotAuthenticatedSession(ctx, instance.Id, instance.Jid)
+		if verifySession == nil {
+			return instance_model.QRDeleteReceipt{}, gorm.ErrRecordNotFound
+		}
+	}
 	err = i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
-		loggedOut := instance.Jid == "" && !instance.Connected && instance.LegacyLogoutReceiptID != nil
-		if host == "" && instance.ClientName != "" && !loggedOut &&
-			!i.whatsmeowService.HasAuthenticatedSession(instance.Id, instance.Jid) {
+		if verifySession != nil && !verifySession() {
 			return "", nil, gorm.ErrRecordNotFound
 		}
 		return i.instanceRepository.Delete(ctx, instance, host, lookup)

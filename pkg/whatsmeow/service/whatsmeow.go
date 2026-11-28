@@ -56,7 +56,7 @@ import (
 type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
 	HasQRWorker(instanceID string) bool
-	HasAuthenticatedSession(instanceID, jid string) bool
+	SnapshotAuthenticatedSession(ctx context.Context, instanceID, jid string) func() bool
 	ConnectOnStartup(clientName string)
 	ResumeQRUnlinks(context.Context, string)
 	ResumeQRPairingRollbacks(context.Context)
@@ -176,6 +176,8 @@ type clientRun struct {
 	receiptSession  *receiptSession
 	receiptAwaiting atomic.Bool
 	socket          atomic.Pointer[whatsmeow.Client]
+	socketEpoch     atomic.Uint64
+	socketProbe     sync.Mutex
 	writes          *instanceWrites
 	dataMu          sync.Mutex
 	data            *ClientData
@@ -497,16 +499,35 @@ func (w *whatsmeowService) HasQRWorker(id string) bool {
 	return value.(*clientRun).live()
 }
 
-func (w *whatsmeowService) HasAuthenticatedSession(id, jid string) bool {
+func (w *whatsmeowService) SnapshotAuthenticatedSession(ctx context.Context, id, jid string) func() bool {
 	value, found := w.starts.Load(id)
 	if !found || jid == "" {
-		return false
+		return nil
 	}
 	run := value.(*clientRun)
 	paired := run.pairedJID.Load()
 	client := run.socket.Load()
-	return paired != nil && *paired == jid && run.ctx.Err() == nil && !run.qrEnding.Load() &&
-		!run.remoteLogout.Load() && client.IsLoggedIn()
+	epoch := run.socketEpoch.Load()
+	current := func() bool {
+		worker, _ := w.starts.Load(id)
+		return worker == run && run.pairedJID.Load() == paired && run.socket.Load() == client &&
+			run.socketEpoch.Load() == epoch && run.ctx.Err() == nil && !run.qrEnding.Load() &&
+			!run.remoteLogout.Load() && client.IsLoggedIn()
+	}
+	if paired == nil || *paired != jid || client == nil || !current() {
+		return nil
+	}
+	if connected, observed := run.probeSocket(ctx, client); !observed || !connected || !current() {
+		return nil
+	}
+	return current
+}
+
+func (run *clientRun) observeSocketEvent(event any) {
+	switch event.(type) {
+	case *events.Connected, *events.Disconnected, *events.LoggedOut, *events.StreamReplaced, *events.ConnectFailure:
+		run.socketEpoch.Add(1)
+	}
 }
 
 func (run *clientRun) live() bool {
@@ -885,10 +906,16 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 
 		if run.receiptSession != nil {
-			mycli.eventHandlerID = client.AddEventHandlerWithSuccessStatus(mycli.handleReceiptEvent)
+			mycli.eventHandlerID = client.AddEventHandlerWithSuccessStatus(func(event any) bool {
+				run.observeSocketEvent(event)
+				return mycli.handleReceiptEvent(event)
+			})
 			go mycli.runReceiptHistory()
 		} else {
-			mycli.eventHandlerID = client.AddEventHandler(mycli.myEventHandler)
+			mycli.eventHandlerID = client.AddEventHandler(func(event any) {
+				run.observeSocketEvent(event)
+				mycli.myEventHandler(event)
+			})
 		}
 
 		// Armazena o MyClient no map para permitir atualizações posteriores

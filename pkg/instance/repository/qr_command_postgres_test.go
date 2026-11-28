@@ -463,6 +463,44 @@ func TestConfirmedLogoutClearsOnlyTheExpectedPairing(t *testing.T) {
 	}
 }
 
+func TestLegacyLogoutDoesNotClearAConcurrentPairingAssignment(t *testing.T) {
+	db := newQRPostgresTestDB(t)
+	repo := NewInstanceRepository(db)
+	id := uuid.NewString()
+	jid := "15551234567:32@s.whatsapp.net"
+	replacement := "15551234567:33@s.whatsapp.net"
+	if _, err := repo.Create(instance_model.Instance{Id: id, Jid: jid, Name: id, Token: id, ClientName: "saved-owner"}); err != nil {
+		t.Fatal(err)
+	}
+	writer := db.Begin()
+	defer writer.Rollback()
+	if err := writer.Exec("UPDATE instances SET jid = ? WHERE id = ?", replacement, id).Error; err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := repo.UpdateLoggedOut(id, jid, "confirmed logout", "", instance_model.QRUnlinkCredential{
+			Fingerprint: strings.Repeat("e", 64),
+		})
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		t.Fatalf("logout did not wait for the legacy writer: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := writer.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("logout accepted an assignment changed by a legacy writer: %v", err)
+	}
+	row, err := repo.GetInstanceByID(id)
+	if err != nil || row.Jid != replacement || row.LegacyLogoutReceiptID != nil {
+		t.Fatalf("logout changed the replacement pairing: %v", err)
+	}
+}
+
 func TestConfirmedLogoutAcknowledgesPendingAliasBeforeRemovingDevice(t *testing.T) {
 	repo := NewInstanceRepository(newQRPostgresTestDB(t))
 	ctx := context.Background()
