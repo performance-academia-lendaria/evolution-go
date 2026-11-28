@@ -145,25 +145,24 @@ func readQRLogoutFallback(db *gorm.DB, job instance_model.QRHistoryRevocation) (
 	return &row, err
 }
 
-func restoreQRLogoutFallbackMetadata(tx *gorm.DB, proof *instance_model.QRHistoryRevocation) error {
+func lookupQRLogoutFallbackForReplay(tx *gorm.DB, proof instance_model.QRHistoryRevocation) (*instance_model.QRLogoutFallback, error) {
 	available, err := qrInstanceTable(tx, qrLogoutFallbacks, false)
 	if err != nil || !available {
-		return err
+		return nil, err
 	}
+	var fallback *instance_model.QRLogoutFallback
 	err = tx.Transaction(func(read *gorm.DB) error {
 		if err := read.Exec("LOCK TABLE qr_logout_fallbacks IN ACCESS SHARE MODE NOWAIT").Error; err != nil {
 			return err
 		}
-		fallback, err := readQRLogoutFallback(read, *proof)
-		if err == nil && fallback != nil {
-			proof.OnConnect = fallback.OnConnect
-		}
+		var err error
+		fallback, err = readQRLogoutFallback(read, proof)
 		return err
 	})
 	if qrLogoutIntentLockUnavailable(err) {
-		return ErrQRLogoutMetadataBusy
+		return nil, ErrQRLogoutMetadataBusy
 	}
-	return err
+	return fallback, err
 }
 
 func (i *instanceRepository) RecordQRLogoutFallback(ctx context.Context, job instance_model.QRHistoryRevocation) error {
@@ -329,9 +328,14 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsReadLock); err != nil {
 			return err
 		}
-		if job.NotifyLogout && job.OnConnect == nil {
-			if err := restoreQRLogoutFallbackMetadata(tx, &job); err != nil && !errors.Is(err, ErrQRLogoutMetadataBusy) {
+		var fallback *instance_model.QRLogoutFallback
+		if job.NotifyLogout {
+			fallback, err = lookupQRLogoutFallbackForReplay(tx, job)
+			if err != nil {
 				return err
+			}
+			if fallback != nil && fallback.OnConnect != nil {
+				job.OnConnect = fallback.OnConnect
 			}
 		}
 		updated, err = markQRHistoryRevocationOffline(tx, job, reason)
@@ -360,10 +364,13 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			if notificationErr != nil && !notificationFields {
 				// Commit the fallback with the proof while regular notice storage is missing.
 				var err error
-				if job.AuthNoticeRetained {
+				switch {
+				case fallback != nil && (fallback.OnConnect != nil || job.OnConnect == nil):
+					// The existing row already retains the notice and its metadata.
+				case job.AuthNoticeRetained:
 					err = withQRLogoutSavepoint(tx, qrLogoutCallbackStatementLimit, qrLogoutFallbackBudgetDivisor,
 						qrLogoutRevocationCommitReserve, func(save *gorm.DB) error { return recordQRLogoutFallback(save, job) })
-				} else {
+				default:
 					err = recordQRLogoutFallback(tx, job)
 				}
 				if err == nil {

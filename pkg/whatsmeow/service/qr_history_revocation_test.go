@@ -1144,7 +1144,24 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 	if err := repo.RecordQRLogoutFallback(ctx, saved); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("replaying a retained notice skips the duplicate write", func(t *testing.T) {
+		lock := db.Begin()
+		defer lock.Rollback()
+		if err := lock.Exec("SELECT 1 FROM qr_logout_fallbacks WHERE instance_id = ? FOR UPDATE", saved.InstanceID).Error; err != nil {
+			t.Fatal(err)
+		}
+		deadline, cancel := context.WithTimeout(t.Context(), 350*time.Millisecond)
+		defer cancel()
+		retained := saved
+		retained.AuthNoticeRetained = false
+		if updated, err := repo.RecordQRHistoryRevocation(deadline, retained, historyRevocationReason.String()); !updated || err != nil {
+			t.Fatalf("replaying a durable notice waited for a duplicate write: %v", err)
+		}
+	})
 	t.Run("busy fallback leaves time to commit the proof", func(t *testing.T) {
+		if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", saved.InstanceID).Error; err != nil {
+			t.Fatal(err)
+		}
 		lock := db.Begin()
 		defer lock.Rollback()
 		if err := lock.Exec("SELECT 1 FROM qr_logout_fallbacks WHERE instance_id = ? FOR UPDATE", saved.InstanceID).Error; err != nil {
@@ -1152,7 +1169,10 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 		}
 		deadline, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
 		defer cancel()
-		if updated, err := repo.RecordQRHistoryRevocation(deadline, saved, historyRevocationReason.String()); !updated || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
+		withMetadata := saved
+		onConnect := true
+		withMetadata.OnConnect = &onConnect
+		if updated, err := repo.RecordQRHistoryRevocation(deadline, withMetadata, historyRevocationReason.String()); !updated || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
 			t.Fatalf("the durable auth notice did not allow the offline update: %v", err)
 		}
 		if instance, err := repo.GetInstanceByID(saved.InstanceID.String()); err != nil || instance.Connected {
@@ -1174,12 +1194,17 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 		defer cancel()
 		onlyCopy := saved
 		onlyCopy.AuthNoticeRetained = false
+		onConnect := true
+		onlyCopy.OnConnect = &onConnect
 		updated, err := repo.RecordQRHistoryRevocation(deadline, onlyCopy, historyRevocationReason.String())
 		if releaseErr := <-released; releaseErr != nil {
 			t.Fatal(releaseErr)
 		}
 		if !updated || err != nil {
 			t.Fatalf("the only fallback could not use the remaining write budget: %v", err)
+		}
+		if err := repo.ClearQRLogoutFallback(t.Context(), onlyCopy); err != nil {
+			t.Fatal(err)
 		}
 	})
 	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at; ALTER TABLE fixture_logout_intents RENAME TO qr_logout_intents").Error; err != nil {
@@ -1199,6 +1224,20 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 	}
 	authReplay := staged.Revocation()
 	authReplay.OnConnect = nil
+	t.Run("a locked fallback preserves its first metadata", func(t *testing.T) {
+		lock := db.Begin()
+		defer lock.Rollback()
+		if err := lock.Exec("LOCK TABLE qr_logout_fallbacks IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+			t.Fatal(err)
+		}
+		deadline, cancel := context.WithTimeout(t.Context(), 350*time.Millisecond)
+		defer cancel()
+		if _, err := repo.RecordQRHistoryRevocation(deadline, authReplay, historyRevocationReason.String()); !errors.Is(err, instance_repository.ErrQRLogoutMetadataBusy) {
+			t.Fatalf("the replay scheduled before it could verify the first metadata: %v", err)
+		}
+	})
+	aLaterValue := false
+	authReplay.OnConnect = &aLaterValue
 	if _, err := repo.RecordQRHistoryRevocation(ctx, authReplay, historyRevocationReason.String()); err != nil {
 		t.Fatal(err)
 	}

@@ -350,8 +350,12 @@ func (i *instanceRepository) withQRLogoutAssignment(ctx context.Context, job *in
 				}
 			}
 			if proof.OnConnect == nil {
-				if err := restoreQRLogoutFallbackMetadata(tx, &proof); err != nil {
+				fallback, err := lookupQRLogoutFallbackForReplay(tx, proof)
+				if err != nil {
 					return err
+				}
+				if fallback != nil {
+					proof.OnConnect = fallback.OnConnect
 				}
 			}
 		}
