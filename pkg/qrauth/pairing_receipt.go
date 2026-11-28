@@ -67,6 +67,18 @@ func (s *DeviceStore) Identity(ctx context.Context) (Identity, error) {
 // PrepareLegacyPairingIdentity initializes an empty, migrated auth store.
 // An identity already present is retained, without enrolling it for history delivery.
 func (s *DeviceStore) PrepareLegacyPairingIdentity(ctx context.Context) (Identity, error) {
+	if s.db.Dialect == dbutil.Postgres {
+		var allowed bool
+		err := s.db.QueryRow(ctx, `SELECT COALESCE(
+			pg_catalog.has_table_privilege(pg_catalog.to_regclass('qr_auth_pairing_attempts'), 'INSERT') AND
+			pg_catalog.has_column_privilege(pg_catalog.to_regclass('qr_auth_pairing_attempts'), 'status', 'UPDATE'), false)`).Scan(&allowed)
+		if err != nil {
+			return Identity{}, err
+		}
+		if !allowed {
+			return Identity{}, ErrPairingProof
+		}
+	}
 	identity, err := s.Identity(ctx)
 	if !errors.Is(err, ErrPairingProof) {
 		return identity, err

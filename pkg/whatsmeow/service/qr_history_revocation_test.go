@@ -465,7 +465,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			// A fresh worker transfers and delivers even while the auth outbox is absent.
 			recovery = &whatsmeowService{config: client.config, instanceRepository: repo,
 				webhookProducer: webhook_producer.NewWebhookProducer("", nil)}
-			if err := recovery.resumeQRLogoutFallbacks(ctx, receiptTestOwner); err != nil {
+			if err := recovery.resumeQRLogoutFallbacks(ctx, receiptTestOwner, nil); err != nil {
 				t.Fatal(err)
 			}
 			if delivered, err := recovery.deliverNextQRLogout(ctx, receiptTestOwner); !delivered || err != nil || received.Load() != 1 {
@@ -1059,12 +1059,14 @@ func recordQRHistoryRevocationChild(t *testing.T, repo instance_repository.Insta
 		}},
 	}
 	if os.Getenv("EVOLUTION_QR_INTERRUPT_LIVE_LOGOUT") == "1" {
-		dispatched, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: historyRevocationReason, OnConnect: true}, func() bool {
-			t.Fatal("a live delivery started before the durable outbox was available")
-			return false
-		})
-		if dispatched || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
-			t.Fatalf("the missing schema did not retain the fallback: %v", err)
+		onConnect := true
+		updated, err := repo.RecordQRHistoryRevocation(ctx, instance_model.QRHistoryRevocation{
+			InstanceID: uuid.MustParse(id), AuthStoreID: *instance.QRAuthStoreID, AuthGeneration: *instance.QRAuthGeneration,
+			JID: jid.String(), CredentialFingerprint: *instance.QRCredentialFingerprint, ClientName: instance.ClientName,
+			OnConnect: &onConnect, NotifyLogout: true,
+		}, historyRevocationReason.String())
+		if err != nil || !updated {
+			t.Fatalf("the revocation transaction did not commit the fallback: %v", err)
 		}
 		fmt.Println(revocationCommitted)
 		time.Sleep(30 * time.Second)
@@ -1123,7 +1125,17 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 	cfg := &config.Config{ClientName: owner, LogDirectory: t.TempDir()}
 	worker := &whatsmeowService{config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		webhookProducer: webhook_producer.NewWebhookProducer("", nil)}
-	if err := worker.resumeQRLogoutFallbacks(ctx, owner); err != nil {
+	stopClaims := make(chan struct{})
+	close(stopClaims)
+	if err := worker.resumeQRLogoutFallbacks(ctx, owner, stopClaims); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := repo.PendingQRLogoutFallbacks(ctx, owner); err != nil || len(pending) != 1 {
+		t.Fatalf("the startup worker transferred the notice after being stopped: %v", err)
+	}
+	authReplay := staged.Revocation()
+	authReplay.OnConnect = nil
+	if _, err := repo.RecordQRHistoryRevocation(ctx, authReplay, historyRevocationReason.String()); err != nil {
 		t.Fatal(err)
 	}
 	if delivered, err := worker.deliverNextQRLogout(ctx, owner); err != nil || !delivered {
@@ -1138,6 +1150,12 @@ func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo inst
 		t.Fatal(ctx.Err())
 	default:
 		t.Fatal("the recovered notice did not reach the webhook")
+	}
+	if err := worker.resumeQRLogoutFallbacks(ctx, owner, nil); err != nil {
+		t.Fatal(err)
+	}
+	if delivered, err := worker.deliverNextQRLogout(ctx, owner); err != nil || delivered {
+		t.Fatalf("transferring the fallback published a duplicate notice: %v", err)
 	}
 }
 

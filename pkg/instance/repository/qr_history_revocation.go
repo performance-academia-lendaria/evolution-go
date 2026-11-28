@@ -127,18 +127,24 @@ func qrLogoutFallbackScope(db *gorm.DB, job instance_model.QRHistoryRevocation) 
 	return qrHistoryScope(db.Model(&instance_model.QRLogoutFallback{}), &job).Where("client_name = ?", job.ClientName)
 }
 
-func lookupQRLogoutFallback(db *gorm.DB, job instance_model.QRHistoryRevocation) (bool, error) {
+func lookupQRLogoutFallback(db *gorm.DB, job instance_model.QRHistoryRevocation) (*instance_model.QRLogoutFallback, error) {
 	available, err := qrInstanceTable(db, qrLogoutFallbacks, false)
 	if err != nil || !available {
-		return false, err
+		return nil, err
 	}
-	var found bool
-	err = db.Raw("SELECT EXISTS (?)", qrLogoutFallbackScope(db, job).Select("1")).Scan(&found).Error
-	return found, err
+	var row instance_model.QRLogoutFallback
+	err = qrLogoutFallbackScope(db, job).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &row, err
 }
 
 func (i *instanceRepository) RecordQRLogoutFallback(ctx context.Context, job instance_model.QRHistoryRevocation) error {
-	db := i.db.WithContext(ctx)
+	return recordQRLogoutFallback(i.db.WithContext(ctx), job)
+}
+
+func recordQRLogoutFallback(db *gorm.DB, job instance_model.QRHistoryRevocation) error {
 	if err := checkQRLogoutFallbackTable(db); err != nil {
 		return err
 	}
@@ -150,7 +156,7 @@ func (i *instanceRepository) RecordQRLogoutFallback(ctx context.Context, job ins
 	if insert.Error != nil || insert.RowsAffected == 1 {
 		return insert.Error
 	}
-	if found, err := lookupQRLogoutFallback(db, job); err != nil || found {
+	if found, err := lookupQRLogoutFallback(db, job); err != nil || found != nil {
 		return err
 	}
 	return errors.New("QR fallback logout notice was not retained")
@@ -212,7 +218,7 @@ func checkQRHistoryNotRevoked(tx *gorm.DB, instance *instance_model.Instance, re
 		if err != nil {
 			return err
 		}
-		if found {
+		if found != nil {
 			return ErrQRHistoryRevoked
 		}
 	}
@@ -290,6 +296,15 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsReadLock); err != nil {
 			return err
 		}
+		if job.NotifyLogout && job.OnConnect == nil {
+			fallback, err := lookupQRLogoutFallback(tx, job)
+			if err != nil {
+				return err
+			}
+			if fallback != nil {
+				job.OnConnect = fallback.OnConnect
+			}
+		}
 		updated, err = markQRHistoryRevocationOffline(tx, job, reason)
 		if err != nil {
 			return err
@@ -313,6 +328,13 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 		} else if job.NotifyLogout && !job.LogoutHandledLive {
 			// Stage the intent before the proof can consume the remaining time.
 			pending, notificationErr = tryRecordQRLogoutIntent(tx, job, !existing)
+			if notificationErr != nil && !notificationFields {
+				// Commit the fallback with the proof while regular notice storage is missing.
+				if err := recordQRLogoutFallback(tx, job); err != nil {
+					return errors.Join(ErrQRLogoutNotificationSchema, notificationErr, err)
+				}
+				notificationErr = nil
+			}
 		}
 		if !existing {
 			if err := lockLoggedQRHistoryRevocations(tx, qrHistoryRevocationsWriteLock); err != nil {

@@ -178,7 +178,7 @@ func (w *whatsmeowService) ResumeQRHistoryRevocations(ctx context.Context) {
 	}
 }
 
-func (w *whatsmeowService) resumeQRLogoutFallbacks(ctx context.Context, owner string) error {
+func (w *whatsmeowService) resumeQRLogoutFallbacks(ctx context.Context, owner string, stopClaims <-chan struct{}) error {
 	read, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 	pending, err := w.instanceRepository.PendingQRLogoutFallbacks(read, owner)
 	stop()
@@ -187,6 +187,11 @@ func (w *whatsmeowService) resumeQRLogoutFallbacks(ctx context.Context, owner st
 	}
 	var failures error
 	for _, marker := range pending {
+		select {
+		case <-stopClaims:
+			return failures
+		default:
+		}
 		if ctx.Err() != nil {
 			return errors.Join(failures, ctx.Err())
 		}

@@ -79,7 +79,7 @@ func (w *whatsmeowService) resumeQRLogoutNotificationsUntil(ctx context.Context,
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		w.drainQRLogoutWork(ctx, owner, stopClaims, func(ctx context.Context, owner string) (bool, error) {
-			return false, w.resumeQRLogoutFallbacks(ctx, owner)
+			return false, w.resumeQRLogoutFallbacks(ctx, owner, stopClaims)
 		})
 	})
 	workers.Go(func() {

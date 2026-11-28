@@ -233,6 +233,50 @@ func TestAuthMigrationPostgres(t *testing.T) {
 		}
 		testPostgresMigrationLockTimeout(t, admin, target.String())
 	})
+	t.Run("legacy writer requires insert permission", func(t *testing.T) {
+		ctx := t.Context()
+		db := openSchema(t)
+		db.SetMaxOpenConns(1)
+		upgradeTestAuthStore(t, db, "postgres")
+		if err := Migrate(ctx, db, "postgres"); err != nil {
+			t.Fatal(err)
+		}
+		store, err := wrapDeviceStore(db, "postgres", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity, err := store.PrepareLegacyPairingIdentity(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		role := pgx.Identifier{"qr_legacy_writer_" + uuid.NewString()[:8]}.Sanitize()
+		if _, err := admin.ExecContext(ctx, "CREATE ROLE "+role); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = db.Exec("RESET ROLE")
+			if _, err := admin.Exec("DROP OWNED BY " + role + "; DROP ROLE " + role); err != nil {
+				t.Error(err)
+			}
+		})
+		schema := targetSchemaForTest(t, db)
+		for _, statement := range []string{"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
+			"GRANT SELECT, UPDATE ON ALL TABLES IN SCHEMA " + schema + " TO " + role,
+			"SET ROLE " + role} {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := store.PrepareLegacyPairingIdentity(ctx); !errors.Is(err, ErrPairingProof) {
+			t.Fatalf("a read-only receipt writer could be selected: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, "RESET ROLE; GRANT INSERT ON qr_auth_pairing_attempts TO "+role+"; SET ROLE "+role); err != nil {
+			t.Fatal(err)
+		}
+		if recovered, err := store.PrepareLegacyPairingIdentity(ctx); err != nil || recovered != identity {
+			t.Fatalf("the authorized legacy writer did not recover its original identity: %v", err)
+		}
+	})
 }
 
 func targetSchemaForTest(t *testing.T, db *sql.DB) string {
