@@ -227,11 +227,11 @@ func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost stri
 			Take(&instance).Error; err != nil {
 			return err
 		}
-		if !instance.AllowsLegacyHost(executingHost) {
-			return gorm.ErrRecordNotFound
-		}
 		if instance.HasQRAuthProof() && !confirmedLegacyWriteLogout(&instance, jid, reason, executingHost, credential) {
 			return ErrQRPairingCredentialUncertain
+		}
+		if !instance.AllowsLegacyHost(executingHost) {
+			return gorm.ErrRecordNotFound
 		}
 		if jid != "" {
 			if err := lockQRDevice(tx, jid); err != nil {
