@@ -593,7 +593,15 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	}
 
 	useReceipts := w.usesReceiptStore(cd.Instance)
-	container, err := w.openCredentialStore(clientCtx, useReceipts)
+	legacyCheckpoint := cd.Instance.PendingPairingCheckpoint.IsLegacyWrite()
+	newLegacyWrite := !useReceipts && !w.config.QRReceiptSchemasUnavailable && strings.TrimSpace(w.config.ClientName) != "" &&
+		cd.Instance.Jid == "" && cd.Instance.PendingPairingJID == nil
+	container, err := w.openCredentialStore(clientCtx, useReceipts || legacyCheckpoint || newLegacyWrite)
+	if err != nil && newLegacyWrite {
+		// DSNs accepted only by the legacy driver still use the original writer.
+		newLegacyWrite = false
+		container, err = w.openCredentialStore(clientCtx, false)
+	}
 
 	if err != nil {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to create container: %v", cd.Instance.Id, err)
@@ -658,6 +666,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	}
 
 	var receiptIdentity *qrauth.Identity
+	var legacyWriteIdentity *qrauth.Identity
 	if w.config.QRPairingReceipts && deviceStore.GetJID().IsEmpty() {
 		if err := w.validateReceiptHistoryRoutes(clientCtx, cd.Instance, nil); err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] QR history destination unavailable: %v", cd.Instance.Id, err)
@@ -669,6 +678,15 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			return
 		}
 		receiptIdentity = &identity
+	} else if newLegacyWrite && deviceStore.GetJID().IsEmpty() {
+		ctx, cancel := context.WithTimeout(clientCtx, 2*time.Second)
+		identity, err := container.PrepareLegacyPairingIdentity(ctx)
+		cancel()
+		if err == nil {
+			legacyWriteIdentity = &identity
+		} else {
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Recoverable legacy pairing storage unavailable", cd.Instance.Id)
+		}
 	}
 	var client *whatsmeow.Client
 	var mycli *MyClient
@@ -725,6 +743,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		} else if deviceStore.GetJID().IsEmpty() {
 			if receiptIdentity != nil {
 				containerGuard.putDevice = w.guardReceiptDeviceSave(run, id, owner, container, *receiptIdentity)
+			} else if legacyWriteIdentity != nil {
+				containerGuard.putDevice = w.guardPairingDeviceSave(run, id, owner, container, *legacyWriteIdentity, true)
 			} else {
 				containerGuard.putDevice = w.guardFirstQRDeviceSave(run, id, owner, container, deviceStore.Container.PutDevice)
 			}
@@ -2815,7 +2835,8 @@ func (w *whatsmeowService) StartQrInstance(instanceId, webhook string) error {
 }
 
 func (w *whatsmeowService) usesReceiptStore(instance *instance_model.Instance) bool {
-	return instance.HasQRAuthProof() || (w.config.QRPairingReceipts && instance.Jid == "")
+	return !instance.PendingPairingCheckpoint.IsLegacyWrite() &&
+		(instance.HasQRAuthProof() || (w.config.QRPairingReceipts && instance.Jid == ""))
 }
 
 func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, refreshPublished bool) error {

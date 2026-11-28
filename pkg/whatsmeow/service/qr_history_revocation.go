@@ -65,7 +65,14 @@ func (mycli *MyClient) recordRevokedReceiptHistory(event *events.LoggedOut, disp
 		job.queue = run.pairingDevices.HistoryQueue(id, proof)
 	}
 	handedOff, liveFallback, err := persistHistoryRevocation(context.WithoutCancel(run.ctx), mycli.instanceRepository, job)
-	emitLive := liveFallback && run.ctx.Err() == nil && dispatch()
+	var emitLive bool
+	if liveFallback && run.ctx.Err() == nil {
+		stage, cancel := context.WithTimeout(context.WithoutCancel(run.ctx), historyDatabaseTimeout)
+		staged, stageErr := mycli.instanceRepository.StageQRLiveLogout(stage, job.QRHistoryRevocation, historyRevocationSaveTimeout)
+		cancel()
+		err = errors.Join(err, stageErr)
+		emitLive = stageErr == nil && staged && run.ctx.Err() == nil && dispatch()
+	}
 	if !handedOff {
 		if w, ok := mycli.service.(*whatsmeowService); ok {
 			key := historyRevocationKey{id, proof}
@@ -213,11 +220,11 @@ func (w *whatsmeowService) resumeQRLiveLogoutCompletions(ctx context.Context, ow
 		return err
 	}
 	var failures error
-	for _, job := range pending {
+	for _, marker := range pending {
 		if ctx.Err() != nil {
 			return errors.Join(failures, ctx.Err())
 		}
-		job.LogoutHandledLive = true
+		job := marker.Revocation()
 		save, cancel := context.WithTimeout(ctx, historyRevocationSaveTimeout)
 		_, err := w.instanceRepository.RecordQRHistoryRevocation(save, job, historyRevocationReason.String())
 		cancel()

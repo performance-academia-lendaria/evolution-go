@@ -295,7 +295,10 @@ func migrate(db *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0))").Error; err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}, &instance_model.QRLiveLogoutCompletion{}); err != nil {
+		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
+			return err
+		}
+		if err := instance_repository.EnsureQRLiveLogoutTable(tx); err != nil {
 			return err
 		}
 		return installPairingCheckpointGuard(tx)
@@ -420,7 +423,7 @@ func readSavedQRAuthStores(ctx context.Context, db *gorm.DB, clientName string) 
 			ELSE i.pending_pairing_checkpoint->>'auth_store_id' END, '') AS store_id,
 		COALESCE(CASE WHEN i.pending_pairing_jid IS NULL THEN to_jsonb(i)->>'qr_auth_generation'
 			ELSE i.pending_pairing_checkpoint->>'auth_generation' END, '') AS generation
-		FROM instances i WHERE i.client_name = ? AND (
+		FROM instances i WHERE i.client_name = ? AND (i.pending_pairing_checkpoint->>'legacy_write') IS DISTINCT FROM 'true' AND (
 			to_jsonb(i)->>'qr_auth_store_id' IS NOT NULL OR
 			to_jsonb(i)->>'qr_auth_generation' IS NOT NULL OR
 			to_jsonb(i)->>'qr_credential_fingerprint' IS NOT NULL OR
@@ -448,6 +451,9 @@ func (err qrCutoverAuthError) Unwrap() error        { return err.cause }
 
 func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath string, stores []qrSavedAuthStore) error {
 	instances := instance_repository.NewInstanceRepository(db)
+	if err := instance_repository.CheckQRLiveLogoutTable(ctx, db); err != nil {
+		return fmt.Errorf("QR cutover instance database check: %w", err)
+	}
 	if err := instances.CheckQRHistoryRevocations(ctx); err != nil {
 		if errors.Is(err, instance_repository.ErrQRLogoutIntentSchema) {
 			return qrCutoverAuthError{stage: "logout intent store check failed", cause: err}

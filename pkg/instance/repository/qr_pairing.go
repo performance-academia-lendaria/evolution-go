@@ -250,7 +250,7 @@ func (i *instanceRepository) BeginQRPairingReceipt(ctx context.Context, id, owne
 		if err := checkQRCompanionUnassigned(tx, id, jid); err != nil {
 			return err
 		}
-		if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
+		if err := checkQRPairingWriteStore(tx, checkpoint); err != nil {
 			return err
 		}
 		if err := updateExistingInstance(tx.Model(&instance_model.Instance{}).
@@ -346,7 +346,7 @@ func (i *instanceRepository) ResolveQRPairingReservation(ctx context.Context, id
 			if err := checkQRCompanionUnassigned(tx, id, jid); err != nil {
 				return err
 			}
-			if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
+			if err := checkQRPairingWriteStore(tx, checkpoint); err != nil {
 				return err
 			}
 		}
@@ -421,9 +421,11 @@ func (i *instanceRepository) UpdatePairing(ctx context.Context, id, jid, attempt
 			if err := verifyQRPairingReceipt(tx, *checkpoint, verifyReceipt); err != nil {
 				return err
 			}
-			updates["qr_auth_store_id"] = checkpoint.AuthStoreID
-			updates["qr_auth_generation"] = checkpoint.AuthGeneration
-			updates["qr_credential_fingerprint"] = checkpoint.CredentialFingerprint
+			if !checkpoint.LegacyWrite {
+				updates["qr_auth_store_id"] = checkpoint.AuthStoreID
+				updates["qr_auth_generation"] = checkpoint.AuthGeneration
+				updates["qr_credential_fingerprint"] = checkpoint.CredentialFingerprint
+			}
 		}
 		return updateExistingInstance(tx.Table("instances").Where("id = ?", id).Updates(updates))
 	})
@@ -433,8 +435,17 @@ func verifyQRPairingReceipt(tx *gorm.DB, checkpoint instance_model.QRPairingChec
 	if verify == nil {
 		return ErrQRPairingCredentialUncertain
 	}
-	if err := checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration); err != nil {
+	if err := checkQRPairingWriteStore(tx, checkpoint); err != nil {
 		return err
 	}
 	return verify(tx.Statement.Context, checkpoint)
+}
+
+func checkQRPairingWriteStore(tx *gorm.DB, checkpoint instance_model.QRPairingCheckpoint) error {
+	if checkpoint.LegacyWrite {
+		// The auth-side receipt verifies its own identity at each write.
+		// A legacy write never enrolls that store for history delivery.
+		return nil
+	}
+	return checkQRAuthStore(tx, checkpoint.AuthStoreID, checkpoint.AuthGeneration)
 }

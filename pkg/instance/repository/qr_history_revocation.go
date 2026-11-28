@@ -3,6 +3,7 @@ package instance_repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
@@ -87,48 +88,103 @@ func qrHistoryScope(db *gorm.DB, job *instance_model.QRHistoryRevocation) *gorm.
 
 const qrLiveLogoutCompletions = "qr_live_logout_completions"
 
-func qrLiveLogoutCompletion(db *gorm.DB, job instance_model.QRHistoryRevocation) (bool, error) {
+func EnsureQRLiveLogoutTable(db *gorm.DB) error {
+	present, err := qrInstanceTable(db, qrLiveLogoutCompletions, false)
+	if err != nil || present {
+		return err
+	}
+	return db.Exec(liveLogoutCompletionSchema).Error
+}
+
+func CheckQRLiveLogoutTable(ctx context.Context, db *gorm.DB) error {
+	db = db.WithContext(ctx)
+	if err := checkQRLiveLogoutTable(db); err != nil {
+		return err
+	}
+	var allowed bool
+	err := db.Raw(`SELECT pg_catalog.has_table_privilege('qr_live_logout_completions', 'SELECT')
+		AND pg_catalog.has_table_privilege('qr_live_logout_completions', 'INSERT')
+		AND pg_catalog.has_table_privilege('qr_live_logout_completions', 'UPDATE')
+		AND pg_catalog.has_table_privilege('qr_live_logout_completions', 'DELETE')`).Scan(&allowed).Error
+	if err == nil && !allowed {
+		return errors.New("QR live logout storage requires SELECT, INSERT, UPDATE and DELETE privileges")
+	}
+	if err != nil {
+		return err
+	}
+	return db.Table(qrLiveLogoutCompletions).
+		Select("instance_id, auth_store_id, auth_generation, jid, credential_fingerprint, client_name, on_connect, handled, retry_at").
+		Where("false").Find(&[]instance_model.QRLiveLogoutCompletion{}).Error
+}
+
+func checkQRLiveLogoutTable(db *gorm.DB) error {
 	available, err := qrInstanceTable(db, qrLiveLogoutCompletions, true)
+	if err == nil && !available {
+		return errors.New("QR live logout storage is unavailable")
+	}
+	return err
+}
+
+func qrLiveLogoutScope(db *gorm.DB, job instance_model.QRHistoryRevocation) *gorm.DB {
+	return qrHistoryScope(db.Model(&instance_model.QRLiveLogoutCompletion{}), &job).Where("client_name = ?", job.ClientName)
+}
+
+func lookupQRLiveLogout(db *gorm.DB, job instance_model.QRHistoryRevocation) (found, handled, waiting bool, err error) {
+	available, err := qrInstanceTable(db, qrLiveLogoutCompletions, false)
 	if err != nil || !available {
+		return false, false, false, err
+	}
+	var state struct{ Handled, Waiting bool }
+	err = qrLiveLogoutScope(db, job).Select("handled, retry_at > statement_timestamp() AS waiting").Take(&state).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, false, false, nil
+	}
+	return err == nil, state.Handled, state.Waiting, err
+}
+
+func (i *instanceRepository) StageQRLiveLogout(ctx context.Context, job instance_model.QRHistoryRevocation, timeout time.Duration) (bool, error) {
+	db := i.db.WithContext(ctx)
+	if err := checkQRLiveLogoutTable(db); err != nil {
 		return false, err
 	}
-	row := qrHistoryScope(db.Table(qrLiveLogoutCompletions), &job).
-		Where("client_name = ?", job.ClientName).Select("1")
-	var recorded bool
-	err = db.Raw("SELECT EXISTS (?)", row).Scan(&recorded).Error
-	return recorded, err
+	row := map[string]any{
+		"instance_id": job.InstanceID, "auth_store_id": job.AuthStoreID, "auth_generation": job.AuthGeneration,
+		"jid": job.JID, "credential_fingerprint": job.CredentialFingerprint, "client_name": job.ClientName, "on_connect": job.OnConnect,
+		"retry_at": gorm.Expr("statement_timestamp() + (?::bigint * interval '1 millisecond')", timeout.Milliseconds()),
+	}
+	insert := db.Table(qrLiveLogoutCompletions).Clauses(clause.OnConflict{DoNothing: true}).Create(row)
+	if insert.Error != nil || insert.RowsAffected == 1 {
+		return insert.RowsAffected == 1, insert.Error
+	}
+	if found, _, _, err := lookupQRLiveLogout(db, job); err != nil || found {
+		return false, err
+	}
+	return false, errors.New("QR live logout was not staged")
 }
 
 func (i *instanceRepository) RecordQRLiveLogoutCompletion(ctx context.Context, job instance_model.QRHistoryRevocation) error {
 	db := i.db.WithContext(ctx)
-	row := instance_model.QRLiveLogoutCompletion{
-		InstanceID: job.InstanceID, AuthStoreID: job.AuthStoreID, AuthGeneration: job.AuthGeneration,
-		JID: job.JID, CredentialFingerprint: job.CredentialFingerprint, ClientName: job.ClientName,
-	}
-	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+	if err := checkQRLiveLogoutTable(db); err != nil {
 		return err
 	}
-	if ok, err := qrLiveLogoutCompletion(db, job); err != nil || ok {
-		return err
-	}
-	return errors.New("QR live logout completion was not retained")
+	return updateExistingInstance(qrLiveLogoutScope(db, job).
+		Updates(map[string]any{"handled": true, "retry_at": gorm.Expr("statement_timestamp()")}))
 }
 
-func (i *instanceRepository) PendingQRLiveLogoutCompletions(ctx context.Context, owner string) ([]instance_model.QRHistoryRevocation, error) {
+func (i *instanceRepository) PendingQRLiveLogoutCompletions(ctx context.Context, owner string) ([]instance_model.QRLiveLogoutCompletion, error) {
 	db := i.db.WithContext(ctx)
 	available, err := qrInstanceTable(db, qrLiveLogoutCompletions, true)
 	if err != nil || !available {
 		return nil, err
 	}
-	var pending []instance_model.QRHistoryRevocation
-	err = db.Table(qrLiveLogoutCompletions).Where("client_name = ?", owner).Find(&pending).Error
+	var pending []instance_model.QRLiveLogoutCompletion
+	err = db.Where("client_name = ? AND retry_at <= statement_timestamp()", owner).Find(&pending).Error
 	return pending, err
 }
 
 func (i *instanceRepository) ClearQRLiveLogoutCompletion(ctx context.Context, job instance_model.QRHistoryRevocation) error {
 	db := i.db.WithContext(ctx)
-	return qrHistoryScope(db, &job).Where("client_name = ?", job.ClientName).
-		Delete(&instance_model.QRLiveLogoutCompletion{}).Error
+	return qrLiveLogoutScope(db, job).Delete(&instance_model.QRLiveLogoutCompletion{}).Error
 }
 
 func qrReceiptRevocationComplete(tx *gorm.DB, instance *instance_model.Instance) (bool, error) {
@@ -164,14 +220,14 @@ func checkQRHistoryNotRevoked(tx *gorm.DB, instance *instance_model.Instance, re
 		if err != nil {
 			return err
 		}
-		completed, err := qrLiveLogoutCompletion(tx, instance_model.QRHistoryRevocation{
+		found, _, _, err := lookupQRLiveLogout(tx, instance_model.QRHistoryRevocation{
 			InstanceID: id, AuthStoreID: *instance.QRAuthStoreID, AuthGeneration: *instance.QRAuthGeneration,
 			JID: instance.Jid, CredentialFingerprint: *instance.QRCredentialFingerprint, ClientName: instance.ClientName,
 		})
 		if err != nil {
 			return err
 		}
-		if completed {
+		if found {
 			return ErrQRHistoryRevoked
 		}
 	}
@@ -250,10 +306,14 @@ func (i *instanceRepository) RecordQRHistoryRevocation(ctx context.Context, job 
 			return err
 		}
 		if job.NotifyLogout && !job.LogoutHandledLive {
-			job.LogoutHandledLive, err = qrLiveLogoutCompletion(tx, job)
+			_, handled, waiting, err := lookupQRLiveLogout(tx, job)
 			if err != nil {
 				return err
 			}
+			if waiting && !handled {
+				return ErrQRLogoutMetadataBusy
+			}
+			job.LogoutHandledLive = handled
 		}
 		updated, err = markQRHistoryRevocationOffline(tx, job, reason)
 		if err != nil {

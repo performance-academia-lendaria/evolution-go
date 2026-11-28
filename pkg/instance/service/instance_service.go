@@ -289,7 +289,8 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	requested.WebSocketEnable = data.WebSocketEnable
 
 	var err error
-	if instance.HasQRAuthProof() || (i.config.QRPairingReceipts && instance.Jid == "") {
+	if !instance.PendingPairingCheckpoint.IsLegacyWrite() &&
+		(instance.HasQRAuthProof() || (i.config.QRPairingReceipts && instance.Jid == "")) {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		err = i.whatsmeowService.ConfigureReceiptHistory(ctx, &requested, preserveWebhook)
 		cancel()

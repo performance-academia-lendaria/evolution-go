@@ -465,16 +465,31 @@ o worker tenta a senha atual pelo mesmo proxy.
 3. Execute o candidato com `-check-qr-cutover` usando o `CLIENT_NAME`, os bancos e o arquivo de autenticação do serviço. O comando confere o contrato na configuração existente e encerra. Em caso de falha, corrija a causa antes de iniciar o candidato.
 4. Suba o candidato com o mesmo armazenamento de autenticação. Se a reconexão estiver habilitada, confirme que as sessões válidas voltaram e que o envio e o recebimento funcionam.
 
+A migração de instâncias instala `qr_live_logout_completions`. A conta de serviço
+precisa de `SELECT`, `INSERT`, `UPDATE` e `DELETE` nessa tabela. O serviço grava um
+aviso pendente antes de iniciar a entrega pelo fluxo legado quando o outbox está
+indisponível. Depois da migração, retoma os avisos cujo despacho ficou incerto.
+
+Em hosts nomeados com os schemas de QR disponíveis, novas gravações de
+pareamento legado identificam a geração exata do banco de autenticação. Após
+uma interrupção, essa geração pode confirmar a credencial gravada ou liberar uma
+reserva sem gravação. Tentativas antigas sem essa identificação só são retomadas
+quando a credencial correspondente à impressão registrada é encontrada.
+
 #### Reversão para uma versão anterior à fila de intenções de logout
 
 Use reversão manual para essa troca de versão. Suspenda a entrada de novos eventos
 de QR e mantenha a versão atual em execução para transferir as intenções e concluir
-os avisos. No banco de instâncias, consulte as duas filas para o `CLIENT_NAME` que
+os avisos. No banco de instâncias, consulte as filas para o `CLIENT_NAME` que
 vai voltar à versão anterior.
 
 ```sql
 SELECT count(*) AS pending_intents
 FROM qr_logout_intents
+WHERE client_name = :'client_name';
+
+SELECT count(*) AS pending_live_notices
+FROM qr_live_logout_completions
 WHERE client_name = :'client_name';
 
 SELECT count(*) AS pending_notifications
@@ -488,7 +503,7 @@ FROM qr_instance_commands
 WHERE client_name = :'client_name' AND unlink_due_at IS NOT NULL;
 ```
 
-Execute as consultas no `psql` com `-v client_name=VALOR`. Com as três contagens
+Execute as consultas no `psql` com `-v client_name=VALOR`. Com as contagens
 zeradas, pare a versão atual, confirme as contagens novamente e inicie a versão
 anterior. Se restar trabalho, retome a versão atual para concluir a entrega.
 A versão anterior só lê a fila de avisos agendados e não reaproveita o corpo

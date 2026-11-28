@@ -33,5 +33,16 @@ type QRLiveLogoutCompletion struct {
 	AuthGeneration        uuid.UUID `gorm:"primaryKey;type:uuid"`
 	JID                   string    `gorm:"primaryKey;column:jid"`
 	CredentialFingerprint string    `gorm:"primaryKey"`
-	ClientName            string    `gorm:"not null;index"`
+	ClientName            string
+	OnConnect             *bool
+	Handled               bool
+	RetryAt               time.Time `gorm:"default:statement_timestamp()"`
+}
+
+func (q QRLiveLogoutCompletion) Revocation() QRHistoryRevocation {
+	return QRHistoryRevocation{
+		InstanceID: q.InstanceID, AuthStoreID: q.AuthStoreID, AuthGeneration: q.AuthGeneration,
+		JID: q.JID, CredentialFingerprint: q.CredentialFingerprint, ClientName: q.ClientName,
+		OnConnect: q.OnConnect, NotifyLogout: !q.Handled, LogoutHandledLive: q.Handled,
+	}
 }

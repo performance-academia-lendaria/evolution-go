@@ -31,6 +31,7 @@ import (
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"go.mau.fi/whatsmeow/util/keys"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -79,6 +80,81 @@ func TestQRReceiptRecoversAcrossProcessDeath(t *testing.T) {
 		t.Run(driver, func(t *testing.T) {
 			checkReceiptAfterRestart(t, db, repo, schema, driver)
 		})
+		t.Run("legacy/"+driver, func(t *testing.T) {
+			checkLegacyWriteAfterRestart(t, repo, schema, driver)
+		})
+	}
+}
+
+func checkLegacyWriteAfterRestart(t *testing.T, repo instance_repository.InstanceRepository, schema, driver string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	raw, devices, _ := openReceiptFixtureStore(t, driver, dir, schema, true)
+	if err := qrauth.Migrate(ctx, raw, driver); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := devices.PrepareLegacyPairingIdentity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stopAt := range []string{receiptReservedSignal, receiptCommitSignal} {
+		id := uuid.NewString()
+		if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: receiptTestOwner}); err != nil {
+			t.Fatal(err)
+		}
+		runReceiptChild(t, ctx, schema, driver, dir, id, stopAt, true)
+		instance, err := repo.GetInstanceByID(id)
+		if err != nil || instance.PendingPairingJID == nil || !instance.PendingPairingCheckpoint.IsLegacyWrite() {
+			t.Fatalf("interrupted legacy writer did not record an auth receipt: %v", err)
+		}
+		jid, err := types.ParseJID(*instance.PendingPairingJID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempt, err := pairingAttempt(jid, *instance.PendingPairingCheckpoint)
+		if err != nil || attempt.Identity != identity {
+			t.Fatalf("legacy write lost the original store generation: %v", err)
+		}
+		if stopAt == receiptReservedSignal {
+			if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = $1", uuid.New()); err != nil {
+				t.Fatal(err)
+			}
+			if device, _, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); device != nil || !errors.Is(err, ErrQRPairingPending) {
+				t.Fatalf("the replacement generation could release a pending write: %v", err)
+			}
+			if _, err := raw.ExecContext(ctx, "UPDATE qr_auth_store_identity SET generation = $1", identity.Generation); err != nil {
+				t.Fatal(err)
+			}
+			if device, _, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices); device != nil || err != nil {
+				t.Fatalf("the original store did not recover the interrupted write: %v", err)
+			}
+			stale := restartReceiptDevice(devices, jid, true)
+			if qrauth.Fingerprint(stale) != attempt.Fingerprint {
+				t.Fatal("the synthetic stale writer did not use the original credential")
+			}
+			if err := devices.SavePairing(ctx, attempt, stale); !errors.Is(err, qrauth.ErrPairingProof) {
+				t.Fatalf("a stale writer could save the abandoned attempt: %v", err)
+			}
+			if current, err := repo.GetInstanceByID(id); err != nil || current.PendingPairingJID != nil || current.PendingPairingCheckpoint != nil {
+				t.Fatalf("the abandoned attempt still blocks a new QR: %v", err)
+			}
+			continue
+		}
+		device, proof, err := loadQRPairingDevice(ctx, repo, instance, receiptTestOwner, devices)
+		if err != nil || proof != nil || qrauth.Fingerprint(device) != attempt.Fingerprint {
+			t.Fatalf("the legacy recovery lost the committed credential: %v", err)
+		}
+		run := &clientRun{ctx: ctx, pairingDevices: devices}
+		run.pendingPairing.Store(&pendingQRPairing{jid: jid.String(), attemptID: attempt.ID.String()})
+		client := &MyClient{userID: id, WAClient: &whatsmeow.Client{Store: device}, instanceRepository: repo, run: run}
+		if err := client.persistQRPairing(jid.String()); err != nil {
+			t.Fatal(err)
+		}
+		if current, err := repo.GetInstanceByID(id); err != nil || !current.Connected || current.Jid != jid.String() || current.HasQRAuthProof() {
+			t.Fatalf("legacy confirmation did not preserve the original runtime mode: %v", err)
+		}
 	}
 }
 
@@ -250,7 +326,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if _, err := repo.Create(instance_model.Instance{Id: id, Name: id, Token: id, ClientName: receiptTestOwner}); err != nil {
 		t.Fatal(err)
 	}
-	runReceiptChild(t, ctx, schema, driver, dir, id, receiptCommitSignal)
+	runReceiptChild(t, ctx, schema, driver, dir, id, receiptCommitSignal, false)
 
 	instance, err := repo.GetInstanceByID(id)
 	if err != nil {
@@ -493,7 +569,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 			if _, err := repo.Create(instance_model.Instance{Id: pendingID, Name: pendingID, Token: pendingID, ClientName: receiptTestOwner}); err != nil {
 				t.Fatal(err)
 			}
-			runReceiptChild(t, ctx, schema, driver, dir, pendingID, receiptReservedSignal)
+			runReceiptChild(t, ctx, schema, driver, dir, pendingID, receiptReservedSignal, false)
 			pending, err := repo.GetInstanceByID(pendingID)
 			if err != nil || pending.PendingPairingJID == nil || pending.PendingPairingCheckpoint == nil ||
 				pending.PendingPairingCheckpoint.Phase != instance_model.QRPairingWriting {
@@ -947,7 +1023,7 @@ func TestLegacyQRLogoutReleasesLifecycleAfterReadDeadline(t *testing.T) {
 	}
 }
 
-func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id, stopAt string) {
+func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id, stopAt string, legacy bool) {
 	t.Helper()
 	binary, err := os.Executable()
 	if err != nil {
@@ -955,7 +1031,8 @@ func runReceiptChild(t *testing.T, ctx context.Context, schema, driver, dir, id,
 	}
 	cmd := exec.CommandContext(ctx, binary, "-test.run=^TestQRReceiptRecoversAcrossProcessDeath$")
 	cmd.Env = append(os.Environ(), "EVOLUTION_QR_RECEIPT_CHILD="+driver, "EVOLUTION_QR_RECEIPT_SCHEMA="+schema,
-		"EVOLUTION_QR_RECEIPT_DIR="+dir, "EVOLUTION_QR_RECEIPT_ID="+id, "EVOLUTION_QR_RECEIPT_STOP="+stopAt)
+		"EVOLUTION_QR_RECEIPT_DIR="+dir, "EVOLUTION_QR_RECEIPT_ID="+id, "EVOLUTION_QR_RECEIPT_STOP="+stopAt,
+		fmt.Sprintf("EVOLUTION_QR_LEGACY_WRITE=%t", legacy))
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -1010,11 +1087,18 @@ func stopAfterReceiptCommit(t *testing.T, repo instance_repository.InstanceRepos
 	ctx := t.Context()
 	id, dir := os.Getenv("EVOLUTION_QR_RECEIPT_ID"), os.Getenv("EVOLUTION_QR_RECEIPT_DIR")
 	_, devices, _ := openReceiptFixtureStore(t, driver, dir, schema, false)
-	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: dir, QRPairingReceipts: true}
+	legacy := os.Getenv("EVOLUTION_QR_LEGACY_WRITE") == "true"
+	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: dir, QRPairingReceipts: !legacy}
 	service := whatsmeowService{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		instanceRepository: receiptCrashRepository{InstanceRepository: repo, stopAt: os.Getenv("EVOLUTION_QR_RECEIPT_STOP")}}
 	run := &clientRun{ctx: ctx, writes: &instanceWrites{}}
-	identity, err := service.authorizeReceiptStore(ctx, devices)
+	var identity qrauth.Identity
+	var err error
+	if legacy {
+		identity, err = devices.PrepareLegacyPairingIdentity(ctx)
+	} else {
+		identity, err = service.authorizeReceiptStore(ctx, devices)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1023,14 +1107,22 @@ func stopAfterReceiptCommit(t *testing.T, repo instance_repository.InstanceRepos
 	if !service.reserveQRPairing(run, id, receiptTestOwner, "", jid) {
 		t.Fatal("could not reserve the synthetic QR")
 	}
+	device := restartReceiptDevice(devices, jid, legacy)
+	device.Container = confirmedLogoutStore{
+		DeviceContainer: devices, putDevice: service.guardPairingDeviceSave(run, id, receiptTestOwner, devices, identity, legacy),
+	}
+	t.Fatalf("the process was expected to stop before the SDK received an outcome: %v", device.Save(ctx))
+}
+
+func restartReceiptDevice(devices *qrauth.DeviceStore, jid types.JID, legacy bool) *store.Device {
 	device := devices.NewDevice()
 	device.ID = &jid
+	if legacy {
+		device.NoiseKey = keys.NewKeyPairFromPrivateKey([32]byte{1, 2, 3})
+	}
 	device.Account = &waAdv.ADVSignedDeviceIdentity{
 		Details: []byte{1}, AccountSignature: make([]byte, 64),
 		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
 	}
-	device.Container = confirmedLogoutStore{
-		DeviceContainer: devices, putDevice: service.guardReceiptDeviceSave(run, id, receiptTestOwner, devices, identity),
-	}
-	t.Fatalf("the process was expected to stop before the SDK received an outcome: %v", device.Save(ctx))
+	return device
 }

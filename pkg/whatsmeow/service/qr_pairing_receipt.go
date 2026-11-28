@@ -52,6 +52,10 @@ func pairingAttempt(jid types.JID, checkpoint instance_model.QRPairingCheckpoint
 }
 
 func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner string, devices *qrauth.DeviceStore, identity qrauth.Identity) func(context.Context, *store.Device) error {
+	return w.guardPairingDeviceSave(run, id, owner, devices, identity, false)
+}
+
+func (w *whatsmeowService) guardPairingDeviceSave(run *clientRun, id, owner string, devices *qrauth.DeviceStore, identity qrauth.Identity, legacy bool) func(context.Context, *store.Device) error {
 	var verified *qrauth.PairingAttempt // Protected by pairingWrite.
 	writeMayHaveCommitted := false
 	return func(ctx context.Context, device *store.Device) error {
@@ -65,6 +69,9 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 		stop := context.AfterFunc(run.ctx, cancel)
 		defer stop()
 		if verified != nil {
+			if legacy {
+				return devices.UpdatePairedDevice(saveCtx, *verified, device)
+			}
 			return w.updateReceiptDevice(saveCtx, devices, *verified, device)
 		}
 		pending := run.pendingPairing.Load()
@@ -73,7 +80,7 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 		}
 		checkpoint := instance_model.QRPairingCheckpoint{
 			AttemptID: pending.attemptID, CredentialFingerprint: qrauth.Fingerprint(device),
-			AuthStoreID: &identity.StoreID, AuthGeneration: &identity.Generation,
+			AuthStoreID: &identity.StoreID, AuthGeneration: &identity.Generation, LegacyWrite: legacy,
 		}
 		attempt, err := pairingAttempt(device.GetJID(), checkpoint)
 		if err != nil {
@@ -83,7 +90,7 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 			return w.instanceRepository.ResolveQRPairingReservation(resolveCtx, id, owner, pending.jid, pending.attemptID,
 				func(writeCtx context.Context, current instance_model.QRPairingCheckpoint) (bool, error) {
 					expected, err := pairingAttempt(device.GetJID(), current)
-					if err != nil || current.Phase != instance_model.QRPairingWriting || current.RollbackKnown || expected != attempt {
+					if err != nil || current.Phase != instance_model.QRPairingWriting || current.RollbackKnown || expected != attempt || current.LegacyWrite != legacy {
 						return false, instance_repository.ErrQRPairingCredentialUncertain
 					}
 					return write(writeCtx)
@@ -104,10 +111,16 @@ func (w *whatsmeowService) guardReceiptDeviceSave(run *clientRun, id, owner stri
 		}
 		if !committed && errors.Is(err, qrauth.ErrPairingCommitUncertain) {
 			proofCtx, cancelProof := context.WithTimeout(run.ctx, 2*time.Second)
-			proofErr := w.instanceRepository.WithQRAuthStore(proofCtx, attempt.StoreID, attempt.Generation, func() error {
+			verify := func() error {
 				_, err := devices.RecoverPairing(proofCtx, attempt)
 				return err
-			})
+			}
+			var proofErr error
+			if legacy {
+				proofErr = verify()
+			} else {
+				proofErr = w.instanceRepository.WithQRAuthStore(proofCtx, attempt.StoreID, attempt.Generation, verify)
+			}
 			cancelProof()
 			committed = proofErr == nil
 			err = errors.Join(err, proofErr)

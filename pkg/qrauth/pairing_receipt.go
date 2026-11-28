@@ -64,6 +64,26 @@ func (s *DeviceStore) Identity(ctx context.Context) (Identity, error) {
 	return identity, err
 }
 
+// PrepareLegacyPairingIdentity initializes an empty, migrated auth store.
+// An identity already present is retained, without enrolling it for history delivery.
+func (s *DeviceStore) PrepareLegacyPairingIdentity(ctx context.Context) (Identity, error) {
+	identity, err := s.Identity(ctx)
+	if !errors.Is(err, ErrPairingProof) {
+		return identity, err
+	}
+	if err := s.CheckPairingReceiptSchema(ctx); err != nil {
+		return Identity{}, err
+	}
+	if err := s.retryAuthWrite(ctx, func() error {
+		_, err := s.db.Exec(ctx, `INSERT INTO qr_auth_store_identity (singleton, store_id, generation)
+			VALUES (1, $1, $2) ON CONFLICT (singleton) DO NOTHING`, uuid.New(), uuid.New())
+		return err
+	}); err != nil {
+		return Identity{}, err
+	}
+	return s.Identity(ctx)
+}
+
 // UnlinkStoreIdentity scopes confirmation across hosts sharing a verified
 // PostgreSQL store. An older store can still use host-local receipts.
 func (s *DeviceStore) UnlinkStoreIdentity(ctx context.Context) (string, error) {

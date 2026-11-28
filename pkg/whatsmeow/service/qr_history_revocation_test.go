@@ -120,7 +120,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Exec("DROP SCHEMA " + identifier + " CASCADE")
-	if err := db.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}, &instance_model.QRLiveLogoutCompletion{}); err != nil {
+	if err := db.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.AutoMigrate(&instance_model.QRInstanceState{}, &instance_model.QRAuthStoreBinding{}); err != nil {
@@ -131,6 +131,9 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 	}
 	t.Run("atomic instance outbox", func(t *testing.T) {
 		checkAtomicLogoutAfterProcessDeath(t, db, schema)
+	})
+	t.Run("live notice interrupted before acknowledgement", func(t *testing.T) {
+		checkStagedLiveLogoutAfterProcessDeath(t, db, repo, schema)
 	})
 	for _, dialect := range []string{"sqlite", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
@@ -443,6 +446,10 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if pending, ok := recovery.deferredHistoryRevocations.LoadAndDelete(key); !ok || !pending.(deferredHistoryRevocation).NotifyLogout {
 				t.Fatal("a retired socket dropped the notice before dispatch began")
 			}
+			// Reset the synthetic instance before exercising a separate delivery.
+			if err := db.Exec("DELETE FROM qr_live_logout_completions WHERE instance_id = ? AND handled = false", id).Error; err != nil {
+				t.Fatal(err)
+			}
 			newClient.run.writes.fence.Store(nil)
 			newClient.run.ctx = liveContext
 			if err := db.Exec("UPDATE instances SET connected = true WHERE id = ?", id).Error; err != nil {
@@ -462,11 +469,17 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err := db.Exec("ALTER TABLE qr_live_logout_completions SET UNLOGGED").Error; err != nil {
+				t.Fatal(err)
+			}
 			if err := repo.WithQRPromotedDevice(ctx, assignment, func() error {
 				t.Fatal("the live completion let a revoked credential reconnect before either outbox returned")
 				return nil
 			}); !errors.Is(err, instance_repository.ErrQRHistoryRevoked) {
 				t.Fatalf("the live completion did not fence the revoked credential: %v", err)
+			}
+			if err := db.Exec("ALTER TABLE qr_live_logout_completions SET LOGGED").Error; err != nil {
+				t.Fatal(err)
 			}
 			if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_revocation_outbox RENAME TO qr_auth_history_revocation_outbox"); err != nil {
 				t.Fatal(err)
@@ -504,8 +517,8 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 				t.Fatal(err)
 			}
 			newClient.run.pairingDevices = nil
-			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: true}, acceptTestLogout); !dispatch || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
-				t.Fatalf("the legacy current socket could not report logout before restarting for migration: %v", err)
+			if dispatch, err := newClient.recordRevokedReceiptHistory(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut, OnConnect: true}, acceptTestLogout); dispatch || !errors.Is(err, instance_repository.ErrQRLogoutNotificationSchema) {
+				t.Fatalf("the retained live notice was dispatched again before restarting for migration: %v", err)
 			}
 			newClient.run.pairingDevices = devices
 			if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at; ALTER TABLE fixture_logout_intents RENAME TO qr_logout_intents").Error; err != nil {
@@ -1103,8 +1116,8 @@ func recordQRHistoryRevocationChild(t *testing.T, repo instance_repository.Insta
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	cfg := &config.Config{ClientName: receiptTestOwner, LogDirectory: t.TempDir()}
+	defer cancel()
+	cfg := &config.Config{ClientName: instance.ClientName, LogDirectory: t.TempDir()}
 	client := &MyClient{
 		userID: id, config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		run: &clientRun{ctx: ctx, cancel: cancel, writes: &instanceWrites{}, receiptSession: &receiptSession{
@@ -1114,6 +1127,15 @@ func recordQRHistoryRevocationChild(t *testing.T, repo instance_repository.Insta
 			},
 		}},
 	}
+	if os.Getenv("EVOLUTION_QR_INTERRUPT_LIVE_LOGOUT") == "1" {
+		_, err := client.recordRevokedReceiptHistory(&events.LoggedOut{Reason: historyRevocationReason, OnConnect: true}, func() bool {
+			fmt.Println(revocationCommitted)
+			time.Sleep(30 * time.Second)
+			return true
+		})
+		t.Fatalf("the fixture did not stop inside live dispatch: %v", err)
+	}
+	cancel()
 	client.run.writes.mu.Lock()
 	client.handleReceiptEvent(&events.LoggedOut{Reason: events.ConnectFailureLoggedOut})
 	client.run.writes.mu.Unlock()
@@ -1122,6 +1144,69 @@ func recordQRHistoryRevocationChild(t *testing.T, repo instance_repository.Insta
 	}
 	fmt.Println(revocationCommitted)
 	time.Sleep(30 * time.Second)
+}
+
+func checkStagedLiveLogoutAfterProcessDeath(t *testing.T, db *gorm.DB, repo instance_repository.InstanceRepository, schema string) {
+	t.Helper()
+	ctx, id := t.Context(), uuid.New()
+	const owner = "staged-logout-fixture"
+	received := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var notice struct {
+			Event, InstanceID string
+			Data              struct{ OnConnect bool }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&notice); err != nil || notice.Event != "LoggedOut" ||
+			notice.InstanceID != id.String() || !notice.Data.OnConnect {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		received <- r.Header.Get("Idempotency-Key")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	instance := instance_model.Instance{Id: id.String(), Name: id.String(), Token: id.String(), ClientName: owner,
+		Jid: "15551234567:47@s.whatsapp.net", Connected: true, Events: "CONNECTION", Webhook: server.URL}
+	if err := db.Create(&instance).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE instances SET qr_auth_store_id = ?, qr_auth_generation = ?, qr_credential_fingerprint = ? WHERE id = ?",
+		uuid.New(), uuid.New(), strings.Repeat("b", 64), id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN notification_due_at TO fixture_due_at; ALTER TABLE qr_logout_intents RENAME TO fixture_logout_intents").Error; err != nil {
+		t.Fatal(err)
+	}
+	killAfterQRHistoryRevocation(t, schema, id, "EVOLUTION_QR_INTERRUPT_LIVE_LOGOUT=1")
+	if err := db.Exec("ALTER TABLE qr_history_revocations RENAME COLUMN fixture_due_at TO notification_due_at; ALTER TABLE fixture_logout_intents RENAME TO qr_logout_intents").Error; err != nil {
+		t.Fatal(err)
+	}
+	var staged instance_model.QRLiveLogoutCompletion
+	if err := db.Where("instance_id = ?", id).Take(&staged).Error; err != nil || staged.Handled {
+		t.Fatalf("the publisher ran before a retryable notice was durable: %v", err)
+	}
+	if err := db.Model(&staged).Update("retry_at", gorm.Expr("statement_timestamp()")).Error; err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{ClientName: owner, LogDirectory: t.TempDir()}
+	worker := &whatsmeowService{config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		webhookProducer: webhook_producer.NewWebhookProducer("", nil)}
+	if err := worker.resumeQRLiveLogoutCompletions(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if delivered, err := worker.deliverNextQRLogout(ctx, owner); err != nil || !delivered {
+		t.Fatalf("the interrupted live notice could not be retried after cutover: %v", err)
+	}
+	select {
+	case key := <-received:
+		if key == "" {
+			t.Fatal("the recovered notice lacked an idempotency key")
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	default:
+		t.Fatal("the recovered notice did not reach the webhook")
+	}
 }
 
 func killAfterQRHistoryRevocation(t *testing.T, schema string, id uuid.UUID, extra ...string) {

@@ -25,8 +25,9 @@ type InstanceRepository interface {
 	CheckQRHistoryRevocations(context.Context) error
 	WithQRActiveHistory(context.Context, *instance_model.Instance, func(*instance_model.Instance) error) error
 	RecordQRHistoryRevocation(context.Context, instance_model.QRHistoryRevocation, string) (bool, error)
+	StageQRLiveLogout(context.Context, instance_model.QRHistoryRevocation, time.Duration) (bool, error)
 	RecordQRLiveLogoutCompletion(context.Context, instance_model.QRHistoryRevocation) error
-	PendingQRLiveLogoutCompletions(context.Context, string) ([]instance_model.QRHistoryRevocation, error)
+	PendingQRLiveLogoutCompletions(context.Context, string) ([]instance_model.QRLiveLogoutCompletion, error)
 	ClearQRLiveLogoutCompletion(context.Context, instance_model.QRHistoryRevocation) error
 	MarkQRHistoryRevocationOffline(context.Context, instance_model.QRHistoryRevocation, string) (bool, error)
 	ClaimQRHistoryRevocation(context.Context, string) (*instance_model.QRHistoryRevocation, error)

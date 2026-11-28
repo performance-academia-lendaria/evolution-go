@@ -58,7 +58,12 @@ func loadQRPairingDevice(ctx context.Context, repo instance_repository.InstanceR
 					if errors.Is(err, qrauth.ErrPairingAbandoned) {
 						return false, instance_repository.ErrQRPairingAbandoned
 					}
-					if err == nil && device != nil {
+					if current.LegacyWrite && current.Phase == instance_model.QRPairingWriting && errors.Is(err, qrauth.ErrPairingProof) {
+						// The auth store only abandons an exact, unattached reservation.
+						// Its durable tombstone fences any writer that still tries to save it.
+						return false, abandonReceipt(checkCtx, reader, attempt)
+					}
+					if err == nil && device != nil && !current.LegacyWrite {
 						proof = &attempt
 					}
 					return device != nil, err
