@@ -162,6 +162,23 @@ func (s *lifecycleService) ClearInstanceCache(string, string) error   { return s
 func (s *lifecycleService) ForceUpdateJid(string, string) error       { return nil }
 func (s *lifecycleService) ReconnectClient(string) error              { return s.reconnect() }
 func (s *lifecycleService) StartClient(*whatsmeow_service.ClientData) { s.directStarts++ }
+func (*lifecycleService) HasAuthenticatedSession(string, string) bool { return false }
+
+type foreignLegacyDeleteRepository struct {
+	lifecycleRepository
+}
+
+func (*foreignLegacyDeleteRepository) GetInstanceByIDContext(_ context.Context, id string) (*instance_model.Instance, error) {
+	return &instance_model.Instance{Id: id, Jid: "15551234567:3@s.whatsapp.net", ClientName: "saved-host"}, nil
+}
+
+func TestUnnamedLegacyDeleteRequiresALocalAuthenticatedSession(t *testing.T) {
+	svc := instances{config: &config.Config{}, instanceRepository: &foreignLegacyDeleteRepository{},
+		whatsmeowService: &lifecycleService{clear: func() error { return nil }}}
+	if _, err := svc.Delete(t.Context(), "fixture"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("unnamed host could delete a session it never restored: %v", err)
+	}
+}
 
 func TestExactConnectRequiresAnOwningHost(t *testing.T) {
 	svc := instances{config: &config.Config{}}

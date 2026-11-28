@@ -31,6 +31,7 @@ var errReceiptPostgresConfig = errors.New("invalid PostgreSQL authentication sto
 // Consume each quoted or escaped value before looking for the next option.
 var postgresKeywordOption = regexp.MustCompile(`(?s)^[\s\pZ]*([^=\s\pZ]+)[\s\pZ]*=[\s\pZ]*('(?:[^'\\]|\\.)*'|(?:\\.|[^'\\\s\pZ])(?:\\.|[^\\\s\pZ])*|$)`)
 var postgresOptionEscape = regexp.MustCompile(`(?s)\\(.)`)
+var postgresOptionQuote = strings.NewReplacer(`\`, `\\`, "'", `\'`)
 
 // ReceiptPostgresConnector uses the caller's context during transaction start.
 func ReceiptPostgresConnector(dsn string) (driver.Connector, error) {
@@ -265,15 +266,15 @@ func readInlinePostgresTLS(dsn string) *inlinePostgresTLS {
 			return nil
 		}
 		key, value := option[1], option[2]
+		if strings.HasPrefix(value, "'") {
+			value = value[1 : len(value)-1]
+		}
+		value = postgresOptionEscape.ReplaceAllString(value, "$1")
 		switch key {
 		case "sslinline", "sslmode", "sslrootcert", "sslcert", "sslkey":
-			if strings.HasPrefix(value, "'") {
-				value = value[1 : len(value)-1]
-			}
-			settings[key] = postgresOptionEscape.ReplaceAllString(value, "$1")
+			settings[key] = value
 		default:
-			driverDSN.WriteString(strings.TrimSpace(option[0]))
-			driverDSN.WriteByte(' ')
+			writePostgresOption(&driverDSN, key, value)
 		}
 		remaining = strings.TrimSpace(remaining[len(option[0]):])
 	}
@@ -292,14 +293,19 @@ func readInlinePostgresTLS(dsn string) *inlinePostgresTLS {
 	}
 	// pgx builds the verification policy from sslmode. Load the supplied PEM
 	// into that policy without interpreting it, or inherited TLS values, as paths.
-	driverDSN.WriteString("sslrootcert='' sslcert='' sslkey='' sslmode=")
-	driverDSN.WriteByte('\'')
-	driverDSN.WriteString(strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(mode))
-	driverDSN.WriteByte('\'')
+	driverDSN.WriteString("sslrootcert='' sslcert='' sslkey='' ")
+	writePostgresOption(&driverDSN, "sslmode", mode)
 	return &inlinePostgresTLS{
-		legacyDSN: dsn, driverDSN: driverDSN.String(), root: root,
+		legacyDSN: dsn, driverDSN: strings.TrimSpace(driverDSN.String()), root: root,
 		clientCert: settings["sslcert"], clientKey: settings["sslkey"],
 	}
+}
+
+func writePostgresOption(dsn *strings.Builder, key, value string) {
+	dsn.WriteString(key)
+	dsn.WriteString("='")
+	dsn.WriteString(postgresOptionQuote.Replace(value))
+	dsn.WriteString("' ")
 }
 
 func (i *inlinePostgresTLS) configure(config *pgx.ConnConfig) error {

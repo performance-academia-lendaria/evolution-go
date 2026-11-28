@@ -387,6 +387,14 @@ func TestQRHostCutoverRequiresBothSchemas(t *testing.T) {
 			restore: "ALTER TABLE instances ENABLE TRIGGER instances_clear_stale_pairing_checkpoint",
 		},
 		{
+			name: "pairing checkpoint guard omits jid",
+			hide: `DROP TRIGGER instances_clear_stale_pairing_checkpoint ON instances;
+				CREATE TRIGGER instances_clear_stale_pairing_checkpoint
+				BEFORE UPDATE OF pending_pairing_jid OR DELETE ON instances
+				FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint()`,
+			restore: pairingCheckpointGuardDDL,
+		},
+		{
 			name:    "unlink receipts",
 			hide:    "ALTER TABLE qr_instance_commands RENAME TO fixture_instance_commands",
 			restore: "ALTER TABLE fixture_instance_commands RENAME TO qr_instance_commands",

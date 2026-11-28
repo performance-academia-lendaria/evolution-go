@@ -56,6 +56,7 @@ import (
 type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
 	HasQRWorker(instanceID string) bool
+	HasAuthenticatedSession(instanceID, jid string) bool
 	ConnectOnStartup(clientName string)
 	ResumeQRUnlinks(context.Context, string)
 	ResumeQRPairingRollbacks(context.Context)
@@ -494,6 +495,17 @@ func (w *whatsmeowService) HasQRWorker(id string) bool {
 		return false
 	}
 	return value.(*clientRun).live()
+}
+
+func (w *whatsmeowService) HasAuthenticatedSession(id, jid string) bool {
+	value, found := w.starts.Load(id)
+	if !found || jid == "" {
+		return false
+	}
+	run := value.(*clientRun)
+	paired := run.pairedJID.Load()
+	client := run.socket.Load()
+	return paired != nil && *paired == jid && client != nil && run.live() && client.IsLoggedIn()
 }
 
 func (run *clientRun) live() bool {

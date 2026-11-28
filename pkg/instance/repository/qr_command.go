@@ -49,6 +49,7 @@ type QRDelete struct {
 	AbsentOnly             bool
 	LookupUnlinkCredential QRUnlinkCredentialLookup
 	legacyOwner            *string
+	legacyJID              string
 }
 
 // QRUnlinkCredentialLookup reads the saved credential while its instance and JID are locked.
@@ -295,6 +296,10 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 			if !ownerMatches || current.Name != command.Agent {
 				return ErrQRCommandConflict
 			}
+			restoredOnUnnamedHost := command.legacyOwner != nil && command.ClientName == "" && current.ClientName != ""
+			if restoredOnUnnamedHost && (current.Jid == "" || current.Jid != command.legacyJID) {
+				return ErrQRPairingCredentialUncertain
+			}
 			unlinkJID = current.Jid
 			if current.PendingPairingJID != nil {
 				unlinkJID = *current.PendingPairingJID
@@ -337,6 +342,9 @@ func (i *instanceRepository) DeleteQR(ctx context.Context, command QRDelete, isL
 					unlinkCredential, err = command.LookupUnlinkCredential(ctx, unlinkJID)
 					if err != nil {
 						return err
+					}
+					if restoredOnUnnamedHost && unlinkCredential.Fingerprint == "" {
+						return ErrQRPairingCredentialUncertain
 					}
 				}
 				if err := deleteInstance(tx, command.InstanceID); err != nil {

@@ -19,6 +19,11 @@ import (
 
 func newQRPostgresTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
+	return openQRPostgresTestDB(t, "")
+}
+
+func openQRPostgresTestDB(t *testing.T, schema string) *gorm.DB {
+	t.Helper()
 	dsn := os.Getenv("EVOLUTION_QR_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set EVOLUTION_QR_TEST_DATABASE_URL to run with disposable PostgreSQL")
@@ -28,11 +33,25 @@ func newQRPostgresTestDB(t *testing.T) *gorm.DB {
 		target.Port == 0 || len(target.Fallbacks) != 0 || target.TLSConfig != nil {
 		t.Fatal("the fixture is restricted to the disposable evolution_qr_test database on loopback")
 	}
+	if schema != "" {
+		target.RuntimeParams["search_path"] = schema
+	}
 	connection := stdlib.OpenDB(*target)
 	t.Cleanup(func() { connection.Close() })
 	db, err := gorm.Open(postgres.New(postgres.Config{Conn: connection}), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if schema != "" {
+		name := pgx.Identifier{schema}.Sanitize()
+		if err := db.Exec("CREATE SCHEMA " + name).Error; err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Exec("DROP SCHEMA " + name + " CASCADE").Error; err != nil {
+				t.Error(err)
+			}
+		})
 	}
 	if err := db.AutoMigrate(&instance_model.Instance{}, &label_model.Label{}, &message_model.Message{}, &instance_model.QRCommand{}); err != nil {
 		t.Fatal(err)

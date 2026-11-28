@@ -378,7 +378,7 @@ func (i *instanceRepository) Delete(ctx context.Context, instance *instance_mode
 	command := QRDelete{
 		InstanceID: instance.Id, OperationID: commandID, ClientName: executingHost,
 		Agent: instance.Name, Fingerprint: digest, Force: true, LookupUnlinkCredential: lookup,
-		legacyOwner: &instance.ClientName,
+		legacyOwner: &instance.ClientName, legacyJID: instance.Jid,
 	}
 	return i.DeleteQR(ctx, command, nil)
 }

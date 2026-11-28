@@ -541,7 +541,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if _, _, err := repo.Delete(ctx, promoted, promoted.ClientName, nil); !errors.Is(err, instance_repository.ErrQRCommandConflict) {
 		t.Fatalf("legacy DELETE did not preserve the protected credential: %v", err)
 	}
-	if _, err := repo.UpdateLoggedOut(id, jid, "fixture", "", instance_model.QRUnlinkCredential{}); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
+	if _, err := repo.UpdateLoggedOut(id, jid, "fixture", promoted.ClientName, instance_model.QRUnlinkCredential{}); !errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) {
 		t.Fatalf("legacy logout changed the protected credential: %v", err)
 	}
 	alias := uuid.NewString()

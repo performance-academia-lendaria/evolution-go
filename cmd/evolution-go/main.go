@@ -354,6 +354,10 @@ func pairingCheckpointGuardInstalled(db *gorm.DB) (bool, error) {
 		WHERE t.tgrelid = 'instances'::regclass AND t.tgname = 'instances_clear_stale_pairing_checkpoint'
 		AND NOT t.tgisinternal AND t.tgtype = 27 AND t.tgenabled IN ('O', 'A')
 		AND p.proname = 'clear_stale_pairing_checkpoint' AND p.pronamespace = c.relnamespace
+		AND t.tgqual IS NULL AND (
+			SELECT array_agg(a.attname::text ORDER BY a.attname::text)
+			FROM pg_catalog.pg_attribute a WHERE a.attrelid = t.tgrelid AND a.attnum = ANY(t.tgattr::smallint[])
+		) = ARRAY['jid', 'pending_pairing_jid']
 	)`).Scan(&installed).Error
 	return installed, err
 }

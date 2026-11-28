@@ -536,7 +536,7 @@ func TestLegacyLogoutRetainsCredentialCleanupAfterRestart(t *testing.T) {
 }
 
 func TestUnnamedLegacyHostCanRetireRestoredInstanceAndClaimLogoutCleanup(t *testing.T) {
-	db := newQRPostgresTestDB(t)
+	db := openQRPostgresTestDB(t, "unnamed_legacy_"+uuid.NewString()[:8])
 	repo := NewInstanceRepository(db)
 	ctx := t.Context()
 	id, savedOwner := uuid.NewString(), uuid.NewString()
@@ -555,14 +555,28 @@ func TestUnnamedLegacyHostCanRetireRestoredInstanceAndClaimLogoutCleanup(t *test
 	if err != nil || job == nil || job.InstanceID != id || job.UnlinkCompletedAt == nil || job.UnlinkJID == nil || *job.UnlinkJID != jid {
 		t.Fatalf("unnamed restart could not claim its logout work: %+v %v", job, err)
 	}
-	restored, err := restarted.GetInstanceByID(id)
+	restoredID := uuid.NewString()
+	restored, err := repo.Create(instance_model.Instance{
+		Id: restoredID, Name: restoredID, Token: restoredID, Jid: restoredID + ":43@s.whatsapp.net",
+		ClientName: savedOwner, Connected: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if outcome, _, err := restarted.Delete(ctx, restored, "", nil); err != nil || outcome != QRDeleted {
+	if _, _, err := restarted.Delete(ctx, restored, "", func(context.Context, string) (instance_model.QRUnlinkCredential, error) {
+		return instance_model.QRUnlinkCredential{}, nil
+	}); !errors.Is(err, ErrQRPairingCredentialUncertain) {
+		t.Fatalf("an unnamed host retired a session without its exact credential: %v", err)
+	}
+	if outcome, _, err := restarted.Delete(ctx, restored, "", func(_ context.Context, requested string) (instance_model.QRUnlinkCredential, error) {
+		if requested != restored.Jid {
+			return instance_model.QRUnlinkCredential{}, ErrQRPairingCredentialUncertain
+		}
+		return instance_model.QRUnlinkCredential{Fingerprint: strings.Repeat("d", 64)}, nil
+	}); err != nil || outcome != QRDeleted {
 		t.Fatalf("legacy deletion of the restored instance failed: %q %v", outcome, err)
 	}
-	receipt, err := restarted.ReadQRDeleteReceipt(ctx, id, LegacyQRDeleteOperationID(id), "", "")
+	receipt, err := restarted.ReadQRDeleteReceipt(ctx, restoredID, LegacyQRDeleteOperationID(restoredID), "", "")
 	if err != nil || !receipt.UnlinkPending {
 		t.Fatalf("legacy deletion hid its pending work from the executing host: %+v %v", receipt, err)
 	}

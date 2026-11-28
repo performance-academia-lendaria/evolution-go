@@ -655,6 +655,10 @@ func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDele
 		return i.whatsmeowService.QRUnlinkCredential(ctx, jid)
 	}
 	err = i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
+		if host == "" && instance.ClientName != "" &&
+			!i.whatsmeowService.HasAuthenticatedSession(instance.Id, instance.Jid) {
+			return "", nil, gorm.ErrRecordNotFound
+		}
 		return i.instanceRepository.Delete(ctx, instance, host, lookup)
 	})
 	if err != nil {
