@@ -151,9 +151,15 @@ func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
 		t.Fatalf("offline migration changed the existing connection or created a pairing checkpoint: %v", err)
 	}
 	t.Run("legacy writes invalidate earlier logout authority", func(t *testing.T) {
-		// An older producer reinstalls only this trigger.
-		if err := db.Exec(pairingCheckpointGuardDDL).Error; err != nil {
+		// The older two-column checkpoint guard did not touch the logout trigger.
+		if err := db.Exec(`DROP TRIGGER instances_clear_stale_pairing_checkpoint ON instances;
+			CREATE TRIGGER instances_clear_stale_pairing_checkpoint
+			BEFORE UPDATE OF pending_pairing_jid, jid OR DELETE ON instances
+			FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint()`).Error; err != nil {
 			t.Fatal(err)
+		}
+		if installed, err := pairingCheckpointGuardInstalled(db); err != nil || !installed {
+			t.Fatalf("cutover rejected the compatible checkpoint trigger: %v", err)
 		}
 		for _, changed := range []string{"jid = 'new-jid'", "client_name = 'other-host'"} {
 			fixture := uuid.New()

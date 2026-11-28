@@ -342,7 +342,7 @@ const pairingCheckpointGuardDDL = `CREATE OR REPLACE FUNCTION clear_stale_pairin
 		$$;
 		DROP TRIGGER IF EXISTS instances_clear_stale_pairing_checkpoint ON instances;
 		CREATE TRIGGER instances_clear_stale_pairing_checkpoint
-		BEFORE UPDATE OF pending_pairing_jid, jid OR DELETE ON instances
+		BEFORE UPDATE OF pending_pairing_jid, jid, client_name OR DELETE ON instances
 		FOR EACH ROW EXECUTE FUNCTION clear_stale_pairing_checkpoint();`
 
 // Keep this independent so an older producer can replace its checkpoint guard.
@@ -376,7 +376,8 @@ func pairingCheckpointGuardInstalled(db *gorm.DB) (bool, error) {
 		AND t.tgenabled IN ('O', 'A') AND p.pronamespace = c.relnamespace AND t.tgqual IS NULL
 	)
 	SELECT EXISTS (SELECT FROM guards WHERE tgname = 'instances_clear_stale_pairing_checkpoint'
-		AND proname = 'clear_stale_pairing_checkpoint' AND tgtype = 27 AND columns = ARRAY['jid', 'pending_pairing_jid'])
+		AND proname = 'clear_stale_pairing_checkpoint' AND tgtype = 27
+		AND columns IN (ARRAY['jid', 'pending_pairing_jid'], ARRAY['client_name', 'jid', 'pending_pairing_jid']))
 	AND EXISTS (SELECT FROM guards WHERE tgname = 'instances_clear_stale_legacy_logout_receipt'
 		AND proname = 'clear_stale_legacy_logout_receipt' AND tgtype = 19 AND columns = ARRAY['client_name', 'jid', 'pending_pairing_jid'])
 	AND EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = 'instances'::regclass
