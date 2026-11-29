@@ -577,6 +577,15 @@ func TestLogoutRecoversPlaintextAfterFailedTLSReconnect(t *testing.T) {
 }
 
 func TestLogoutUsesVerifiedTLSNameOfDiscoveredPeerWithMultipleSeeds(t *testing.T) {
+	for _, scheme := range []string{"tls", "nats"} {
+		t.Run(scheme, func(t *testing.T) {
+			checkDiscoveredPeerTLSName(t, scheme)
+		})
+	}
+}
+
+func checkDiscoveredPeerTLSName(t *testing.T, scheme string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -610,9 +619,12 @@ func TestLogoutUsesVerifiedTLSNameOfDiscoveredPeerWithMultipleSeeds(t *testing.T
 	defer discovered.Close()
 	serveTLSFixture(seed, serverTLS, true, discovered.Addr().String())
 	reconnected := make(chan struct{}, 1)
-	producer := &natsProducer{url: "tls://localhost:" + strconv.Itoa(seed.Addr().(*net.TCPAddr).Port) + ",tls://127.0.0.1:0"}
+	producer := &natsProducer{url: scheme + "://localhost:" + strconv.Itoa(seed.Addr().(*net.TCPAddr).Port) + "," + scheme + "://127.0.0.1:0"}
 	ordinary, err := nats.Connect(producer.url, nats.DontRandomize(), nats.ReconnectWait(time.Millisecond),
-		nats.Secure(&tls.Config{RootCAs: trust}), producer.observeTLS,
+		func(options *nats.Options) error {
+			options.TLSConfig = &tls.Config{RootCAs: trust}
+			return nil
+		}, producer.observeTLS,
 		nats.ReconnectHandler(func(*nats.Conn) { reconnected <- struct{}{} }))
 	if err != nil {
 		t.Fatal(err)
@@ -647,6 +659,24 @@ func TestLogoutUsesVerifiedTLSNameOfDiscoveredPeerWithMultipleSeeds(t *testing.T
 	defer cancel()
 	if err := producer.PublishLogout(ctx, "fixture.logout", []byte("test"), "fixture"); err != nil {
 		t.Fatalf("logout publisher did not reuse the verified hostname: %v", err)
+	}
+}
+
+func TestMultiSeedObserverDoesNotForceTLSOnPlaintextBroker(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	encrypted := serveTLSFixture(listener, &tls.Config{}, false)
+	producer := &natsProducer{url: "nats://" + listener.Addr().String() + ",nats://127.0.0.1:0"}
+	conn, err := nats.Connect(producer.url, nats.DontRandomize(), producer.observeTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if <-encrypted {
+		t.Fatal("the observer forced TLS on a plaintext connection")
 	}
 }
 

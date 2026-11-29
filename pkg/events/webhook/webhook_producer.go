@@ -65,7 +65,7 @@ func (p *webhookProducer) HistoryDestinations(instanceURL string) []string {
 // DeliverHistory reports the HTTP result so the history queue can retain a
 // failed destination and record confirmed ones independently.
 func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, endpoint string, key string) error {
-	return deliverConfirmedWebhook(ctx, payload, endpoint, key, nil, false)
+	return deliverConfirmedWebhook(ctx, payload, endpoint, key, nil)
 }
 
 func (p *webhookProducer) DeliverLogout(ctx context.Context, payload []byte, endpoint, key string, authorize func(func() error) error) error {
@@ -91,10 +91,10 @@ func (p *webhookProducer) DeliverLogoutWithRequestFence(ctx context.Context, pay
 		return authorize(requestReady.Load(), send)
 	})
 	defer transport.CloseIdleConnections()
-	return deliverConfirmedWebhook(ctx, payload, endpoint, key, transport, true)
+	return deliverConfirmedWebhook(ctx, payload, endpoint, key, transport)
 }
 
-func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper, allowHTTPSUpgrade bool) error {
+func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper) error {
 	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || req.Method != http.MethodPost || req.Response == nil ||
 			(req.Response.StatusCode != http.StatusTemporaryRedirect && req.Response.StatusCode != http.StatusPermanentRedirect) {
@@ -105,7 +105,7 @@ func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key 
 			effectivePort(req.URL) == effectivePort(previous) {
 			return nil
 		}
-		if allowHTTPSUpgrade && sameHostHTTPSUpgrade(previous, req.URL) {
+		if sameHostHTTPSUpgrade(previous, req.URL) {
 			return nil
 		}
 		return http.ErrUseLastResponse

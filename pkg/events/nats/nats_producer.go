@@ -135,6 +135,9 @@ func (p *natsProducer) natsTLSConfig(conn *nats.Conn) *tls.Config {
 }
 
 func (p *natsProducer) observeTLS(options *nats.Options) error {
+	if seeds := natsFallback(p.url, natsPeer{}, nil); len(seeds) <= 1 {
+		return nil
+	}
 	config := options.TLSConfig.Clone()
 	if config == nil {
 		config = &tls.Config{MinVersion: tls.VersionTLS12}
@@ -152,6 +155,7 @@ func (p *natsProducer) observeTLS(options *nats.Options) error {
 		return nil
 	}
 	options.TLSConfig = config
+	// Leave Secure unchanged so nats:// brokers can still negotiate plaintext or TLS.
 	return nil
 }
 
@@ -583,11 +587,8 @@ func NewNatsProducer(
 	producer := &natsProducer{
 		url: url, natsGlobalEnabled: natsGlobalEnabled, natsGlobalEvents: natsGlobalEvents, loggerWrapper: loggerWrapper,
 	}
-	options := []nats.Option{nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1), nats.ReconnectHandler(producer.rememberTLS)}
-	if seeds := natsFallback(url, natsPeer{}, nil); len(seeds) > 1 && seeds[0].tls != nil {
-		options = append(options, producer.observeTLS)
-	}
-	conn, err := nats.Connect(url, options...)
+	conn, err := nats.Connect(url, nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1),
+		nats.ReconnectHandler(producer.rememberTLS), producer.observeTLS)
 	if err != nil {
 		logger.LogError("Failed to connect to NATS: %v", err)
 		producer.natsGlobalEnabled = false

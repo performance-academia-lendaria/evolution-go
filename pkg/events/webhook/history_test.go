@@ -60,7 +60,7 @@ func TestLogoutFenceCoversEverySocketWrite(t *testing.T) {
 	result := make(chan error, 1)
 	go func() {
 		endpoint := "http://fixture.test/" + strings.Repeat("p", 4500)
-		result <- deliverConfirmedWebhook(ctx, []byte("fixture"), endpoint, "event-id", transport, true)
+		result <- deliverConfirmedWebhook(ctx, []byte("fixture"), endpoint, "event-id", transport)
 	}()
 	select {
 	case <-started:
@@ -101,7 +101,7 @@ func TestLogoutFenceReleasesBeforeHTTP2Response(t *testing.T) {
 		return send()
 	})
 	defer transport.CloseIdleConnections()
-	if err := deliverConfirmedWebhook(ctx, []byte("fixture"), server.URL, "event-id", transport, true); err != nil {
+	if err := deliverConfirmedWebhook(ctx, []byte("fixture"), server.URL, "event-id", transport); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -139,7 +139,7 @@ func TestLogoutReauthorizesRedirectAndRejectsHTTPFailure(t *testing.T) {
 	}
 }
 
-func TestLogoutFollowsSameHostHTTPSUpgrade(t *testing.T) {
+func TestConfirmedWebhooksFollowSameHostHTTPSUpgrade(t *testing.T) {
 	const origin = "http://127.0.0.1"
 	const secure = "https://127.0.0.1"
 	https := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -186,24 +186,31 @@ func TestLogoutFollowsSameHostHTTPSUpgrade(t *testing.T) {
 	defer func() { http.DefaultTransport = previous }()
 
 	p := &webhookProducer{}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	if err := p.DeliverLogout(ctx, []byte("fixture"), origin+"/receive", "event-id", func(send func() error) error {
-		return send()
-	}); err != nil {
-		t.Fatalf("logout did not follow a same-host HTTPS upgrade: %v", err)
+	deliveries := []struct {
+		name string
+		send func(context.Context, []byte, string, string) error
+	}{
+		{"history", p.DeliverHistory},
+		{"logout", func(ctx context.Context, payload []byte, endpoint, key string) error {
+			return p.DeliverLogout(ctx, payload, endpoint, key, func(send func() error) error { return send() })
+		}},
 	}
-	if err := p.DeliverLogout(ctx, []byte("fixture"), secure+":443/default-port", "event-id", func(send func() error) error {
-		return send()
-	}); err != nil {
-		t.Fatalf("logout rejected the same HTTPS origin with an omitted default port: %v", err)
-	}
-	for _, path := range []string{"/downgrade", "/other-port"} {
-		if err := p.DeliverLogout(ctx, []byte("fixture"), origin+path, "event-id", func(send func() error) error {
-			return send()
-		}); err == nil {
-			t.Fatalf("logout followed an unauthorized redirect from %s", path)
-		}
+	for _, delivery := range deliveries {
+		t.Run(delivery.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if err := delivery.send(ctx, []byte("fixture"), origin+"/receive", "event-id"); err != nil {
+				t.Fatalf("same-host HTTPS upgrade was rejected: %v", err)
+			}
+			if err := delivery.send(ctx, []byte("fixture"), secure+":443/default-port", "event-id"); err != nil {
+				t.Fatalf("same HTTPS origin with an omitted default port was rejected: %v", err)
+			}
+			for _, path := range []string{"/downgrade", "/other-port"} {
+				if err := delivery.send(ctx, []byte("fixture"), origin+path, "event-id"); err == nil {
+					t.Fatalf("followed an unauthorized redirect from %s", path)
+				}
+			}
+		})
 	}
 }
 
