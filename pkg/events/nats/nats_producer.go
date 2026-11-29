@@ -593,18 +593,24 @@ func NewNatsProducer(
 	producer := &natsProducer{
 		url: url, natsGlobalEnabled: natsGlobalEnabled, natsGlobalEvents: natsGlobalEvents, loggerWrapper: loggerWrapper,
 	}
-	conn, err := nats.Connect(url, nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1),
-		nats.ReconnectHandler(producer.rememberTLS), producer.observeTLS)
-	if err != nil {
+	if err := producer.connect(); err != nil {
 		logger.LogError("Failed to connect to NATS: %v", err)
 		producer.natsGlobalEnabled = false
 		producer.natsGlobalEvents = nil
-		return producer
 	}
-
-	producer.conn = conn
-	producer.rememberTLS(conn)
 	return producer
+}
+
+func (p *natsProducer) connect(options ...nats.Option) error {
+	options = append(options, nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1),
+		nats.ReconnectHandler(p.rememberTLS), p.observeTLS)
+	conn, err := nats.Connect(p.url, options...)
+	if err != nil {
+		return err
+	}
+	p.conn = conn
+	p.rememberTLS(conn)
+	return nil
 }
 
 func (p *natsProducer) Produce(

@@ -619,19 +619,21 @@ func checkDiscoveredPeerTLSName(t *testing.T, scheme string) {
 	}
 	defer discovered.Close()
 	serveTLSFixture(seed, serverTLS, true, discovered.Addr().String())
-	reconnected := make(chan struct{}, 1)
 	producer := &natsProducer{url: scheme + "://localhost:" + strconv.Itoa(seed.Addr().(*net.TCPAddr).Port) + "," + scheme + "://127.0.0.1:0"}
-	ordinary, err := nats.Connect(producer.url, nats.DontRandomize(), nats.ReconnectWait(time.Millisecond),
+	err = producer.connect(nats.DontRandomize(), nats.ReconnectWait(time.Millisecond),
 		func(options *nats.Options) error {
 			options.TLSConfig = &tls.Config{RootCAs: trust}
 			return nil
-		}, producer.observeTLS,
-		nats.ReconnectHandler(func(*nats.Conn) { reconnected <- struct{}{} }))
+		})
 	if err != nil {
 		t.Fatal(err)
 	}
+	ordinary := producer.conn
 	defer ordinary.Close()
-	producer.conn = ordinary
+	if !ordinary.IsConnected() {
+		t.Fatal("ordinary connection did not reach the first TLS seed")
+	}
+	reconnected := ordinary.StatusChanged(nats.CONNECTED)
 	_ = seed.Close()
 	serveTLSFixture(discovered, serverTLS, true)
 	if err := ordinary.ForceReconnect(); err != nil {
