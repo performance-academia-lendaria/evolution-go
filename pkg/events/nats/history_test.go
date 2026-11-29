@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/nats-io/nats.go"
 )
 
@@ -678,6 +679,41 @@ func TestMultiSeedObserverDoesNotForceTLSOnPlaintextBroker(t *testing.T) {
 	if <-encrypted {
 		t.Fatal("the observer forced TLS on a plaintext connection")
 	}
+}
+
+func TestMultiSeedObserverKeepsPlaintextWebSocket(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		info := "INFO {\"server_id\":\"fixture\",\"proto\":1,\"max_payload\":1024}\r\n"
+		if err := conn.WriteMessage(websocket.BinaryMessage, []byte(info)); err != nil {
+			return
+		}
+		for {
+			_, message, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if strings.Contains(string(message), "PING\r\n") {
+				if err := conn.WriteMessage(websocket.BinaryMessage, []byte("PONG\r\n")); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer server.Close()
+
+	producer := &natsProducer{url: "ws" + strings.TrimPrefix(server.URL, "http") + ",ws://127.0.0.1:0"}
+	conn, err := nats.Connect(producer.url, nats.DontRandomize(), nats.Timeout(time.Second), producer.observeTLS)
+	if err != nil {
+		t.Fatalf("the plaintext WebSocket should still connect: %v", err)
+	}
+	conn.Close()
 }
 
 func serveTLSFixture(listener net.Listener, certificate *tls.Config, required bool, discovered ...string) <-chan bool {

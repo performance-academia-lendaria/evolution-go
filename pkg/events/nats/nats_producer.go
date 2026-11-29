@@ -135,7 +135,13 @@ func (p *natsProducer) natsTLSConfig(conn *nats.Conn) *tls.Config {
 }
 
 func (p *natsProducer) observeTLS(options *nats.Options) error {
-	if seeds := natsFallback(p.url, natsPeer{}, nil); len(seeds) <= 1 {
+	seeds := natsFallback(p.url, natsPeer{}, nil)
+	if len(seeds) <= 1 {
+		return nil
+	}
+	first, err := parseNATSEndpoint(seeds[0].url)
+	// nats.go starts TLS for a WebSocket whenever TLSConfig is present.
+	if err == nil && first.Scheme == "ws" && seeds[0].tls == nil {
 		return nil
 	}
 	config := options.TLSConfig.Clone()
