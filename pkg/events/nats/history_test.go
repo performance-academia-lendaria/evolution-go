@@ -3,16 +3,21 @@ package nats_producer
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -571,7 +576,81 @@ func TestLogoutRecoversPlaintextAfterFailedTLSReconnect(t *testing.T) {
 	checkLogoutCorePublish(t, listener, producer)
 }
 
-func serveTLSFixture(listener net.Listener, certificate *tls.Config, required bool) <-chan bool {
+func TestLogoutUsesVerifiedTLSNameOfDiscoveredPeerWithMultipleSeeds(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := x509.NewCertPool()
+	trust.AddCert(certificate)
+	serverTLS := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+
+	seed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seed.Close()
+	discovered, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discovered.Close()
+	serveTLSFixture(seed, serverTLS, true, discovered.Addr().String())
+	reconnected := make(chan struct{}, 1)
+	producer := &natsProducer{url: "tls://localhost:" + strconv.Itoa(seed.Addr().(*net.TCPAddr).Port) + ",tls://127.0.0.1:0"}
+	ordinary, err := nats.Connect(producer.url, nats.DontRandomize(), nats.ReconnectWait(time.Millisecond),
+		nats.Secure(&tls.Config{RootCAs: trust}), producer.observeTLS,
+		nats.ReconnectHandler(func(*nats.Conn) { reconnected <- struct{}{} }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ordinary.Close()
+	producer.conn = ordinary
+	_ = seed.Close()
+	serveTLSFixture(discovered, serverTLS, true)
+	if err := ordinary.ForceReconnect(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reconnected:
+	case <-time.After(4 * time.Second):
+		t.Fatal("ordinary connection did not reach the discovered TLS peer")
+	}
+	if current, err := parseNATSEndpoint(ordinary.ConnectedUrl()); err != nil || current.Host != discovered.Addr().String() {
+		t.Fatal("ordinary connection did not fail over to the discovered peer")
+	}
+
+	serveTLSFixture(discovered, serverTLS, true)
+	verifiedName := producer.verifiedServerName.Swap(nil)
+	ctxWithoutName, cancelWithoutName := context.WithTimeout(context.Background(), time.Second)
+	defer cancelWithoutName()
+	if err := producer.PublishLogout(ctxWithoutName, "fixture.logout", []byte("test"), "fixture"); err == nil {
+		t.Fatal("certificate without an IP SAN was accepted without the verified hostname")
+	}
+	producer.verifiedServerName.Store(verifiedName)
+
+	serveTLSFixture(discovered, serverTLS, true)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := producer.PublishLogout(ctx, "fixture.logout", []byte("test"), "fixture"); err != nil {
+		t.Fatalf("logout publisher did not reuse the verified hostname: %v", err)
+	}
+}
+
+func serveTLSFixture(listener net.Listener, certificate *tls.Config, required bool, discovered ...string) <-chan bool {
 	encrypted := make(chan bool, 1)
 	go func() {
 		socket, err := listener.Accept()
@@ -580,7 +659,10 @@ func serveTLSFixture(listener net.Listener, certificate *tls.Config, required bo
 		}
 		defer socket.Close()
 		_ = socket.SetDeadline(time.Now().Add(2 * time.Second))
-		info := map[string]any{"server_id": "fixture", "proto": 1, "tls_available": true, "tls_required": required}
+		info := map[string]any{"server_id": "fixture", "proto": 1, "max_payload": 1024, "tls_available": true, "tls_required": required}
+		if len(discovered) > 0 {
+			info["connect_urls"] = discovered
+		}
 		encoded, _ := json.Marshal(info)
 		_, _ = io.WriteString(socket, "INFO "+string(encoded)+"\r\n")
 		input := bufio.NewReader(socket)

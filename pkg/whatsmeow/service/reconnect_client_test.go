@@ -865,6 +865,27 @@ func TestForeignReconnectDoesNotAlterPersistedState(t *testing.T) {
 	}
 }
 
+func TestUnnamedForceReconnectPreparationPreservesSavedLegacyJID(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	instance := &instance_model.Instance{Id: "fixture", ClientName: "old-host", Jid: "saved-jid"}
+	w := &whatsmeowService{
+		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+			return instance, nil
+		}},
+		config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+	}
+	if err := w.ForceUpdateJid(instance.Id, "5550101"); err != nil {
+		t.Fatalf("the unnamed host should leave the saved JID alone: %v", err)
+	}
+	if instance.Jid != "saved-jid" {
+		t.Fatal("force-reconnect preparation changed the saved JID")
+	}
+	instance.Jid = ""
+	if err := w.ForceUpdateJid(instance.Id, "5550101"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("the unnamed host should not assign a JID to another host: %v", err)
+	}
+}
+
 func TestQRRemovalReturnsAfterCommitWhileWorkerDrains(t *testing.T) {
 	cfg := &config.Config{LogDirectory: t.TempDir()}
 	w := &whatsmeowService{loggerWrapper: logger_wrapper.NewLoggerManager(cfg)}

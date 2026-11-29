@@ -99,7 +99,7 @@ type natsPeer struct {
 	tls        *tls.Config
 }
 
-func connectedNATSPeer(conn *nats.Conn) natsPeer {
+func (p *natsProducer) connectedNATSPeer(conn *nats.Conn) natsPeer {
 	if conn == nil {
 		return natsPeer{}
 	}
@@ -111,14 +111,14 @@ func connectedNATSPeer(conn *nats.Conn) natsPeer {
 		cluster:    conn.ConnectedClusterName(),
 		discovered: conn.DiscoveredServers(),
 	}
-	peer.tls = natsTLSConfig(conn)
+	peer.tls = p.natsTLSConfig(conn)
 	if peer.endpoint != conn.ConnectedUrl() || peer.serverID != conn.ConnectedServerId() {
 		return natsPeer{}
 	}
 	return peer
 }
 
-func natsTLSConfig(conn *nats.Conn) *tls.Config {
+func (p *natsProducer) natsTLSConfig(conn *nats.Conn) *tls.Config {
 	endpoint := conn.ConnectedUrl()
 	if endpoint == "" || !natsConnectionUsesTLS(conn) || conn.ConnectedUrl() != endpoint {
 		return nil
@@ -127,11 +127,36 @@ func natsTLSConfig(conn *nats.Conn) *tls.Config {
 	if config == nil {
 		config = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
+	if p.observesTLS {
+		// Only the ordinary connection may update the observed TLS name.
+		config.VerifyConnection = p.originalTLSVerifier
+	}
 	return config
 }
 
+func (p *natsProducer) observeTLS(options *nats.Options) error {
+	config := options.TLSConfig.Clone()
+	if config == nil {
+		config = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	p.observesTLS = true
+	p.originalTLSVerifier = config.VerifyConnection
+	config.VerifyConnection = func(state tls.ConnectionState) error {
+		if p.originalTLSVerifier != nil {
+			if err := p.originalTLSVerifier(state); err != nil {
+				return err
+			}
+		}
+		serverName := state.ServerName
+		p.verifiedServerName.Store(&serverName)
+		return nil
+	}
+	options.TLSConfig = config
+	return nil
+}
+
 func (p *natsProducer) rememberTLS(conn *nats.Conn) {
-	if config := natsTLSConfig(conn); config != nil {
+	if config := p.natsTLSConfig(conn); config != nil {
 		p.negotiatedTLS.Store(config)
 	}
 }
@@ -140,20 +165,25 @@ func (p *natsProducer) logoutPeer() natsPeer {
 	if p.conn == nil {
 		return natsPeer{}
 	}
-	peer := connectedNATSPeer(p.conn)
+	serverName := p.verifiedServerName.Load()
+	peer := p.connectedNATSPeer(p.conn)
 	if peer.tls != nil {
 		p.negotiatedTLS.Store(peer.tls)
 		// A discovered IP may use the certificate of its configured DNS
-		// endpoint. Preserve that name when there is a single configured seed.
+		// endpoint. Use the name verified by this connection's TLS handshake.
 		if peer.tls.ServerName == "" {
 			active, _ := parseNATSEndpoint(peer.endpoint)
-			seeds := natsFallback(p.url, natsPeer{}, nil)
-			if active != nil && net.ParseIP(active.Hostname()) != nil && len(seeds) == 1 &&
+			if active != nil && net.ParseIP(active.Hostname()) != nil &&
 				hasNATSEndpoint(peer.discovered, peer.endpoint) {
-				seed, err := parseNATSEndpoint(seeds[0].url)
-				if err == nil && net.ParseIP(seed.Hostname()) == nil {
+				if serverName != nil && serverName == p.verifiedServerName.Load() && *serverName != "" {
 					peer.tls = peer.tls.Clone()
-					peer.tls.ServerName = seed.Hostname()
+					peer.tls.ServerName = *serverName
+				} else if seeds := natsFallback(p.url, natsPeer{}, nil); len(seeds) == 1 {
+					seed, err := parseNATSEndpoint(seeds[0].url)
+					if err == nil && net.ParseIP(seed.Hostname()) == nil {
+						peer.tls = peer.tls.Clone()
+						peer.tls.ServerName = seed.Hostname()
+					}
 				}
 			}
 		}
@@ -224,7 +254,7 @@ type natsDialResult struct {
 
 func (p *natsProducer) verifiedRoute(conn *nats.Conn) bool {
 	if p.conn != nil {
-		active := connectedNATSPeer(p.conn)
+		active := p.connectedNATSPeer(p.conn)
 		if active.endpoint != "" {
 			return active.sameRoute(conn)
 		}
@@ -527,12 +557,15 @@ func (d *historyNATSDialer) close() {
 }
 
 type natsProducer struct {
-	conn              *nats.Conn
-	negotiatedTLS     atomic.Pointer[tls.Config]
-	url               string
-	natsGlobalEnabled bool
-	natsGlobalEvents  []string
-	loggerWrapper     *logger_wrapper.LoggerManager
+	conn                *nats.Conn
+	negotiatedTLS       atomic.Pointer[tls.Config]
+	verifiedServerName  atomic.Pointer[string]
+	observesTLS         bool
+	originalTLSVerifier func(tls.ConnectionState) error
+	url                 string
+	natsGlobalEnabled   bool
+	natsGlobalEvents    []string
+	loggerWrapper       *logger_wrapper.LoggerManager
 }
 
 // NewNatsLogoutPublisher uses a bounded connection per publish and does
@@ -550,7 +583,11 @@ func NewNatsProducer(
 	producer := &natsProducer{
 		url: url, natsGlobalEnabled: natsGlobalEnabled, natsGlobalEvents: natsGlobalEvents, loggerWrapper: loggerWrapper,
 	}
-	conn, err := nats.Connect(url, nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1), nats.ReconnectHandler(producer.rememberTLS))
+	options := []nats.Option{nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1), nats.ReconnectHandler(producer.rememberTLS)}
+	if seeds := natsFallback(url, natsPeer{}, nil); len(seeds) > 1 && seeds[0].tls != nil {
+		options = append(options, producer.observeTLS)
+	}
+	conn, err := nats.Connect(url, options...)
 	if err != nil {
 		logger.LogError("Failed to connect to NATS: %v", err)
 		producer.natsGlobalEnabled = false

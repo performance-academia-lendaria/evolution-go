@@ -423,6 +423,10 @@ func (w *whatsmeowService) ForceUpdateJid(instanceId string, number string) erro
 	}
 
 	if instance.ClientName != "" && instance.ClientName != w.config.ClientName {
+		if w.config.ClientName == "" && instance.Jid != "" {
+			// The legacy reconnect path can reuse the saved JID without reassigning it.
+			return nil
+		}
 		return gorm.ErrRecordNotFound
 	}
 
