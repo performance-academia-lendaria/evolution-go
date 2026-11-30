@@ -3,6 +3,7 @@ package whatsmeow_service
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ const logoutWorkTimeout = maxLogoutDestinations*(historyDeliveryTimeout+time.Sec
 	historyDeliveryTimeout + time.Second + 4*historyDatabaseTimeout // One destination may require a metadata refresh.
 const logoutClaimLease = logoutWorkTimeout + 15*time.Second
 const logoutWorkerLimit = 4
+const logoutPollInterval = 2 * time.Second
 
 // Leave room for an eight-second retried handoff, rollback and rescheduling.
 const logoutIntentPollTimeout = 12 * time.Second
@@ -102,7 +104,7 @@ func (w *whatsmeowService) resumeQRLogoutNotificationsUntil(ctx context.Context,
 }
 
 func (w *whatsmeowService) drainQRLogoutWork(ctx context.Context, owner string, stopClaims <-chan struct{}, next func(context.Context, string) (bool, error)) {
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(logoutPollInterval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		select {
@@ -139,7 +141,16 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 	defer cancel()
 	err = w.deliverQRLogout(work, job)
 	_, onlyWebSocketFailed := err.(*qrLogoutWebSocketFailure)
-	if onlyWebSocketFailed || errors.Is(err, instance_repository.ErrQRLogoutMetadataBusy) {
+	if onlyWebSocketFailed {
+		retry, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
+		defer stop()
+		// A new claim ID jitters the deadline across one polling interval.
+		// Workers without local subscribers must not win at the same phase indefinitely.
+		jitterMillis := int64(binary.BigEndian.Uint16(job.NotificationClaimID[:2])) % logoutPollInterval.Milliseconds()
+		delay := time.Second + time.Duration(jitterMillis)*time.Millisecond
+		return true, w.instanceRepository.RetryQRLogoutWebSocket(retry, job, delay)
+	}
+	if errors.Is(err, instance_repository.ErrQRLogoutMetadataBusy) {
 		retry, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 		defer stop()
 		return true, w.instanceRepository.RetryQRLogoutNotification(retry, job)

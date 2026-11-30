@@ -36,6 +36,7 @@ type InstanceRepository interface {
 	HasScheduledQRLogoutNotification(context.Context, instance_model.QRHistoryRevocation) (bool, error)
 	ClaimQRLogoutNotification(context.Context, string, time.Duration) (*instance_model.QRLogoutNotification, error)
 	RetryQRLogoutNotification(context.Context, *instance_model.QRLogoutNotification) error
+	RetryQRLogoutWebSocket(context.Context, *instance_model.QRLogoutNotification, time.Duration) error
 	WithQRLogoutAssignment(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance, *bool) error) error
 	WithQRLogoutRoute(context.Context, *instance_model.QRLogoutNotification, func(*instance_model.Instance) error) error
 	PinQRLogoutWebhookPayload(context.Context, *instance_model.QRLogoutNotification, string, func(*instance_model.Instance, *bool) error) (string, bool, error)
