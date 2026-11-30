@@ -37,6 +37,13 @@ func TestQRMigrationProtectsWritesFromOlderHosts(t *testing.T) {
 	if kept, err := labels.GetAllLabelsByInstanceID(historicalOrphan.InstanceID); err != nil || len(kept) != 1 {
 		t.Fatalf("migration changed existing label rows: %v", err)
 	}
+	t.Run("historical orphan update", func(t *testing.T) {
+		historicalOrphan.LabelName = "late edit"
+		var pgErr *pgconn.PgError
+		if err := labels.UpsertLabel(historicalOrphan); !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+			t.Fatalf("legacy label edit changed a preserved orphan: %v", err)
+		}
+	})
 	instance := instance_model.Instance{
 		Id: uuid.NewString(), Name: "test-agent", Token: uuid.NewString(), ClientName: "named-host",
 	}
@@ -74,39 +81,86 @@ func TestQRMigrationProtectsWritesFromOlderHosts(t *testing.T) {
 	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != instance_repository.QRDeleted {
 		t.Fatalf("replay no longer returns the original receipt: %q %v", outcome, err)
 	}
-	t.Run("concurrent absent receipt", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		id := uuid.NewString()
-		tx := db.WithContext(ctx).Begin(&sql.TxOptions{Isolation: sql.LevelReadCommitted})
-		if tx.Error != nil {
-			t.Fatal(tx.Error)
-		}
-		defer tx.Rollback()
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 1299755))", id).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := tx.Create(&instance_model.QRCommand{
-			InstanceID: id, OperationID: uuid.NewString(), ClientName: "named-host", Action: "delete",
-			Fingerprint: strings.Repeat("b", 64), Outcome: instance_repository.QRAbsent,
-		}).Error; err != nil {
-			t.Fatal(err)
-		}
-		result := make(chan error, 1)
-		go func() {
-			result <- db.WithContext(ctx).Create(&instance_model.Instance{Id: id, Token: uuid.NewString()}).Error
-		}()
-		select {
-		case err := <-result:
-			t.Fatalf("legacy create did not wait for the receipt transaction: %v", err)
-		case <-time.After(100 * time.Millisecond):
-		}
-		if err := tx.Commit().Error; err != nil {
-			t.Fatal(err)
-		}
-		var pgErr *pgconn.PgError
-		if err := <-result; !errors.As(err, &pgErr) || pgErr.Code != "23514" {
-			t.Fatalf("legacy create did not see the committed absent receipt: %v", err)
-		}
-	})
+	for _, isolation := range []sql.IsolationLevel{sql.LevelReadCommitted, sql.LevelRepeatableRead} {
+		t.Run(isolation.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			id := uuid.NewString()
+			tx := db.WithContext(ctx).Begin(&sql.TxOptions{Isolation: sql.LevelReadCommitted})
+			if tx.Error != nil {
+				t.Fatal(tx.Error)
+			}
+			defer tx.Rollback()
+			legacy := db.WithContext(ctx).Begin(&sql.TxOptions{Isolation: isolation})
+			if legacy.Error != nil {
+				t.Fatal(legacy.Error)
+			}
+			defer legacy.Rollback()
+			// Take the legacy snapshot before the receipt's transaction commits.
+			if err := legacy.Exec("SELECT 1 FROM instances WHERE id = ?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 1299755))", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Create(&instance_model.QRCommand{
+				InstanceID: id, OperationID: uuid.NewString(), ClientName: "named-host", Action: "delete",
+				Fingerprint: strings.Repeat("b", 64), Outcome: instance_repository.QRAbsent,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan error, 1)
+			go func() {
+				result <- legacy.Create(&instance_model.Instance{Id: id, Token: uuid.NewString()}).Error
+			}()
+			select {
+			case err := <-result:
+				t.Fatalf("legacy create did not wait for the receipt transaction: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			if err := tx.Commit().Error; err != nil {
+				t.Fatal(err)
+			}
+			var pgErr *pgconn.PgError
+			if err := <-result; !errors.As(err, &pgErr) || (pgErr.Code != "23514" && pgErr.Code != "40001") {
+				t.Fatalf("legacy create did not see the committed absent receipt: %v", err)
+			}
+		})
+	}
+}
+
+func TestQRWriteGuardsAreInstalledOffline(t *testing.T) {
+	db, _ := newQRCutoverTestDB(t)
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if installed, err := qrInstanceWriteGuardsInstalled(db); err != nil || installed {
+		t.Fatalf("ordinary startup installed locks on live instance and label tables: %v", err)
+	}
+}
+
+func TestQROfflineMigrationRejectsFallbackLabels(t *testing.T) {
+	db, connection := newQRCutoverTestDB(t)
+	connection.SetMaxOpenConns(1)
+	fallback := "labels_" + uuid.NewString()[:8]
+	if err := db.Exec("CREATE SCHEMA " + fallback).Error; err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec("DROP SCHEMA " + fallback + " CASCADE")
+	var schema string
+	if err := db.Raw("SELECT current_schema()").Scan(&schema).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("SET search_path TO " + schema + ", " + fallback).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE TABLE " + fallback + ".labels (id uuid PRIMARY KEY, instance_id uuid)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&instance_model.Instance{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyQRInstanceSchema(t.Context(), connection); err == nil {
+		t.Fatal("offline migration accepted an unguarded labels table from a fallback schema")
+	}
 }

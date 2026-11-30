@@ -316,23 +316,17 @@ func migrate(db *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0))").Error; err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}, &label_model.Label{}); err != nil {
+		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
 			return err
 		}
 		if err := instance_repository.EnsureQRLogoutFallbackTable(tx); err != nil {
 			return err
 		}
-		if err := installPairingCheckpointGuard(tx); err != nil {
-			return err
-		}
-		if installed, err := qrInstanceWriteGuardsInstalled(tx); err != nil || installed {
-			return err
-		}
-		return tx.Exec(qrInstanceWriteGuardsDDL).Error
+		return installPairingCheckpointGuard(tx)
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted}); err != nil {
 		return err
 	}
-	return db.AutoMigrate(&message_model.Message{})
+	return db.AutoMigrate(&message_model.Message{}, &label_model.Label{})
 }
 
 func checkPendingLegacyQRUnlinks(ctx context.Context, db *gorm.DB, clientName string) error {
@@ -482,23 +476,31 @@ func qrInstanceWriteGuardsInstalled(db *gorm.DB) (bool, error) {
 	var installed bool
 	err := db.Raw(`WITH tables AS (
 		SELECT to_regclass(format('%I.instances', current_schema())) AS instances,
-		       to_regclass(format('%I.labels', current_schema())) AS labels
-	)
-	SELECT EXISTS (
-		SELECT FROM pg_catalog.pg_trigger t
+		       to_regclass(format('%I.labels', current_schema())) AS labels,
+		       to_regclass(format('%I.qr_instance_commands', current_schema())) AS commands,
+		       to_regclass(format('%I.qr_instance_id_guard', current_schema())) AS id_guard
+	), guards AS (
+		SELECT t.tgrelid, t.tgname, t.tgtype, p.proname FROM pg_catalog.pg_trigger t
 		JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
 		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
-		WHERE t.tgrelid = tables.instances AND t.tgname = 'instances_reject_retired_qr_id'
-		  AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A') AND t.tgtype = 7 AND t.tgqual IS NULL
-		  AND p.pronamespace = c.relnamespace AND p.proname = 'reject_retired_qr_instance_id' AND p.prosecdef
-	) AND (tables.labels IS NULL OR EXISTS (
+		WHERE NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')
+		  AND p.pronamespace = c.relnamespace AND p.prosecdef
+	)
+	SELECT tables.id_guard IS NOT NULL
+	AND EXISTS (SELECT FROM guards WHERE tgrelid = tables.instances AND tgname = 'instances_reject_retired_qr_id'
+		AND proname = 'reject_retired_qr_instance_id' AND tgtype = 7)
+	AND EXISTS (SELECT FROM guards WHERE tgrelid = tables.commands AND tgname = 'qr_commands_record_retired_id'
+		AND proname = 'record_retired_qr_instance_id' AND tgtype = 21)
+	AND EXISTS (SELECT FROM guards WHERE tgrelid = tables.labels AND tgname = 'labels_require_instance_on_update'
+		AND proname = 'require_qr_label_parent' AND tgtype = 19)
+	AND EXISTS (
 		SELECT FROM pg_catalog.pg_constraint fk
 		JOIN pg_catalog.pg_attribute source ON source.attrelid = fk.conrelid AND source.attname = 'instance_id'
 		JOIN pg_catalog.pg_attribute target ON target.attrelid = fk.confrelid AND target.attname = 'id'
 		WHERE fk.conrelid = tables.labels AND fk.confrelid = tables.instances
 		  AND fk.conname = 'labels_qr_instance_fk' AND fk.contype = 'f' AND fk.confdeltype = 'c'
 		  AND fk.conkey = ARRAY[source.attnum] AND fk.confkey = ARRAY[target.attnum]
-	)) FROM tables`).Scan(&installed).Error
+	) FROM tables`).Scan(&installed).Error
 	return installed, err
 }
 

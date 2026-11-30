@@ -474,6 +474,13 @@ indisponíveis durante a migração, o serviço guarda o aviso nessa tabela.
 Assim que a fila de entrega estiver disponível, o worker transfere o aviso e
 acompanha a entrega pelo outbox.
 
+A mesma migração offline protege IDs de instância retirados e etiquetas no
+PostgreSQL. `instances`, `qr_instance_commands` e `labels` devem estar no schema
+ativo. Um ID com recibo terminal de exclusão exige reconciliação se a instância
+ainda estiver presente. A migração preserva etiquetas órfãs anteriores e bloqueia
+novas inserções ou edições com referência ausente. Mantenha as proteções ao voltar
+para um binário anterior, pois elas se aplicam às instruções SQL desse binário.
+
 Em hosts nomeados com os schemas de QR disponíveis, novas gravações de
 pareamento legado identificam a geração exata do banco de autenticação. Após
 uma interrupção, essa geração pode confirmar a credencial gravada ou liberar uma

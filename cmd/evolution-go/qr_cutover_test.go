@@ -168,6 +168,9 @@ func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
 	if err := db.Exec(`CREATE TABLE instances (id uuid PRIMARY KEY, name text, client_name text, jid text, connected boolean)`).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Exec(`CREATE TABLE labels (id uuid PRIMARY KEY, instance_id uuid)`).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Exec(`INSERT INTO instances VALUES (?, 'existing', ?, ?, true)`, id, host, jid).Error; err != nil {
 		t.Fatal(err)
 	}
