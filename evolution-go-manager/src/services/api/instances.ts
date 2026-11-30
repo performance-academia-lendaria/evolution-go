@@ -4,6 +4,7 @@
  */
 
 import apiClient from './client';
+import type { LoginCredentials } from '@/types/auth';
 import type {
   Instance,
   RawInstance,
@@ -227,20 +228,31 @@ export const updateAdvancedSettings = async (
  */
 export const getQrCode = async (
   instanceToken: string
-): Promise<{ qrcode: string; code: string }> => {
+): Promise<NonNullable<Instance['qrcode']>> => {
   const response = await apiClient.get<{
     message: string;
-    data: { Qrcode: string; Code: string };
+    data: {
+      qrcode?: string;
+      code?: string;
+      Qrcode?: string;
+      Code?: string;
+      passkeyStage?: string;
+      passkeyOpenUrl?: string;
+      passkeyCode?: string;
+    };
   }>('/instance/qr', {
     headers: {
       apikey: instanceToken,
     },
   });
 
-  // Map to lowercase for consistency
+  const data = response.data.data;
   return {
-    qrcode: response.data.data.Qrcode,
-    code: response.data.data.Code,
+    base64: data.qrcode ?? data.Qrcode,
+    code: data.code ?? data.Code,
+    passkeyStage: data.passkeyStage,
+    passkeyOpenUrl: data.passkeyOpenUrl,
+    passkeyCode: data.passkeyCode,
   };
 };
 
@@ -265,13 +277,59 @@ export const logoutInstance = async (instanceToken: string): Promise<void> => {
   });
 };
 
-/**
- * Delete an instance permanently
- * DELETE /instance/delete/:instanceId
- */
-export const deleteInstance = async (instanceId: string): Promise<void> => {
-  await apiClient.delete(`/instance/delete/${instanceId}`);
-};
+type DeleteReceipt = { outcome?: string; unlinkPending?: boolean; operationId?: string };
+
+type DeletionResult =
+  | { status: 'completed' }
+  | { status: 'pending'; operationId: string };
+
+const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
+
+function deleteReceiptPath(instanceId: string, operationId: string): string {
+  if (!uuid.test(instanceId) || !uuid.test(operationId)) {
+    throw new Error('Não foi possível identificar o recibo da exclusão.');
+  }
+  return `/instance/qr-delete/${instanceId}/${operationId}`;
+}
+
+export async function deleteInstance(instanceId: string, auth: LoginCredentials): Promise<DeletionResult> {
+  const response = await apiClient.delete<{ message?: string; data?: DeleteReceipt }>(
+    `/instance/delete/${encodeURIComponent(instanceId)}`,
+    { baseURL: auth.apiUrl, headers: { apikey: auth.apiKey } },
+  );
+  if (response.status === 200 && response.data?.message === 'success') {
+    return { status: 'completed' };
+  }
+  if (response.status === 202 && response.data?.data?.unlinkPending === true) {
+    const operationId = response.data.data.operationId ?? '';
+    const path = deleteReceiptPath(instanceId, operationId);
+    const location = response.headers.location;
+    if (location !== undefined && location !== path) {
+      const baseUrl = `${auth.apiUrl.replace(/\/+$/, '')}/`;
+      if (location !== new URL(path.slice(1), baseUrl).href) {
+        throw new Error('O endereço do recibo da exclusão é inválido.');
+      }
+    }
+    return { status: 'pending', operationId };
+  }
+  throw new Error('O servidor ainda não confirmou a exclusão da instância.');
+}
+
+export async function checkInstanceDeletion(
+  instanceId: string,
+  operationId: string,
+  auth: LoginCredentials,
+): Promise<'completed' | 'pending'> {
+  const response = await apiClient.get<{ data?: DeleteReceipt }>(deleteReceiptPath(instanceId, operationId), {
+    baseURL: auth.apiUrl,
+    headers: { apikey: auth.apiKey },
+  });
+  const receipt = response.data?.data;
+  if (response.status === 202 && receipt?.unlinkPending === true) return 'pending';
+  if (response.status === 200 && receipt?.unlinkPending === false &&
+      (receipt.outcome === 'deleted' || receipt.outcome === 'absent')) return 'completed';
+  throw new Error('O recibo ainda não confirma a desvinculação do aparelho.');
+}
 
 /**
  * Reconnect an instance

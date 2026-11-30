@@ -12,7 +12,7 @@ import {
   DialogTitle,
   Button,
 } from '@evoapi/design-system';
-import { QrCode, RefreshCw, X, CheckCircle2 } from 'lucide-react';
+import { QrCode, RefreshCw, X, CheckCircle2, ShieldCheck, ExternalLink } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Instance } from '@/types/instance';
 
@@ -21,6 +21,20 @@ interface QRCodeModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onRefresh?: () => Promise<void>;
+}
+
+function passkeyLink(openUrl: string | undefined): string | undefined {
+  if (!openUrl) return;
+  try {
+    const url = new URL(openUrl);
+    if (url.origin !== 'https://web.whatsapp.com' || !url.hash.startsWith('#wapk=')) return;
+    const encoded = url.hash.slice('#wapk='.length).replace(/-/g, '+').replace(/_/g, '/');
+    const ceremony = JSON.parse(atob(encoded)) as { b?: string };
+    if (!ceremony.b || ceremony.b === '<SET_PASSKEY_PUBLIC_URL>') return;
+    return url.href;
+  } catch {
+    return undefined;
+  }
 }
 
 export default function QRCodeModal({
@@ -103,6 +117,70 @@ export default function QRCodeModal({
               Fechar
             </Button>
           </div>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
+  if (instance.qrcode?.passkeyStage) {
+    const openUrl = passkeyLink(instance.qrcode.passkeyOpenUrl);
+    const passkeyCode = instance.qrcode.passkeyCode;
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ShieldCheck className="h-5 w-5 text-primary" />
+              Chave de acesso (passkey)
+            </DialogTitle>
+            <DialogDescription className="text-sidebar-foreground/70">
+              A conta exige uma chave de acesso para concluir a conexão da instância{' '}
+              <strong>{instance.instanceName}</strong>.
+            </DialogDescription>
+          </DialogHeader>
+
+          {passkeyCode && (
+            <div className="rounded-lg bg-sidebar-accent p-3 text-center">
+              <p className="text-xs text-sidebar-foreground/60">Código de confirmação</p>
+              <p className="mt-1 font-mono text-lg font-semibold tracking-widest">{passkeyCode}</p>
+              <p className="mt-1 text-xs text-sidebar-foreground/60">
+                Confirme na aba do WhatsApp Web se o código coincide.
+              </p>
+            </div>
+          )}
+
+          <ol className="list-decimal space-y-1 pl-5 text-sm text-sidebar-foreground/70">
+            <li>Instale a extensão Evolution Passkey Helper no Chrome ou Edge.</li>
+            <li>Abra o WhatsApp Web pelo botão abaixo.</li>
+            <li>Toque em Autenticar com chave de acesso e confirme com biometria ou PIN.</li>
+            <li>Volte para esta tela e aguarde a conexão.</li>
+          </ol>
+
+          {!openUrl && (
+            <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-500">
+              Confira a configuração de PASSKEY_PUBLIC_URL no servidor para abrir o WhatsApp Web.
+            </p>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <Button
+              disabled={!openUrl}
+              onClick={() => openUrl && window.open(openUrl, '_blank', 'noopener,noreferrer')}
+            >
+              <ExternalLink className="mr-2 h-4 w-4" />
+              Abrir WhatsApp Web
+            </Button>
+            <Button variant="outline" onClick={() => onOpenChange(false)}>Fechar</Button>
+          </div>
+
+          <a
+            className="text-center text-xs text-primary underline"
+            href="https://github.com/evolution-foundation/evolution-go/tree/main/passkey-helper"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Baixar Evolution Passkey Helper
+          </a>
         </DialogContent>
       </Dialog>
     );

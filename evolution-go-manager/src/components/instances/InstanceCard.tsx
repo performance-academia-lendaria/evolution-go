@@ -16,7 +16,7 @@ import type { Instance } from "@/types/instance";
 
 type InstanceCardProps = {
   instance: Instance;
-  isDeleting?: string | null;
+  deletionInProgress?: boolean;
   onSettings: (instance: Instance) => void;
   onDelete: (instance: Instance) => void;
   onConnect: (instance: Instance) => void;
@@ -43,7 +43,7 @@ const getStatusBadge = (status: string) => {
 
 export default function InstanceCard({
   instance,
-  isDeleting,
+  deletionInProgress,
   onSettings,
   onDelete,
   onConnect,
@@ -182,7 +182,8 @@ export default function InstanceCard({
           <Button
             variant="ghost"
             className="rounded-none h-12 px-4 text-red-500 hover:text-red-400 hover:bg-red-500/10"
-            disabled={isDeleting === instance.instanceName}
+            disabled={deletionInProgress}
+            aria-label="Remover instância"
             onClick={() => onDelete(instance)}
           >
             <Trash2 className="h-4 w-4" />

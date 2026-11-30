@@ -47,6 +47,9 @@ export interface Instance {
     base64?: string;
     code?: string;
     pairingCode?: string;
+    passkeyStage?: string;
+    passkeyOpenUrl?: string;
+    passkeyCode?: string;
   };
   integration?: string;
   webhook?: string;

@@ -24,16 +24,22 @@ Web interface for managing WhatsApp instances through [Evolution Go](https://git
 
 ## Quick Start
 
+The Manager source is based on Evolution Go commit `f70d278`. The QR and passkey flow reflects the Manager bundled with Evolution Go `0.7.2`.
+
 ```bash
-# Install dependencies
-pnpm install
-
-# Run in development mode
-pnpm dev
-
-# Build for production
-pnpm build
+npm ci
+npm run dev
 ```
+
+Build and test the assets that the Go server serves at `/manager`.
+
+```bash
+npm run build:embedded
+npx playwright-core install chromium
+npm run test:browser
+```
+
+Set `CHROME_PATH` to use an installed Chrome binary. The browser tests use an isolated HTTP server with test responses for the Go API.
 
 Available at `http://localhost:5174`
 

@@ -16,7 +16,7 @@ interface InstancesStore {
   fetchInstances: () => Promise<void>;
   addInstance: (instance: Instance) => void;
   updateInstance: (instanceName: string, updates: Partial<Instance>) => void;
-  removeInstance: (instanceName: string) => void;
+  removeInstance: (instanceId: string) => void;
   setLoading: (isLoading: boolean) => void;
   setError: (error: string | null) => void;
   clearError: () => void;
@@ -64,10 +64,10 @@ const useInstancesStore = create<InstancesStore>()((set) => ({
   },
 
   // Remove an instance from the store
-  removeInstance: (instanceName: string) => {
+  removeInstance: (instanceId: string) => {
     set((state) => ({
       instances: state.instances.filter(
-        (instance) => instance.instanceName !== instanceName
+        (instance) => instance.id !== instanceId
       ),
     }));
   },

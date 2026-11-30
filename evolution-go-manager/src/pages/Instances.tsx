@@ -14,7 +14,10 @@ import { Trash2, Layers } from 'lucide-react';
 import { toast } from 'sonner';
 
 import useInstancesStore from '@/store/instancesStore';
+import useAuthStore from '@/store/authStore';
+import useInstanceDeletionStore from '@/store/instanceDeletionStore';
 import { InstanceCard, InstancesHeader, CreateInstanceModal, QRCodeModal, ConnectConfigModal } from '@/components/instances';
+import PendingInstanceDeletions from '@/components/instances/PendingInstanceDeletions';
 import SendMessageModal from '@/components/instances/SendMessageModal';
 import TestMessageModal from '@/components/instances/TestMessageModal';
 import EmptyState from '@/components/base/EmptyState';
@@ -27,6 +30,10 @@ export default function Instances() {
   const navigate = useNavigate();
   const { instances, isLoading, fetchInstances, removeInstance } =
     useInstancesStore();
+  const apiUrl = useAuthStore((state) => state.apiUrl);
+  const pendingDeletions = useInstanceDeletionStore((state) => state.pending);
+  const requestDeletion = useInstanceDeletionStore((state) => state.requestDeletion);
+  const pendingHere = pendingDeletions.filter((receipt) => receipt.apiUrl === apiUrl);
   const [query, setQuery] = useState('');
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [qrcodeModal, setQrcodeModal] = useState<{
@@ -196,8 +203,7 @@ export default function Instances() {
           const instanceWithQr: Instance = {
             ...instance,
             qrcode: {
-              base64: qrData.qrcode,
-              code: qrData.code,
+              ...qrData,
               pairingCode: pairData.pairingCode,
             },
           };
@@ -237,10 +243,7 @@ export default function Instances() {
           // Update instance with QR code data
           const instanceWithQr: Instance = {
             ...instance,
-            qrcode: {
-              base64: qrData.qrcode,
-              code: qrData.code,
-            },
+            qrcode: qrData,
           };
 
           // Open QR Code modal
@@ -390,10 +393,7 @@ export default function Instances() {
         // Update the modal with fresh QR code
         const instanceWithQr: Instance = {
           ...updatedInstance,
-          qrcode: {
-            base64: qrData.qrcode,
-            code: qrData.code,
-          },
+          qrcode: qrData,
         };
 
         setQrcodeModal({
@@ -414,20 +414,20 @@ export default function Instances() {
   }, [qrcodeModal.instance, fetchInstances, instances]);
 
   const handleConfirmDelete = async () => {
-    if (!deleteModal.instance) return;
+    if (!deleteModal.instance || isDeleting) return;
 
-    const instanceName = deleteModal.instance.instanceName;
-    const instanceId = deleteModal.instance.id;
-    setIsDeleting(instanceName);
+    const instance = deleteModal.instance;
+    setIsDeleting(instance.id);
 
     try {
-      await instancesApi.deleteInstance(instanceId);
-
-      // Optimistically remove from local state
-      removeInstance(instanceName);
-
-      toast.success(`Instância ${instanceName} removida com sucesso!`);
+      const status = await requestDeletion(instance);
       closeDeleteModal();
+      if (status === 'pending') {
+        await fetchInstances();
+        return;
+      }
+      removeInstance(instance.id);
+      toast.success(`Instância ${instance.instanceName} removida com sucesso!`);
     } catch (e: unknown) {
       console.error('Erro ao remover instância:', e);
       toast.error(
@@ -454,6 +454,7 @@ export default function Instances() {
         onNewInstance={handleNewInstance}
         onClearSelection={() => {}}
       />
+      <PendingInstanceDeletions receipts={pendingHere} onCompleted={removeInstance} />
 
       {/* View Mode Toggle (removed for now, only cards view) */}
 
@@ -476,9 +477,9 @@ export default function Instances() {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
             {paginatedInstances.map((instance: Instance) => (
               <InstanceCard
-                key={instance.instanceName}
+                key={instance.id}
                 instance={instance}
-                isDeleting={isDeleting}
+                deletionInProgress={isDeleting === instance.id || pendingHere.some((receipt) => receipt.instanceId === instance.id)}
                 onSettings={handleSettings}
                 onDelete={openDeleteModal}
                 onConnect={handleConnect}
@@ -574,11 +575,11 @@ export default function Instances() {
               onClick={handleConfirmDelete}
               disabled={
                 !isDeleteConfirmationValid ||
-                isDeleting === deleteModal.instance?.instanceName
+                isDeleting !== null
               }
               className="bg-red-600 hover:bg-red-700 text-white dark:bg-red-600 dark:hover:bg-red-700"
             >
-              {isDeleting === deleteModal.instance?.instanceName
+              {isDeleting === deleteModal.instance?.id
                 ? 'Removendo...'
                 : 'Remover Instância'}
             </Button>

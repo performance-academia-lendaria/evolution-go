@@ -8,6 +8,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import * as instancesApi from "@/services/api/instances";
 import type { Instance } from "@/types/instance";
+import useInstanceDeletionStore from "@/store/instanceDeletionStore";
 
 const webhookSchema = z.object({
   webhookUrl: z.string().url("URL inválida").optional().or(z.literal("")),
@@ -50,6 +51,8 @@ export default function InstanceSettings() {
   const [instance, setInstance] = useState<Instance | null>(null);
   const [selectedEvents, setSelectedEvents] = useState<string[]>([]);
   const [isSaving, setIsSaving] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const requestDeletion = useInstanceDeletionStore((state) => state.requestDeletion);
   const [isLoading, setIsLoading] = useState(true);
   const [showToken, setShowToken] = useState(false);
   const isInitialized = useRef(false);
@@ -235,6 +238,7 @@ export default function InstanceSettings() {
   };
 
   const handleDelete = async () => {
+    if (isDeleting) return;
     if (!instance?.id) {
       toast.error("ID da instância não encontrado");
       return;
@@ -246,16 +250,18 @@ export default function InstanceSettings() {
 
     if (!confirmed) return;
 
+    setIsDeleting(true);
     try {
-      toast.info(`Deletando ${instance.instanceName}...`);
-      await instancesApi.deleteInstance(instance.id);
-      toast.success(`${instance.instanceName} deletada!`);
+      const status = await requestDeletion(instance);
+      if (status === 'completed') toast.success(`${instance.instanceName} deletada!`);
       navigate("/manager/instances");
     } catch (error) {
       console.error("Erro ao deletar instância:", error);
       toast.error(
-        error instanceof Error ? error.message : "Erro ao deletar instância"
+        (error as { message?: string } | null)?.message || "Erro ao deletar instância"
       );
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -688,10 +694,11 @@ export default function InstanceSettings() {
                 <Button
                   variant="destructive"
                   onClick={handleDelete}
+                  disabled={isDeleting}
                   className="gap-2"
                 >
                   <Trash2 className="h-4 w-4" />
-                  Deletar
+                  {isDeleting ? 'Removendo...' : 'Deletar'}
                 </Button>
               </div>
             </div>
