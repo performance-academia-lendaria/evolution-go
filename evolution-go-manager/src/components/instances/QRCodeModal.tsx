@@ -44,6 +44,16 @@ export default function QRCodeModal({
   onRefresh,
 }: QRCodeModalProps) {
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [expiredPasskeyAt, setExpiredPasskeyAt] = useState<number>();
+  const passkeyExpiresAt = instance?.qrcode?.passkeyExpiresAt;
+  const passkeyExpired = passkeyExpiresAt !== undefined &&
+    (expiredPasskeyAt === passkeyExpiresAt || Date.now() >= passkeyExpiresAt);
+
+  useEffect(() => {
+    if (!open || instance?.connected || passkeyExpiresAt === undefined) return;
+    const timer = window.setTimeout(() => setExpiredPasskeyAt(passkeyExpiresAt), Math.max(0, passkeyExpiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [open, instance?.connected, passkeyExpiresAt]);
 
   // Auto-refresh every 10 seconds to check connection status and update QR code
   useEffect(() => {
@@ -122,7 +132,7 @@ export default function QRCodeModal({
     );
   }
 
-  if (instance.qrcode?.passkeyStage) {
+  if (instance.qrcode?.passkeyStage && !passkeyExpired) {
     const openUrl = passkeyLink(instance.qrcode.passkeyOpenUrl);
     const passkeyCode = instance.qrcode.passkeyCode;
     return (
@@ -165,7 +175,13 @@ export default function QRCodeModal({
           <div className="flex justify-end gap-2">
             <Button
               disabled={!openUrl}
-              onClick={() => openUrl && window.open(openUrl, '_blank', 'noopener,noreferrer')}
+              onClick={() => {
+                if (passkeyExpiresAt !== undefined && Date.now() >= passkeyExpiresAt) {
+                  setExpiredPasskeyAt(passkeyExpiresAt);
+                  return;
+                }
+                if (openUrl) window.open(openUrl, '_blank', 'noopener,noreferrer');
+              }}
             >
               <ExternalLink className="mr-2 h-4 w-4" />
               Abrir WhatsApp Web
@@ -187,7 +203,8 @@ export default function QRCodeModal({
   }
 
   // Show QR Code
-  const passkeyRefreshFailed = instance.qrcode?.passkeyRefreshFailed;
+  const pairingStatus = instance.qrcode?.passkeyRefreshFailed ? 'Não foi possível atualizar a chave de acesso.' :
+    passkeyExpired ? 'A chave de acesso expirou. Atualize para tentar novamente.' : undefined;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
@@ -197,7 +214,7 @@ export default function QRCodeModal({
             Conectar WhatsApp
           </DialogTitle>
           <DialogDescription className="text-sidebar-foreground/70">
-            {passkeyRefreshFailed ? 'Atualize para continuar a conexão da instância ' :
+            {pairingStatus ? 'Atualize para continuar a conexão da instância ' :
               'Escaneie o QR Code abaixo com seu WhatsApp para conectar a instância '}
             <strong>{instance.instanceName}</strong>
           </DialogDescription>
@@ -219,7 +236,7 @@ export default function QRCodeModal({
                 <div className="text-center">
                   <QrCode className="mx-auto h-12 w-12 text-sidebar-foreground/40" />
                   <p className="mt-2 text-sm text-sidebar-foreground/60">
-                    {passkeyRefreshFailed ? 'Não foi possível atualizar a chave de acesso.' : 'Aguardando QR Code...'}
+                    {pairingStatus ?? 'Aguardando QR Code...'}
                   </p>
                 </div>
               </div>

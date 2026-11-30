@@ -165,7 +165,7 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
       const definitive = typeof status === 'number' && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status);
       if (definitive) {
         if (!attempt.ambiguous) forget((item) => receiptKey(item) === receiptKey(attempt) && !item.operationId && !item.ambiguous);
-      } else {
+      } else if (!attempt.ambiguous) {
         // Resume an uncertain submission in the same storage slot, even when the browser is full.
         const current = currentReceipt(attempt.apiUrl, attempt.instanceId);
         const stored = readReceipt(receiptKey(attempt));
