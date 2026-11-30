@@ -63,6 +63,14 @@ func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 			config.RuntimeParams["options"] = options
 		}
 	}
+	// lib/pq sends these defaults separately so they take precedence over
+	// values supplied in the options string.
+	if _, explicit := config.RuntimeParams["client_encoding"]; !explicit {
+		config.RuntimeParams["client_encoding"] = "UTF8"
+	}
+	if _, explicit := config.RuntimeParams["datestyle"]; !explicit {
+		config.RuntimeParams["datestyle"] = "ISO, MDY"
+	}
 	// lib/pq accepts required TLS and explicit plaintext, but its TLS
 	// modes never fall back to a plaintext TCP connection.
 	hasTLS := config.TLSConfig != nil || slices.ContainsFunc(config.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {
@@ -143,6 +151,9 @@ func withLegacyPostgresDefaults(dsn string) (string, error) {
 		}
 		if useTLS && !params.Has("sslmode") {
 			params.Set("sslmode", "require")
+		}
+		if params.Get("options") == "" {
+			params.Del("options") // lib/pq ignores empty URL values.
 		}
 		address.RawQuery = params.Encode()
 		return address.String(), nil

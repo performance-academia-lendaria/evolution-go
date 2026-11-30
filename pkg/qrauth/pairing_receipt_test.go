@@ -86,15 +86,17 @@ func TestReceiptPostgresConfigPreservesDefaultsAndRedactsErrors(t *testing.T) {
 }
 
 func TestReceiptPostgresConfigPreservesSessionOptions(t *testing.T) {
-	t.Setenv("PGOPTIONS", "-c search_path=auth_fixture")
+	const inheritedOptions = "-c search_path=auth_fixture -c client_encoding=LATIN1 -c DateStyle=German"
+	t.Setenv("PGOPTIONS", inheritedOptions)
 	for _, tc := range []struct {
 		dsn  string
 		want string
 	}{
-		{"dbname=fixture", "-c search_path=auth_fixture"},
-		{"postgresql:///fixture", "-c search_path=auth_fixture"},
+		{"dbname=fixture", inheritedOptions},
+		{"postgresql:///fixture", inheritedOptions},
 		{"dbname=fixture options='-c search_path=explicit_fixture'", "-c search_path=explicit_fixture"},
-		{"postgresql:///fixture?options=", ""},
+		{"postgresql:///fixture?options=", inheritedOptions},
+		{"dbname=fixture options=''", ""},
 	} {
 		config, err := receiptPostgresConfig(tc.dsn)
 		if err != nil {
@@ -102,6 +104,9 @@ func TestReceiptPostgresConfigPreservesSessionOptions(t *testing.T) {
 		}
 		if got := config.RuntimeParams["options"]; got != tc.want {
 			t.Errorf("startup options for %q are %q, want %q", tc.dsn, got, tc.want)
+		}
+		if config.RuntimeParams["client_encoding"] != "UTF8" || config.RuntimeParams["datestyle"] != "ISO, MDY" {
+			t.Error("legacy text settings did not take precedence over startup options")
 		}
 	}
 }

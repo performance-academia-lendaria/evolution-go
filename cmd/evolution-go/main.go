@@ -156,7 +156,6 @@ func newEventProducers(config *config.Config, conn *amqp.Connection, recovering 
 	}
 
 	webhookProducer := webhook_producer.NewWebhookProducer(config.WebhookUrl, loggerWrapper)
-	websocketProducer := websocket_producer.NewWebsocketProducer(loggerWrapper)
 
 	// Cria filas globais se o RabbitMQ global estiver habilitado
 	if config.AmqpGlobalEnabled && conn != nil {
@@ -168,12 +167,19 @@ func newEventProducers(config *config.Config, conn *amqp.Connection, recovering 
 		}
 	}
 
-	return eventProducers{
-		rabbitmq: rabbitmqProducer, webhook: webhookProducer, websocket: websocketProducer, nats: natsProducer,
-		logger: loggerWrapper, serveWebsocket: func(w http.ResponseWriter, r *http.Request, instanceID string) {
-			websocket_producer.ServeWs(w, r, instanceID, websocketProducer)
-		},
+	producers := eventProducers{
+		rabbitmq: rabbitmqProducer, webhook: webhookProducer, nats: natsProducer, logger: loggerWrapper,
 	}
+	// Startup recovery serves no WebSocket endpoint. A missing producer
+	// keeps this destination pending while the relay delivers other routes.
+	if !recovering {
+		websocketProducer := websocket_producer.NewWebsocketProducer(loggerWrapper)
+		producers.websocket = websocketProducer
+		producers.serveWebsocket = func(w http.ResponseWriter, r *http.Request, instanceID string) {
+			websocket_producer.ServeWs(w, r, instanceID, websocketProducer)
+		}
+	}
+	return producers
 }
 
 func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, producers eventProducers, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {

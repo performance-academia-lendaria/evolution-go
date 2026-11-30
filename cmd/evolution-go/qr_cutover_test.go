@@ -120,6 +120,16 @@ func newQRCutoverTestDB(t *testing.T) (*gorm.DB, *sql.DB) {
 	return db, connection
 }
 
+func TestQRStartupRelayLeavesWebSocketPending(t *testing.T) {
+	producers := newEventProducers(&config.Config{LogDirectory: t.TempDir()}, nil, true)
+	if producers.websocket != nil || producers.serveWebsocket != nil {
+		t.Fatal("startup recovery could confirm a WebSocket route before serving it")
+	}
+	if producers.webhook == nil || producers.rabbitmq == nil || producers.nats == nil {
+		t.Fatal("startup recovery lost a routable producer")
+	}
+}
+
 func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
 	ctx := t.Context()
 	db, connection := newQRCutoverTestDB(t)
