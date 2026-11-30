@@ -56,7 +56,7 @@ import (
 type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
 	HasQRWorker(instanceID string) bool
-	SnapshotAuthenticatedSession(ctx context.Context, instanceID, jid string) func() bool
+	SnapshotAuthenticatedSession(ctx context.Context, instanceID, jid string) (fingerprint string, current func() bool)
 	ConnectOnStartup(clientName string)
 	ResumeQRUnlinks(context.Context, string)
 	ResumeQRPairingRollbacks(context.Context)
@@ -513,10 +513,10 @@ func (w *whatsmeowService) HasQRWorker(id string) bool {
 	return value.(*clientRun).live()
 }
 
-func (w *whatsmeowService) SnapshotAuthenticatedSession(ctx context.Context, id, jid string) func() bool {
+func (w *whatsmeowService) SnapshotAuthenticatedSession(ctx context.Context, id, jid string) (string, func() bool) {
 	value, found := w.starts.Load(id)
 	if !found || jid == "" {
-		return nil
+		return "", nil
 	}
 	run := value.(*clientRun)
 	paired := run.pairedJID.Load()
@@ -529,12 +529,16 @@ func (w *whatsmeowService) SnapshotAuthenticatedSession(ctx context.Context, id,
 			!run.remoteLogout.Load() && client.IsLoggedIn()
 	}
 	if paired == nil || *paired != jid || client == nil || !current() {
-		return nil
+		return "", nil
 	}
 	if connected, observed := run.probeSocket(ctx, client); !observed || !connected || !current() {
-		return nil
+		return "", nil
 	}
-	return current
+	fingerprint := qrauth.Fingerprint(client.Store)
+	if fingerprint == "" {
+		return "", nil
+	}
+	return fingerprint, current
 }
 
 func (run *clientRun) observeSocketEvent(event any) {

@@ -13,6 +13,7 @@ import (
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/evolution-foundation/evolution-go/pkg/passkey/ceremony"
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
 	"go.mau.fi/whatsmeow"
@@ -162,8 +163,8 @@ func (s *lifecycleService) ClearInstanceCache(string, string) error   { return s
 func (s *lifecycleService) ForceUpdateJid(string, string) error       { return nil }
 func (s *lifecycleService) ReconnectClient(string) error              { return s.reconnect() }
 func (s *lifecycleService) StartClient(*whatsmeow_service.ClientData) { s.directStarts++ }
-func (*lifecycleService) SnapshotAuthenticatedSession(context.Context, string, string) func() bool {
-	return nil
+func (*lifecycleService) SnapshotAuthenticatedSession(context.Context, string, string) (string, func() bool) {
+	return "", nil
 }
 
 type foreignLegacyDeleteRepository struct {
@@ -179,6 +180,104 @@ func TestUnnamedLegacyDeleteRequiresALocalAuthenticatedSession(t *testing.T) {
 		whatsmeowService: &lifecycleService{clear: func() error { return nil }}}
 	if _, err := svc.Delete(t.Context(), "fixture"); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("unnamed host could delete a session it never restored: %v", err)
+	}
+}
+
+type legacyDeleteCredentialRepository struct {
+	foreignLegacyDeleteRepository
+	committed bool
+}
+
+func (r *legacyDeleteCredentialRepository) Delete(ctx context.Context, instance *instance_model.Instance, _ string, lookup instance_repository.QRUnlinkCredentialLookup) (string, *instance_model.Instance, error) {
+	if _, err := lookup(ctx, instance.Jid); err != nil {
+		return "", nil, err
+	}
+	r.committed = true
+	return instance_repository.QRDeleted, nil, nil
+}
+
+type legacyDeleteCredentialRuntime struct {
+	lifecycleService
+	fingerprint string
+}
+
+func (*legacyDeleteCredentialRuntime) SnapshotAuthenticatedSession(context.Context, string, string) (string, func() bool) {
+	return "authenticated", func() bool { return true }
+}
+
+func (s *legacyDeleteCredentialRuntime) QRUnlinkCredential(context.Context, string) (instance_model.QRUnlinkCredential, error) {
+	return instance_model.QRUnlinkCredential{Fingerprint: s.fingerprint}, nil
+}
+
+func TestUnnamedLegacyDeleteRequiresTheAuthenticatedCredential(t *testing.T) {
+	for _, fingerprint := range []string{"authenticated", "replacement"} {
+		t.Run(fingerprint, func(t *testing.T) {
+			repo := &legacyDeleteCredentialRepository{}
+			runtime := &legacyDeleteCredentialRuntime{
+				lifecycleService: lifecycleService{clear: func() error { return nil }}, fingerprint: fingerprint,
+			}
+			svc := instances{config: &config.Config{}, instanceRepository: repo, whatsmeowService: runtime}
+			_, err := svc.Delete(t.Context(), "fixture")
+			if fingerprint == "authenticated" {
+				if err != nil || !repo.committed {
+					t.Fatalf("the authenticated credential could not be deleted: %v", err)
+				}
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) || repo.committed {
+				t.Fatalf("the unnamed host accepted a replacement credential: %v", err)
+			}
+		})
+	}
+}
+
+type getQRRepository struct {
+	lifecycleRepository
+	codes []string
+}
+
+func (r *getQRRepository) GetInstanceByID(id string) (*instance_model.Instance, error) {
+	code := r.codes[0]
+	if len(r.codes) > 1 {
+		r.codes = r.codes[1:]
+	}
+	return &instance_model.Instance{Id: id, Qrcode: code}, nil
+}
+
+type getQRRuntime struct {
+	lifecycleService
+	client *whatsmeow.Client
+	live   bool
+}
+
+func (s *getQRRuntime) PairingClient(string) *whatsmeow.Client { return s.client }
+func (s *getQRRuntime) HasQRWorker(string) bool                { return s.live }
+
+func (*getQRRuntime) PasskeyCeremonyStore() *ceremony.Store { return nil }
+
+func TestGetQRRequiresALiveWorker(t *testing.T) {
+	const qr = "image|code"
+	for _, tc := range []struct {
+		name  string
+		codes []string
+		live  bool
+	}{
+		{"active", []string{qr}, true},
+		{"expired on first read", []string{qr}, false},
+		{"expired on retry", []string{"", qr}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{LogDirectory: t.TempDir()}
+			runtime := &getQRRuntime{client: whatsmeow.NewClient(&store.Device{}, nil), live: tc.live}
+			svc := instances{config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+				instanceRepository: &getQRRepository{codes: tc.codes}, whatsmeowService: runtime}
+			code, err := svc.GetQr(&instance_model.Instance{Id: "fixture"})
+			if tc.live {
+				if err != nil || code == nil || code.Code != "code" {
+					t.Fatalf("the current QR was unavailable: %v", err)
+				}
+			} else if err == nil || code != nil {
+				t.Fatal("returned a persisted QR from an expired worker")
+			}
+		})
 	}
 }
 

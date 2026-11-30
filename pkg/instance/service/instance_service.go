@@ -490,7 +490,7 @@ func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, erro
 	}
 
 	// Buscar instância atualizada do banco para pegar o QR code mais recente
-	instance, err := i.instanceRepository.GetInstanceByID(instance.Id)
+	code, err := i.readCurrentQR(instance.Id)
 	if err != nil {
 		return nil, err
 	}
@@ -510,18 +510,16 @@ func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, erro
 		}
 	}
 
-	code := instance.Qrcode
 	if code == "" {
 		// Se não há QR code ainda, aguardar um pouco mais e tentar novamente
 		logger.LogInfo("[%s] No QR code available yet, waiting a bit more...", instance.Id)
 		time.Sleep(2 * time.Second)
 
-		instance, err = i.instanceRepository.GetInstanceByID(instance.Id)
+		code, err = i.readCurrentQR(instance.Id)
 		if err != nil {
 			return nil, err
 		}
 
-		code = instance.Qrcode
 		if code == "" {
 			return nil, fmt.Errorf("no QR code available. Please wait a moment and try again")
 		}
@@ -538,6 +536,19 @@ func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, erro
 	}
 
 	return qr, nil
+}
+
+func (i instances) readCurrentQR(id string) (string, error) {
+	client := i.whatsmeowService.PairingClient(id)
+	instance, err := i.instanceRepository.GetInstanceByID(id)
+	if err != nil {
+		return "", err
+	}
+	if instance.Qrcode == "" || client == nil || !i.whatsmeowService.HasQRWorker(id) ||
+		i.whatsmeowService.PairingClient(id) != client {
+		return "", nil
+	}
+	return instance.Qrcode, nil
 }
 
 // buildPasskeyOpenURL builds the URL the manager opens to start the passkey
@@ -649,18 +660,23 @@ func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDele
 	if !instance.AllowsLegacyHost(host) {
 		return instance_model.QRDeleteReceipt{}, gorm.ErrRecordNotFound
 	}
-	lookup := func(ctx context.Context, jid string) (instance_model.QRUnlinkCredential, error) {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		return i.whatsmeowService.QRUnlinkCredential(ctx, jid)
-	}
+	var authenticatedFingerprint string
 	var verifySession func() bool
 	loggedOut := instance.Jid == "" && !instance.Connected && instance.LegacyLogoutReceiptID != nil
 	if host == "" && instance.ClientName != "" && !loggedOut {
-		verifySession = i.whatsmeowService.SnapshotAuthenticatedSession(ctx, instance.Id, instance.Jid)
-		if verifySession == nil {
+		authenticatedFingerprint, verifySession = i.whatsmeowService.SnapshotAuthenticatedSession(ctx, instance.Id, instance.Jid)
+		if authenticatedFingerprint == "" || verifySession == nil {
 			return instance_model.QRDeleteReceipt{}, gorm.ErrRecordNotFound
 		}
+	}
+	lookup := func(ctx context.Context, jid string) (instance_model.QRUnlinkCredential, error) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		credential, err := i.whatsmeowService.QRUnlinkCredential(ctx, jid)
+		if err == nil && verifySession != nil && (credential.Fingerprint != authenticatedFingerprint || !verifySession()) {
+			return instance_model.QRUnlinkCredential{}, gorm.ErrRecordNotFound
+		}
+		return credential, err
 	}
 	err = i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
 		if verifySession != nil && !verifySession() {
