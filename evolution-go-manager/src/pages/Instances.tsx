@@ -15,7 +15,7 @@ import { toast } from 'sonner';
 
 import useInstancesStore from '@/store/instancesStore';
 import useAuthStore from '@/store/authStore';
-import useInstanceDeletionStore from '@/store/instanceDeletionStore';
+import useInstanceDeletionStore, { pendingDeletionsOnServer } from '@/store/instanceDeletionStore';
 import { InstanceCard, InstancesHeader, CreateInstanceModal, QRCodeModal, ConnectConfigModal } from '@/components/instances';
 import PendingInstanceDeletions from '@/components/instances/PendingInstanceDeletions';
 import SendMessageModal from '@/components/instances/SendMessageModal';
@@ -33,7 +33,7 @@ export default function Instances() {
   const apiUrl = useAuthStore((state) => state.apiUrl);
   const pendingDeletions = useInstanceDeletionStore((state) => state.pending);
   const requestDeletion = useInstanceDeletionStore((state) => state.requestDeletion);
-  const pendingHere = pendingDeletions.filter((receipt) => receipt.apiUrl === apiUrl);
+  const pendingHere = pendingDeletionsOnServer(pendingDeletions, apiUrl);
   const [query, setQuery] = useState('');
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [qrcodeModal, setQrcodeModal] = useState<{
@@ -407,11 +407,13 @@ export default function Instances() {
         const fresh = updatedInstance.qrcode;
         const responseError = error as { status?: number; response?: { status?: number } } | null;
         const status = responseError?.status ?? responseError?.response?.status;
-        const keepPasskey = previous?.passkeyStage && !fresh?.base64 && (status === undefined || status >= 500);
+        const keepPasskey = previous?.passkeyStage && previous.passkeyObservedAt &&
+          Date.now() - previous.passkeyObservedAt < 30_000 && !fresh?.base64 && (status === undefined || status >= 500);
         const passkey = keepPasskey ? {
           passkeyStage: previous.passkeyStage,
           passkeyOpenUrl: previous.passkeyOpenUrl,
           passkeyCode: previous.passkeyCode,
+          passkeyObservedAt: previous.passkeyObservedAt,
         } : {};
         setQrcodeModal({
           isOpen: true,

@@ -253,6 +253,7 @@ export const getQrCode = async (
     passkeyStage: data.passkeyStage,
     passkeyOpenUrl: data.passkeyOpenUrl,
     passkeyCode: data.passkeyCode,
+    passkeyObservedAt: data.passkeyStage ? Date.now() : undefined,
   };
 };
 

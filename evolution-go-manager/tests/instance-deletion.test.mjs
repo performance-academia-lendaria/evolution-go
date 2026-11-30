@@ -342,6 +342,49 @@ test('keeps the recovery attempt when a different tab rejects its request', asyn
   await second.getByRole('button', { name: 'Retomar exclusão' }).waitFor();
 });
 
+test('clears the pending entry when both tabs receive definitive rejections', async (t) => {
+  const { origin, context, page } = await openManager(t);
+  const { promise: entered, resolve: enter } = deferred();
+  const { promise: release, resolve: reject } = deferred();
+  t.after(reject);
+  await page.route('**/instance/delete/*', async (route) => {
+    enter();
+    await release;
+    await route.fulfill({ status: 405, json: { error: 'Exclusão rejeitada' } });
+  });
+  await deleteFromList(page, origin);
+  await entered;
+  const second = await context.newPage();
+  await second.route('**/instance/delete/*', (route) => route.fulfill({ status: 405, json: { error: 'Exclusão rejeitada' } }));
+  await second.goto(`${origin}/manager/instances`);
+  await second.getByRole('button', { name: 'Retomar exclusão' }).click();
+  await second.getByText('Exclusão rejeitada', { exact: true }).waitFor();
+  reject();
+  await page.getByText('Exclusão rejeitada', { exact: true }).waitFor();
+  await second.reload();
+  await second.getByRole('heading', { name: instance.name }).waitFor();
+  assert.equal(await second.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
+});
+
+test('checks an in-memory receipt if storage cannot save the larger record', async (t) => {
+  const { origin, page, requests, setReceiptStatus } = await openManager(t);
+  await page.addInitScript(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith('evolution-instance-deletion:') && JSON.parse(value).operationId) {
+        throw new DOMException('Storage quota exceeded', 'QuotaExceededError');
+      }
+      return setItem.call(this, key, value);
+    };
+  });
+  await deleteFromList(page, origin);
+  setReceiptStatus(200);
+  await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
+  await page.getByText(`Instância ${instance.name} removida com sucesso!`, { exact: true }).waitFor();
+  assert.equal(requests.filter(({ method }) => method === 'DELETE').length, 1);
+  assert.equal(requests.filter(({ method, path }) => method === 'GET' && path === location).length, 1);
+});
+
 test('removes a completed receipt even if browser storage rejects the completion marker', async (t) => {
   const { origin, page, setReceiptStatus } = await openManager(t);
   await deleteFromList(page, origin);
@@ -431,6 +474,9 @@ test('keeps an active passkey visible through a temporary server error', async (
   await assert.rejects(page.getByText('Aguardando QR Code...', { exact: true }).waitFor({ timeout: 900 }), { name: 'TimeoutError' });
   assert.ok(await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).isEnabled());
   assert.equal(requests.filter(({ path }) => path === '/instance/qr').length, 2);
+  await page.clock.fastForward(31_000);
+  await page.getByText('Aguardando QR Code...', { exact: true }).waitFor();
+  assert.equal(await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).count(), 0);
 });
 
 test('renders a standard QR code from the current server response', async (t) => {

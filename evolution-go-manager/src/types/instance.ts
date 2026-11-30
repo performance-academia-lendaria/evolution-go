@@ -50,6 +50,7 @@ export interface Instance {
     passkeyStage?: string;
     passkeyOpenUrl?: string;
     passkeyCode?: string;
+    passkeyObservedAt?: number;
   };
   integration?: string;
   webhook?: string;

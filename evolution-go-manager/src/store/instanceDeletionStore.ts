@@ -28,7 +28,7 @@ function receiptAddress(receipt: PendingDeletion) {
 }
 
 function receiptKey(receipt: PendingDeletion) {
-  return receiptPrefix + receiptAddress(receipt);
+  return `${receiptPrefix}${receiptAddress(receipt)}:${receipt.submissionId}`;
 }
 
 function completionKey(receipt: PendingDeletion) {
@@ -75,13 +75,13 @@ function readReceipt(key: string): PendingDeletion | undefined {
   }
 }
 
-function readPendingDeletions(): PendingDeletion[] {
+function readStoredDeletions(): PendingDeletion[] {
   try {
     const receipts: PendingDeletion[] = [];
     for (const key of Object.keys(localStorage)) {
       if (!key.startsWith(receiptPrefix)) continue;
       const receipt = readReceipt(key);
-      if (receipt && !matchingCompletion(receipt)) receipts.push(receipt);
+      if (receipt) receipts.push(receipt);
     }
     return receipts;
   } catch {
@@ -89,22 +89,33 @@ function readPendingDeletions(): PendingDeletion[] {
   }
 }
 
+export function pendingDeletionsOnServer(records: PendingDeletion[], apiUrl: string): PendingDeletion[] {
+  const byInstance = new Map<string, PendingDeletion>();
+  for (const record of records) {
+    if (record.apiUrl !== apiUrl || matchingCompletion(record)) continue;
+    const current = byInstance.get(record.instanceId);
+    if (!current || (record.operationId && !current.operationId) ||
+        (!!record.operationId === !!current.operationId && record.startedAt >= current.startedAt)) {
+      byInstance.set(record.instanceId, record);
+    }
+  }
+  return [...byInstance.values()];
+}
+
 const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
-  function forget(receipt: PendingDeletion, matches: (item: PendingDeletion) => boolean) {
-    const key = receiptKey(receipt);
+  function forget(matches: (item: PendingDeletion) => boolean) {
     try {
-      const stored = readReceipt(key);
-      if (stored && matches(stored)) localStorage.removeItem(key);
+      for (const item of readStoredDeletions()) {
+        if (matches(item)) localStorage.removeItem(receiptKey(item));
+      }
     } catch {
       // The matching in-memory record can still be removed.
     }
-    set(({ pending }) => ({
-      pending: pending.filter((item) => receiptKey(item) !== key || !matches(item)),
-    }));
+    set(({ pending }) => ({ pending: pending.filter((item) => !matches(item)) }));
   }
 
   function forgetCompleted(receipt: PendingDeletion, completedAt: number) {
-    forget(receipt, (item) => item.startedAt <= completedAt &&
+    forget((item) => receiptAddress(item) === receiptAddress(receipt) && item.startedAt <= completedAt &&
       (!item.operationId || item.operationId === receipt.operationId));
   }
 
@@ -141,15 +152,15 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
     return true;
   }
 
-  async function submit(attempt: PendingDeletion, auth: LoginCredentials, firstRequest = false): Promise<DeletionStatus> {
+  async function submit(attempt: PendingDeletion, auth: LoginCredentials): Promise<DeletionStatus> {
     let result: Awaited<ReturnType<typeof deleteInstance>>;
     try {
       result = await deleteInstance(attempt.instanceId, auth);
     } catch (error) {
       const responseError = error as { status?: number; response?: { status?: number } } | null;
       const status = responseError?.status ?? responseError?.response?.status;
-      if (firstRequest && typeof status === 'number' && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status)) {
-        forget(attempt, (item) => item.submissionId === attempt.submissionId && !item.operationId);
+      if (typeof status === 'number' && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status)) {
+        forget((item) => receiptKey(item) === receiptKey(attempt) && !item.operationId);
       }
       throw error;
     }
@@ -162,23 +173,27 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
       : 'completed';
   }
 
+  function currentReceipt(apiUrl: string, instanceId: string) {
+    return pendingDeletionsOnServer([...get().pending, ...readStoredDeletions()], apiUrl)
+      .find((item) => item.instanceId === instanceId);
+  }
+
   return {
-    pending: readPendingDeletions(),
+    pending: readStoredDeletions().filter((item) => !matchingCompletion(item)),
     requestDeletion: async (instance) => {
       const auth = useAuthStore.getState();
       const fresh = { apiUrl: auth.apiUrl, instanceId: instance.id, instanceName: instance.instanceName, ...newSubmission() };
-      const key = receiptKey(fresh);
-      const existing = readReceipt(key) ?? get().pending.find((item) => receiptKey(item) === key);
-      if (existing?.operationId && !matchingCompletion(existing)) {
+      const existing = currentReceipt(auth.apiUrl, instance.id);
+      if (existing?.operationId) {
         return existing.reconciliationRequired ? 'reconciliation' : 'pending';
       }
       remember(fresh, true);
-      return submit(fresh, auth, !existing || !!matchingCompletion(existing));
+      return submit(fresh, auth);
     },
     checkDeletion: async (selected) => {
       const auth = useAuthStore.getState();
-      const receipt = readReceipt(receiptKey(selected)) ?? selected;
-      if (receipt.apiUrl !== auth.apiUrl) throw new Error('O recibo pertence a outro servidor.');
+      if (selected.apiUrl !== auth.apiUrl) throw new Error('O recibo pertence a outro servidor.');
+      const receipt = currentReceipt(auth.apiUrl, selected.instanceId) ?? selected;
       if (!receipt.operationId) {
         const retry = { ...receipt, ...newSubmission() };
         remember(retry, true);
@@ -200,7 +215,7 @@ if (typeof window !== 'undefined') {
     if (event.storageArea !== localStorage) return;
     const key = event.key;
     if (key === null) {
-      useInstanceDeletionStore.setState({ pending: readPendingDeletions() });
+      useInstanceDeletionStore.setState({ pending: readStoredDeletions().filter((item) => !matchingCompletion(item)) });
       return;
     }
     if (key.startsWith(completionPrefix) && event.newValue !== null) {
