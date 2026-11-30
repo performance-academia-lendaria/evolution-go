@@ -35,6 +35,7 @@ after(async () => {
 async function openManager(testContext, { initialDelete = 'pending', apiPrefix = '', qrData, qrFailureStatus = 404, instances = [instance] } = {}) {
   const requests = [];
   const deleted = new Set();
+  const online = new Set();
   let receiptStatus = 202;
   const server = createServer(async (request, response) => {
     const urlPath = new URL(request.url, 'http://fixture').pathname;
@@ -56,7 +57,9 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
       response.end(JSON.stringify(body));
     };
     if (path === '/license/status') return json(200, { status: 'active' });
-    if (path === '/instance/all') return json(200, { message: 'success', data: instances.filter((item) => !deleted.has(item.id)) });
+    if (path === '/instance/all') return json(200, { message: 'success', data: instances
+      .filter((item) => !deleted.has(item.id))
+      .map((item) => online.has(item.id) ? { ...item, connected: true } : item) });
     const selected = instances.find((item) => path === `/instance/info/${item.id}` || path === `/instance/delete/${item.id}`);
     if (selected && path.startsWith('/instance/info/') && !deleted.has(selected.id)) return json(200, { message: 'success', data: selected });
     if (path === '/instance/connect') return json(200, { message: 'success', data: {} });
@@ -106,6 +109,7 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
   return {
     origin, context, page: await context.newPage(), requests,
     setReceiptStatus: (status) => { receiptStatus = status; },
+    connectFixture: () => online.add(instance.id),
     restoreInstances: () => { deleted.clear(); receiptStatus = 202; },
   };
 }
@@ -631,6 +635,54 @@ test('keeps a legacy passkey usable during a slow poll without an explicit deadl
   await requested;
   assert.ok(await button.isEnabled());
   sendResponse();
+});
+
+test('confirms pairing while the QR request is still waiting', { timeout: 20_000 }, async (t) => {
+  const qrcode = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const { origin, page, connectFixture } = await openManager(t, { qrData: { qrcode } });
+  await page.clock.install();
+  await openPairing(page, origin);
+  await page.getByAltText('QR Code', { exact: true }).waitFor();
+  const { promise: requested, resolve: markRequested } = deferred();
+  const { promise: response, resolve: sendResponse } = deferred();
+  t.after(sendResponse);
+  await page.route('**/instance/qr', async (route) => {
+    markRequested();
+    await response;
+    await route.continue();
+  });
+  await page.clock.fastForward(10_500);
+  await requested;
+  connectFixture();
+  await page.clock.fastForward(5_500);
+  await page.getByRole('dialog', { name: 'Conectado com Sucesso!' }).waitFor();
+  const lateResponse = page.waitForResponse((item) => item.url().endsWith('/instance/qr'));
+  sendResponse();
+  await (await lateResponse).finished();
+  await assert.rejects(page.getByAltText('QR Code', { exact: true }).waitFor({ timeout: 600 }), { name: 'TimeoutError' });
+});
+
+test('omits the refresh toast when the pairing modal was closed', { timeout: 20_000 }, async (t) => {
+  const qrcode = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const { origin, page } = await openManager(t, { qrData: { qrcode } });
+  await openPairing(page, origin);
+  await page.getByAltText('QR Code', { exact: true }).waitFor();
+  const { promise: requested, resolve: markRequested } = deferred();
+  const { promise: response, resolve: sendResponse } = deferred();
+  t.after(sendResponse);
+  await page.route('**/instance/all', async (route) => {
+    markRequested();
+    await response;
+    await route.continue();
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Atualizar QR Code' }).click();
+  await requested;
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog', { name: 'Conectar WhatsApp' }).waitFor({ state: 'hidden' });
+  const lateResponse = page.waitForResponse((item) => item.url().endsWith('/instance/all'));
+  sendResponse();
+  await (await lateResponse).finished();
+  await assert.rejects(page.getByText('QR Code atualizado!', { exact: true }).waitFor({ timeout: 600 }), { name: 'TimeoutError' });
 });
 
 test('renders a standard QR code from the current server response', async (t) => {

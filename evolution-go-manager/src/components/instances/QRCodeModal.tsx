@@ -20,7 +20,7 @@ interface QRCodeModalProps {
   instance: Instance | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onRefresh?: (manual?: boolean) => Promise<void>;
+  onRefresh?: (manual?: boolean) => Promise<boolean>;
 }
 
 function passkeyLink(openUrl: string | undefined): string | undefined {
@@ -76,8 +76,7 @@ export default function QRCodeModal({
 
     setIsRefreshing(true);
     try {
-      await onRefresh(true);
-      toast.success('QR Code atualizado!');
+      if (await onRefresh(true)) toast.success('QR Code atualizado!');
     } catch (error) {
       console.error('Erro ao atualizar QR Code:', error);
       toast.error('Erro ao atualizar QR Code');

@@ -100,6 +100,15 @@ export default function Instances() {
     return () => clearInterval(interval);
   }, [fetchInstances]);
 
+  useEffect(() => {
+    const pairing = qrcodeModal.instance;
+    if (!qrcodeModal.isOpen || !pairing || pairing.connected) return;
+    const connected = instances.find((item) => item.id === pairing.id && item.connected);
+    if (!connected) return;
+    qrcodeRefresh.current = null;
+    setQrcodeModal({ isOpen: true, instance: connected });
+  }, [instances, qrcodeModal]);
+
   const { paginatedInstances, totalCount } = useMemo(() => {
     // First filter by search query
     const filtered = query
@@ -368,22 +377,22 @@ export default function Instances() {
   }, [connectConfigModal.instance, handleConnectWithConfig]);
 
   const handleRefreshQrcode = useCallback(async (manual = false) => {
-    if (!qrcodeModal.instance || !qrcodeModal.instance.apikey) return;
-    if (qrcodeRefresh.current && !manual) return;
+    if (!qrcodeModal.instance?.apikey || qrcodeModal.instance.connected) return false;
+    if (qrcodeRefresh.current && !manual) return false;
     const refresh = Symbol();
     qrcodeRefresh.current = refresh;
 
     try {
       // Fetch fresh instance data to check connection status
       await fetchInstances({ background: true });
-      if (qrcodeRefresh.current !== refresh) return;
+      if (qrcodeRefresh.current !== refresh) return false;
 
       // Find updated instance
       const updatedInstance = useInstancesStore.getState().instances.find(
         (i) => i.id === qrcodeModal.instance?.id
       );
 
-      if (!updatedInstance) return;
+      if (!updatedInstance) return false;
 
       // If connected, just update modal and it will show success screen
       if (updatedInstance.connected) {
@@ -391,13 +400,13 @@ export default function Instances() {
           isOpen: true,
           instance: updatedInstance,
         });
-        return;
+        return false;
       }
 
       // If not connected, get fresh QR Code
       try {
         const qrData = await instancesApi.getQrCode(qrcodeModal.instance.apikey);
-        if (qrcodeRefresh.current !== refresh) return;
+        if (qrcodeRefresh.current !== refresh) return false;
 
         // Update the modal with fresh QR code
         const instanceWithQr: Instance = {
@@ -409,8 +418,9 @@ export default function Instances() {
           isOpen: true,
           instance: instanceWithQr,
         });
+        return Boolean(qrData.base64 || qrData.passkeyStage);
       } catch (error) {
-        if (qrcodeRefresh.current !== refresh) return;
+        if (qrcodeRefresh.current !== refresh) return false;
         const previous = qrcodeModal.instance.qrcode;
         const fresh = updatedInstance.qrcode;
         const responseError = error as { status?: number; response?: { status?: number } } | null;
@@ -434,8 +444,10 @@ export default function Instances() {
             qrcode: { ...fresh, ...passkey, pairingCode: previous?.pairingCode },
           },
         });
+        return Boolean(fresh?.base64);
       }
     } catch (error) {
+      if (qrcodeRefresh.current !== refresh) return false;
       console.error('Erro ao atualizar QR Code:', error);
       throw error;
     } finally {
