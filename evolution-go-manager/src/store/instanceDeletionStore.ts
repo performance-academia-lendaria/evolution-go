@@ -9,6 +9,7 @@ export interface PendingDeletion {
   instanceId: string;
   instanceName: string;
   startedAt: number;
+  submissionId: string;
   operationId?: string;
   reconciliationRequired?: boolean;
 }
@@ -34,6 +35,13 @@ function completionKey(receipt: PendingDeletion) {
   return `${completionPrefix}${receiptAddress(receipt)}:${encodeURIComponent(receipt.operationId ?? '')}`;
 }
 
+function newSubmission() {
+  return {
+    startedAt: Date.now(),
+    submissionId: crypto.getRandomValues(new Uint32Array(4)).join('-'),
+  };
+}
+
 function matchingCompletion(receipt: PendingDeletion): number | undefined {
   if (!receipt.operationId) return;
   try {
@@ -50,12 +58,14 @@ function readReceipt(key: string): PendingDeletion | undefined {
     if (value === null) return;
     const entry = JSON.parse(value) as Partial<PendingDeletion> | null;
     if (typeof entry?.apiUrl !== 'string' || typeof entry.instanceId !== 'string' || typeof entry.instanceName !== 'string' ||
-        typeof entry.startedAt !== 'number' || !Number.isFinite(entry.startedAt) || entry.startedAt <= 0) return;
+        typeof entry.startedAt !== 'number' || !Number.isFinite(entry.startedAt) || entry.startedAt <= 0 ||
+        typeof entry.submissionId !== 'string') return;
     const receipt = {
       apiUrl: entry.apiUrl,
       instanceId: entry.instanceId,
       instanceName: entry.instanceName,
       startedAt: entry.startedAt,
+      submissionId: entry.submissionId,
       operationId: typeof entry.operationId === 'string' ? entry.operationId : undefined,
       reconciliationRequired: entry.reconciliationRequired === true,
     };
@@ -139,7 +149,7 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
       const responseError = error as { status?: number; response?: { status?: number } } | null;
       const status = responseError?.status ?? responseError?.response?.status;
       if (firstRequest && typeof status === 'number' && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status)) {
-        forget(attempt, (item) => item.startedAt === attempt.startedAt && !item.operationId);
+        forget(attempt, (item) => item.submissionId === attempt.submissionId && !item.operationId);
       }
       throw error;
     }
@@ -156,20 +166,24 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
     pending: readPendingDeletions(),
     requestDeletion: async (instance) => {
       const auth = useAuthStore.getState();
-      const fresh = { apiUrl: auth.apiUrl, instanceId: instance.id, instanceName: instance.instanceName, startedAt: Date.now() };
+      const fresh = { apiUrl: auth.apiUrl, instanceId: instance.id, instanceName: instance.instanceName, ...newSubmission() };
       const key = receiptKey(fresh);
       const existing = readReceipt(key) ?? get().pending.find((item) => receiptKey(item) === key);
       if (existing?.operationId && !matchingCompletion(existing)) {
         return existing.reconciliationRequired ? 'reconciliation' : 'pending';
       }
-      const attempt = existing && !existing.operationId ? existing : fresh;
-      remember(attempt, true);
-      return submit(attempt, auth, attempt === fresh);
+      remember(fresh, true);
+      return submit(fresh, auth, !existing || !!matchingCompletion(existing));
     },
-    checkDeletion: async (receipt) => {
+    checkDeletion: async (selected) => {
       const auth = useAuthStore.getState();
+      const receipt = readReceipt(receiptKey(selected)) ?? selected;
       if (receipt.apiUrl !== auth.apiUrl) throw new Error('O recibo pertence a outro servidor.');
-      if (!receipt.operationId) return submit(receipt, auth);
+      if (!receipt.operationId) {
+        const retry = { ...receipt, ...newSubmission() };
+        remember(retry, true);
+        return submit(retry, auth);
+      }
 
       const status = await checkInstanceDeletion(receipt.instanceId, receipt.operationId, auth);
       if (status === 'completed') {

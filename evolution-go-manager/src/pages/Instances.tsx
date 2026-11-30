@@ -402,13 +402,22 @@ export default function Instances() {
           isOpen: true,
           instance: instanceWithQr,
         });
-      } catch {
-        const pairingCode = qrcodeModal.instance.qrcode?.pairingCode;
+      } catch (error) {
+        const previous = qrcodeModal.instance.qrcode;
+        const fresh = updatedInstance.qrcode;
+        const responseError = error as { status?: number; response?: { status?: number } } | null;
+        const status = responseError?.status ?? responseError?.response?.status;
+        const keepPasskey = previous?.passkeyStage && !fresh?.base64 && (status === undefined || status >= 500);
+        const passkey = keepPasskey ? {
+          passkeyStage: previous.passkeyStage,
+          passkeyOpenUrl: previous.passkeyOpenUrl,
+          passkeyCode: previous.passkeyCode,
+        } : {};
         setQrcodeModal({
           isOpen: true,
           instance: {
             ...updatedInstance,
-            qrcode: pairingCode ? { ...updatedInstance.qrcode, pairingCode } : updatedInstance.qrcode,
+            qrcode: { ...fresh, ...passkey, pairingCode: previous?.pairingCode },
           },
         });
       }

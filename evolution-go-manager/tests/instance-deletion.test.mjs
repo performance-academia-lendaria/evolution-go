@@ -32,7 +32,7 @@ after(async () => {
   await browser?.close();
 });
 
-async function openManager(testContext, { initialDelete = 'pending', apiPrefix = '', qrData, instances = [instance] } = {}) {
+async function openManager(testContext, { initialDelete = 'pending', apiPrefix = '', qrData, qrFailureStatus = 404, instances = [instance] } = {}) {
   const requests = [];
   const deleted = new Set();
   let receiptStatus = 202;
@@ -64,7 +64,7 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
     if (path === '/instance/qr' && qrData) {
       const reads = requests.filter(({ path }) => path === '/instance/qr').length;
       const data = typeof qrData === 'function' ? qrData(reads) : qrData;
-      return data ? json(200, { message: 'success', data }) : json(404, { error: 'QR Code expirado' });
+      return data ? json(200, { message: 'success', data }) : json(qrFailureStatus, { error: 'QR Code indisponível' });
     }
     if (selected && path.startsWith('/instance/delete/') && request.method === 'DELETE') {
       if (initialDelete === 'rejected') return json(405, { error: 'Exclusão rejeitada' });
@@ -309,6 +309,39 @@ test('does not retain an attempt that the server definitively rejected', async (
   assert.ok(await page.getByRole('button', { name: 'Remover instância' }).isEnabled());
 });
 
+test('keeps the recovery attempt when a different tab rejects its request', async (t) => {
+  const { origin, context, page } = await openManager(t);
+  const { promise: capturedFirst, resolve: captureFirst } = deferred();
+  const { promise: releaseFirst, resolve: rejectFirst } = deferred();
+  t.after(rejectFirst);
+  await page.route('**/instance/delete/*', async (route) => {
+    captureFirst();
+    await releaseFirst;
+    await route.fulfill({ status: 405, json: { error: 'Exclusão rejeitada' } });
+  });
+  await deleteFromList(page, origin);
+  await capturedFirst;
+  const second = await context.newPage();
+  const { promise: capturedSecond, resolve: captureSecond } = deferred();
+  const { promise: releaseSecond, resolve: loseReply } = deferred();
+  t.after(loseReply);
+  await second.route('**/instance/delete/*', async (route) => {
+    await route.fetch();
+    captureSecond();
+    await releaseSecond;
+    await route.abort('failed');
+  });
+  await second.goto(`${origin}/manager/instances`);
+  await second.getByRole('button', { name: 'Retomar exclusão' }).click();
+  await capturedSecond;
+  rejectFirst();
+  await page.getByText('Exclusão rejeitada', { exact: true }).waitFor();
+  loseReply();
+  await second.getByText(/Erro de conexão/).waitFor();
+  await second.reload();
+  await second.getByRole('button', { name: 'Retomar exclusão' }).waitFor();
+});
+
 test('removes a completed receipt even if browser storage rejects the completion marker', async (t) => {
   const { origin, page, setReceiptStatus } = await openManager(t);
   await deleteFromList(page, origin);
@@ -378,6 +411,26 @@ test('retains passkey pairing in the source build', async (t) => {
   const passkey = page.getByRole('dialog', { name: 'Chave de acesso (passkey)' });
   await passkey.getByText('123456', { exact: true }).waitFor();
   assert.ok(await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).isEnabled());
+});
+
+test('keeps an active passkey visible through a temporary server error', async (t) => {
+  const proof = Buffer.from(JSON.stringify({ t: 'fixture-only', b: 'https://pairing.example.test' })).toString('base64url');
+  const { origin, page, requests } = await openManager(t, {
+    qrFailureStatus: 502,
+    qrData: (reads) => reads === 1 ? {
+      passkeyStage: 'challenge', passkeyOpenUrl: `https://web.whatsapp.com/#wapk=${proof}`, passkeyCode: '123456',
+    } : undefined,
+  });
+  await page.clock.install();
+  await openPairing(page, origin);
+  const passkey = page.getByRole('dialog', { name: 'Chave de acesso (passkey)' });
+  await passkey.getByText('123456', { exact: true }).waitFor();
+  const failed = page.waitForResponse((response) => new URL(response.url()).pathname === '/instance/qr' && response.status() === 502);
+  await page.clock.fastForward(10_500);
+  await (await failed).finished();
+  await assert.rejects(page.getByText('Aguardando QR Code...', { exact: true }).waitFor({ timeout: 900 }), { name: 'TimeoutError' });
+  assert.ok(await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).isEnabled());
+  assert.equal(requests.filter(({ path }) => path === '/instance/qr').length, 2);
 });
 
 test('renders a standard QR code from the current server response', async (t) => {
