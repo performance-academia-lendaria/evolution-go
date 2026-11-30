@@ -8,12 +8,14 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -104,12 +106,13 @@ func init() {
 }
 
 type eventProducers struct {
-	rabbitmq       producer_interfaces.Producer
-	webhook        producer_interfaces.Producer
-	websocket      producer_interfaces.Producer
-	nats           producer_interfaces.Producer
-	logger         *logger_wrapper.LoggerManager
-	serveWebsocket func(http.ResponseWriter, *http.Request, string)
+	rabbitmq             producer_interfaces.Producer
+	webhook              producer_interfaces.Producer
+	websocket            producer_interfaces.Producer
+	nats                 producer_interfaces.Producer
+	logger               *logger_wrapper.LoggerManager
+	serveWebsocket       func(http.ResponseWriter, *http.Request, string)
+	markWebsocketServing func()
 }
 
 func newEventProducers(config *config.Config, conn *amqp.Connection, recovering bool) eventProducers {
@@ -173,10 +176,24 @@ func newEventProducers(config *config.Config, conn *amqp.Connection, recovering 
 
 	return eventProducers{
 		rabbitmq: rabbitmqProducer, webhook: webhookProducer, websocket: websocketProducer, nats: natsProducer,
-		logger: loggerWrapper, serveWebsocket: func(w http.ResponseWriter, r *http.Request, instanceID string) {
+		logger: loggerWrapper, markWebsocketServing: websocketProducer.MarkServing,
+		serveWebsocket: func(w http.ResponseWriter, r *http.Request, instanceID string) {
 			websocket_producer.ServeWs(w, r, instanceID, websocketProducer)
 		},
 	}
+}
+
+// The logout relay may already be running when the socket is bound. Mark
+// the WebSocket endpoint available only when net/http enters the accept loop.
+type websocketReadyListener struct {
+	net.Listener
+	onServing func()
+	ready     sync.Once
+}
+
+func (l *websocketReadyListener) Accept() (net.Conn, error) {
+	l.ready.Do(l.onServing)
+	return l.Listener.Accept()
 }
 
 func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, producers eventProducers, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {
@@ -965,7 +982,11 @@ func main() {
 
 	go func() {
 		logger.LogInfo("Iniciando servidor na porta %s", os.Getenv("SERVER_PORT"))
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		listener, err := net.Listen("tcp", srv.Addr)
+		if err != nil {
+			log.Fatalf("server listen error: %v", err)
+		}
+		if err := srv.Serve(&websocketReadyListener{Listener: listener, onServing: producers.markWebsocketServing}); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}
 	}()
