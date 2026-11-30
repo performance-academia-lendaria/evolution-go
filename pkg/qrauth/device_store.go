@@ -56,6 +56,13 @@ func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 		// pgx may include the supplied URL, including a query-string password.
 		return nil, errReceiptPostgresConfig
 	}
+	// The pinned pgx version does not read PGOPTIONS. Keep the same startup
+	// options as the legacy connector, including an explicit DSN override.
+	if _, explicit := config.RuntimeParams["options"]; !explicit {
+		if options := os.Getenv("PGOPTIONS"); options != "" {
+			config.RuntimeParams["options"] = options
+		}
+	}
 	// lib/pq accepts required TLS and explicit plaintext, but its TLS
 	// modes never fall back to a plaintext TCP connection.
 	hasTLS := config.TLSConfig != nil || slices.ContainsFunc(config.Fallbacks, func(fallback *pgconn.FallbackConfig) bool {

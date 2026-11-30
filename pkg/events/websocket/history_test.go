@@ -58,6 +58,25 @@ func TestHistoryWebSocketAcceptsOneSuccessfulReceiver(t *testing.T) {
 	}
 }
 
+func TestLogoutWebSocketDoesNotRequireAnActiveSubscriber(t *testing.T) {
+	p := NewWebsocketProducer(logger_wrapper.NewLoggerManager(&config.Config{LogDirectory: t.TempDir()}))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	payload := []byte("logged out")
+	if err := p.PublishLogout(ctx, "instance", payload, "logout"); err != nil {
+		t.Errorf("empty WebSocket route kept logout pending: %v", err)
+	}
+	if err := p.PublishHistory(ctx, "instance", payload, "history"); err == nil {
+		t.Error("history reported delivery with no subscribers")
+	}
+	broken, _ := connectHistoryWebSocket(t)
+	_ = broken.Close()
+	p.AddClient("instance", broken)
+	if err := p.PublishLogout(ctx, "instance", payload, "logout"); err == nil {
+		t.Error("logout reported delivery after a subscriber write failed")
+	}
+}
+
 func TestOrdinaryWebSocketDeliveryContinuesAfterInstanceFailure(t *testing.T) {
 	broken, _ := connectHistoryWebSocket(t)
 	out, receiver := connectHistoryWebSocket(t)

@@ -24,6 +24,8 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
+var errNoWebSocketRecipients = errors.New("history has no connected WebSocket recipients")
+
 type websocketProducer struct {
 	clients       map[string]*websocketWriter
 	broadcast     []*websocketWriter
@@ -145,7 +147,11 @@ func (p *websocketProducer) PublishHistory(ctx context.Context, instanceID strin
 }
 
 func (p *websocketProducer) PublishLogout(ctx context.Context, instanceID string, payload []byte, _ string) error {
-	return p.send(ctx, instanceID+".loggedout", payload, instanceID, true)
+	err := p.send(ctx, instanceID+".loggedout", payload, instanceID, true)
+	if errors.Is(err, errNoWebSocketRecipients) {
+		return ctx.Err()
+	}
+	return err
 }
 
 func (p *websocketProducer) send(ctx context.Context, queueName string, payload []byte, instanceID string, history bool) error {
@@ -173,7 +179,7 @@ func (p *websocketProducer) send(ctx context.Context, queueName string, payload 
 			broadcast = append(broadcast, client)
 		}
 		if len(broadcast) == 0 {
-			return errors.New("history has no connected WebSocket recipients")
+			return errNoWebSocketRecipients
 		}
 		results := make(chan error, len(broadcast))
 		for _, receiver := range broadcast {

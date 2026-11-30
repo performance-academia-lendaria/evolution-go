@@ -85,6 +85,27 @@ func TestReceiptPostgresConfigPreservesDefaultsAndRedactsErrors(t *testing.T) {
 	}
 }
 
+func TestReceiptPostgresConfigPreservesSessionOptions(t *testing.T) {
+	t.Setenv("PGOPTIONS", "-c search_path=auth_fixture")
+	for _, tc := range []struct {
+		dsn  string
+		want string
+	}{
+		{"dbname=fixture", "-c search_path=auth_fixture"},
+		{"postgresql:///fixture", "-c search_path=auth_fixture"},
+		{"dbname=fixture options='-c search_path=explicit_fixture'", "-c search_path=explicit_fixture"},
+		{"postgresql:///fixture?options=", ""},
+	} {
+		config, err := receiptPostgresConfig(tc.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := config.RuntimeParams["options"]; got != tc.want {
+			t.Errorf("startup options for %q are %q, want %q", tc.dsn, got, tc.want)
+		}
+	}
+}
+
 func TestReceiptPostgresCancelsUnansweredBegin(t *testing.T) {
 	peer, err := net.Listen("tcp", "127.0.0.1:0")
 	if errors.Is(err, os.ErrPermission) {
