@@ -111,6 +111,26 @@ func TestReceiptPostgresConfigPreservesSessionOptions(t *testing.T) {
 	}
 }
 
+func TestReceiptPostgresConfigPreservesMixedCaseSessionSettings(t *testing.T) {
+	t.Setenv("PGOPTIONS", "-c search_path=auth_fixture")
+	config, err := receiptPostgresConfig(`dbname=fixture Options='-c search_path=explicit_fixture' Client_Encoding=LATIN1 DateStyle='ISO, DMY'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"options", "client_encoding", "datestyle"} {
+		if _, duplicated := config.RuntimeParams[key]; duplicated {
+			t.Errorf("default duplicated the explicit session setting %s", key)
+		}
+	}
+	config, err = receiptPostgresConfig("postgresql:///fixture?Options=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, emptyURLSetting := config.RuntimeParams["Options"]; emptyURLSetting || config.RuntimeParams["options"] != "-c search_path=auth_fixture" {
+		t.Fatal("an empty URL setting hid the legacy session options")
+	}
+}
+
 func TestReceiptPostgresCancelsUnansweredBegin(t *testing.T) {
 	peer, err := net.Listen("tcp", "127.0.0.1:0")
 	if errors.Is(err, os.ErrPermission) {

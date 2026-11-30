@@ -56,20 +56,20 @@ func receiptPostgresConfig(dsn string) (*pgx.ConnConfig, error) {
 		// pgx may include the supplied URL, including a query-string password.
 		return nil, errReceiptPostgresConfig
 	}
-	// The pinned pgx version does not read PGOPTIONS. Keep the same startup
-	// options as the legacy connector, including an explicit DSN override.
-	if _, explicit := config.RuntimeParams["options"]; !explicit {
-		if options := os.Getenv("PGOPTIONS"); options != "" {
-			config.RuntimeParams["options"] = options
+	// Match the legacy connector's defaults. PostgreSQL treats startup
+	// parameter names case-insensitively, including explicit DSN overrides.
+	defaults := map[string]string{
+		"options":         os.Getenv("PGOPTIONS"),
+		"client_encoding": "UTF8",
+		"datestyle":       "ISO, MDY",
+	}
+	for name := range config.RuntimeParams {
+		delete(defaults, strings.ToLower(name))
+	}
+	for name, value := range defaults {
+		if value != "" {
+			config.RuntimeParams[name] = value
 		}
-	}
-	// lib/pq sends these defaults separately so they take precedence over
-	// values supplied in the options string.
-	if _, explicit := config.RuntimeParams["client_encoding"]; !explicit {
-		config.RuntimeParams["client_encoding"] = "UTF8"
-	}
-	if _, explicit := config.RuntimeParams["datestyle"]; !explicit {
-		config.RuntimeParams["datestyle"] = "ISO, MDY"
 	}
 	// lib/pq accepts required TLS and explicit plaintext, but its TLS
 	// modes never fall back to a plaintext TCP connection.
@@ -152,8 +152,10 @@ func withLegacyPostgresDefaults(dsn string) (string, error) {
 		if useTLS && !params.Has("sslmode") {
 			params.Set("sslmode", "require")
 		}
-		if params.Get("options") == "" {
-			params.Del("options") // lib/pq ignores empty URL values.
+		for name := range params {
+			if strings.EqualFold(name, "options") && params.Get(name) == "" {
+				params.Del(name) // lib/pq ignores empty URL values.
+			}
 		}
 		address.RawQuery = params.Encode()
 		return address.String(), nil
