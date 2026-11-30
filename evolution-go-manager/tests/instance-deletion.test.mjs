@@ -665,10 +665,13 @@ test('confirms pairing while the QR request is still waiting', { timeout: 20_000
 test('omits the refresh toast when the pairing modal was closed', { timeout: 20_000 }, async (t) => {
   const qrcode = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
   const { origin, page } = await openManager(t, { qrData: { qrcode } });
-  await page.clock.install();
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  const connected = page.waitForResponse((item) => item.url().endsWith('/instance/connect'));
   await openPairing(page, origin);
+  await (await connected).finished();
+  await page.clock.runFor(2500);
   await page.getByAltText('QR Code', { exact: true }).waitFor();
-  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 100));
   const { promise: requested, resolve: markRequested } = deferred();
   const { promise: response, resolve: sendResponse } = deferred();
   t.after(sendResponse);
