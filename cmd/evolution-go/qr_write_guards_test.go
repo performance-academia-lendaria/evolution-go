@@ -139,6 +139,40 @@ func TestQRWriteGuardsAreInstalledOffline(t *testing.T) {
 	}
 }
 
+func TestQRWriteGuardPreflightChecksForeignKeyTriggers(t *testing.T) {
+	db, connection := newQRCutoverTestDB(t)
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyQRInstanceSchema(t.Context(), connection); err != nil {
+		t.Fatal(err)
+	}
+	var trigger string
+	if err := db.Raw(`SELECT quote_ident(t.tgname) FROM pg_catalog.pg_trigger t
+		JOIN pg_catalog.pg_constraint c ON c.oid = t.tgconstraint
+		WHERE t.tgrelid = 'labels'::regclass AND c.conname = 'labels_qr_instance_fk' AND t.tgisinternal LIMIT 1`).Scan(&trigger).Error; err != nil || trigger == "" {
+		t.Fatalf("could not select the foreign-key trigger: %v", err)
+	}
+	if err := db.Exec("ALTER TABLE labels DISABLE TRIGGER " + trigger).Error; err != nil {
+		t.Fatal(err)
+	}
+	if installed, err := qrInstanceWriteGuardsInstalled(db); err != nil || installed {
+		t.Fatalf("preflight accepted a foreign key with a disabled trigger: %v", err)
+	}
+}
+
+func TestQRAuthMigrationPreparesEmptyPostgres(t *testing.T) {
+	db, connection := newQRCutoverTestDB(t)
+	if err := applyQRAuthPostgresSchema(t.Context(), connection); err != nil {
+		t.Fatal(err)
+	}
+	var ready bool
+	if err := db.Raw(`SELECT to_regclass('whatsmeow_device') IS NOT NULL
+		AND to_regclass('whatsmeow_identity_keys') IS NOT NULL`).Scan(&ready).Error; err != nil || !ready {
+		t.Fatalf("blank PostgreSQL auth store was not prepared for cutover: %v", err)
+	}
+}
+
 func TestQROfflineMigrationRejectsFallbackLabels(t *testing.T) {
 	db, connection := newQRCutoverTestDB(t)
 	connection.SetMaxOpenConns(1)

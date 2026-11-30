@@ -64,6 +64,8 @@ BEGIN
         FOR EACH ROW WHEN (NEW.action = 'delete' AND NEW.outcome IN ('deleted', 'absent'))
         EXECUTE FUNCTION record_retired_qr_instance_id();
 
+    CREATE INDEX IF NOT EXISTS idx_labels_qr_instance_id ON labels (instance_id);
+
     -- Preserve historical orphans while enforcing the reference on new writes.
     IF NOT EXISTS (
         SELECT FROM pg_catalog.pg_constraint

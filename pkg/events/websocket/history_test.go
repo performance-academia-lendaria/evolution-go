@@ -58,53 +58,6 @@ func TestHistoryWebSocketAcceptsOneSuccessfulReceiver(t *testing.T) {
 	}
 }
 
-func TestLogoutWebSocketAcknowledgesOnlyAnEmptyServingRoute(t *testing.T) {
-	p := NewWebsocketProducer(logger_wrapper.NewLoggerManager(&config.Config{LogDirectory: t.TempDir()}))
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	payload := []byte("logout")
-	if err := p.PublishLogout(ctx, "instance", payload, "test"); err == nil {
-		t.Error("unavailable endpoint acknowledged logout")
-	}
-	p.MarkServing()
-	if err := p.PublishLogout(ctx, "instance", payload, "test"); err != nil {
-		t.Errorf("empty live route kept logout pending: %v", err)
-	}
-	if err := p.PublishHistory(ctx, "instance", payload, "test"); err == nil {
-		t.Error("empty live route acknowledged history")
-	}
-
-	finish := p.beginUpgrade("instance")
-	if err := p.PublishLogout(ctx, "instance", payload, "test"); err == nil {
-		t.Error("logout skipped an instance whose WebSocket upgrade is in progress")
-	}
-	if err := p.PublishLogout(ctx, "other", payload, "test"); err != nil {
-		t.Errorf("unrelated instance upgrade kept logout pending: %v", err)
-	}
-	finish()
-	finishBroadcast := p.beginUpgrade("")
-	if err := p.PublishLogout(ctx, "instance", payload, "test"); err == nil {
-		t.Error("logout skipped a broadcast recipient whose upgrade is in progress")
-	}
-	finishBroadcast()
-	peer, receiver := connectHistoryWebSocket(t)
-	p.AddClient("instance", peer)
-	if err := p.PublishLogout(ctx, "instance", payload, "test"); err != nil {
-		t.Fatalf("registered recipient did not receive logout: %v", err)
-	}
-	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	var got map[string]string
-	if err := receiver.ReadJSON(&got); err != nil || got["queue"] != "instance.loggedout" {
-		t.Fatalf("registered recipient did not read the logout frame: %v", err)
-	}
-	_ = peer.Close()
-	if err := p.PublishLogout(ctx, "instance", payload, "test"); err == nil {
-		t.Error("failed WebSocket write acknowledged logout")
-	}
-}
-
 func TestOrdinaryWebSocketDeliveryContinuesAfterInstanceFailure(t *testing.T) {
 	broken, _ := connectHistoryWebSocket(t)
 	out, receiver := connectHistoryWebSocket(t)

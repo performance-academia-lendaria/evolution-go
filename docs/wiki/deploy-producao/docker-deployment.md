@@ -460,7 +460,7 @@ configure `PROXY_PASSWORD` no host para o mesmo protocolo, endereço, porta e
 `PROXY_USERNAME` que o recibo registrou. Se a conexão com a senha gravada falhar,
 o worker tenta a senha atual pelo mesmo proxy.
 
-1. Prepare a autenticação PostgreSQL com `-migrate-qr-auth-schema`. Para SQLite, pare os processos que usam o arquivo antes de rodar o mesmo comando com `-qr-store-offline`.
+1. Prepare a autenticação PostgreSQL com `-migrate-qr-auth-schema`. Em uma base nova, esse comando também inicializa as tabelas do SDK antes do preflight. Para SQLite, pare os processos que usam o arquivo antes de rodar o mesmo comando com `-qr-store-offline`.
 2. Pare os processos que servem o banco de instâncias antes de rodar `-migrate-qr-instance-schema -qr-store-offline`.
 3. Execute o candidato com `-check-qr-cutover` usando o `CLIENT_NAME`, os bancos e o arquivo de autenticação do serviço. O comando confere o contrato na configuração existente e encerra. Em caso de falha, corrija a causa antes de iniciar o candidato.
 4. Suba o candidato com o mesmo armazenamento de autenticação. Se a reconexão estiver habilitada, confirme que as sessões válidas voltaram e que o envio e o recebimento funcionam.

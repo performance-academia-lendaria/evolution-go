@@ -8,14 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -106,13 +104,12 @@ func init() {
 }
 
 type eventProducers struct {
-	rabbitmq             producer_interfaces.Producer
-	webhook              producer_interfaces.Producer
-	websocket            producer_interfaces.Producer
-	nats                 producer_interfaces.Producer
-	logger               *logger_wrapper.LoggerManager
-	serveWebsocket       func(http.ResponseWriter, *http.Request, string)
-	markWebsocketServing func()
+	rabbitmq       producer_interfaces.Producer
+	webhook        producer_interfaces.Producer
+	websocket      producer_interfaces.Producer
+	nats           producer_interfaces.Producer
+	logger         *logger_wrapper.LoggerManager
+	serveWebsocket func(http.ResponseWriter, *http.Request, string)
 }
 
 func newEventProducers(config *config.Config, conn *amqp.Connection, recovering bool) eventProducers {
@@ -176,24 +173,10 @@ func newEventProducers(config *config.Config, conn *amqp.Connection, recovering 
 
 	return eventProducers{
 		rabbitmq: rabbitmqProducer, webhook: webhookProducer, websocket: websocketProducer, nats: natsProducer,
-		logger: loggerWrapper, markWebsocketServing: websocketProducer.MarkServing,
-		serveWebsocket: func(w http.ResponseWriter, r *http.Request, instanceID string) {
+		logger: loggerWrapper, serveWebsocket: func(w http.ResponseWriter, r *http.Request, instanceID string) {
 			websocket_producer.ServeWs(w, r, instanceID, websocketProducer)
 		},
 	}
-}
-
-// The logout relay may already be running when the socket is bound. Mark
-// the WebSocket endpoint available only when net/http enters the accept loop.
-type websocketReadyListener struct {
-	net.Listener
-	onServing func()
-	ready     sync.Once
-}
-
-func (l *websocketReadyListener) Accept() (net.Conn, error) {
-	l.ready.Do(l.onServing)
-	return l.Listener.Accept()
 }
 
 func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, producers eventProducers, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {
@@ -423,7 +406,7 @@ func installQRAuthSchema(ctx context.Context, postgresDSN string, createSQLite b
 			return err
 		}
 		defer db.Close()
-		err = qrauth.Migrate(ctx, db, "postgres")
+		err = applyQRAuthPostgresSchema(ctx, db)
 		if err != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -455,6 +438,21 @@ func installQRAuthSchema(ctx context.Context, postgresDSN string, createSQLite b
 	}
 	log.Printf("SQLite device store: %s", path)
 	return qrauth.Migrate(ctx, db, "sqlite")
+}
+
+func applyQRAuthPostgresSchema(ctx context.Context, db *sql.DB) error {
+	if err := qrauth.Migrate(ctx, db, "postgres"); err != nil {
+		return err
+	}
+	var empty bool
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('whatsmeow_version') IS NULL
+		AND to_regclass('whatsmeow_device') IS NULL
+		AND to_regclass('whatsmeow_identity_keys') IS NULL`).Scan(&empty); err != nil || !empty {
+		return err
+	}
+	// Enable preflight on a fresh database without starting a WhatsApp worker.
+	_, err := qrauth.NewDeviceStore(ctx, db, "postgres", nil)
+	return err
 }
 
 func installQRInstanceSchema(ctx context.Context, dsn string) error {
@@ -500,6 +498,8 @@ func qrInstanceWriteGuardsInstalled(db *gorm.DB) (bool, error) {
 		WHERE fk.conrelid = tables.labels AND fk.confrelid = tables.instances
 		  AND fk.conname = 'labels_qr_instance_fk' AND fk.contype = 'f' AND fk.confdeltype = 'c'
 		  AND fk.conkey = ARRAY[source.attnum] AND fk.confkey = ARRAY[target.attnum]
+		  AND (SELECT count(*) = 4 AND bool_and(t.tgenabled IN ('O', 'A'))
+		       FROM pg_catalog.pg_trigger t WHERE t.tgconstraint = fk.oid AND t.tgisinternal)
 	) FROM tables`).Scan(&installed).Error
 	return installed, err
 }
@@ -984,11 +984,7 @@ func main() {
 
 	go func() {
 		logger.LogInfo("Iniciando servidor na porta %s", os.Getenv("SERVER_PORT"))
-		listener, err := net.Listen("tcp", srv.Addr)
-		if err != nil {
-			log.Fatalf("server listen error: %v", err)
-		}
-		if err := srv.Serve(&websocketReadyListener{Listener: listener, onServing: producers.markWebsocketServing}); err != nil && err != http.ErrServerClosed {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}
 	}()

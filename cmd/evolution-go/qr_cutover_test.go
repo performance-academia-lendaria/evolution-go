@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -119,46 +118,6 @@ func newQRCutoverTestDB(t *testing.T) (*gorm.DB, *sql.DB) {
 		t.Fatal(err)
 	}
 	return db, connection
-}
-
-func TestWebSocketServingStartsInHTTPAcceptLoop(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if errors.Is(err, os.ErrPermission) {
-		t.Skip("loopback unavailable")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	ready := make(chan struct{})
-	wrapped := &websocketReadyListener{Listener: listener, onServing: func() { close(ready) }}
-	select {
-	case <-ready:
-		t.Fatal("binding the port marked WebSocket serving")
-	default:
-	}
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})}
-	defer server.Close()
-	stopped := make(chan error, 1)
-	go func() { stopped <- server.Serve(wrapped) }()
-	select {
-	case <-ready:
-	case err := <-stopped:
-		t.Fatalf("HTTP stopped before accepting: %v", err)
-	case <-time.After(time.Second):
-		t.Fatal("HTTP did not enter its accept loop")
-	}
-	client := &http.Client{Timeout: time.Second}
-	response, err := client.Get("http://" + listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusNoContent {
-		t.Fatalf("unexpected HTTP response: %d", response.StatusCode)
-	}
 }
 
 func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {
