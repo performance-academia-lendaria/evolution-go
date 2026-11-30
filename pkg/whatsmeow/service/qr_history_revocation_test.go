@@ -136,8 +136,8 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 	t.Run("fallback notice survives offline cutover", func(t *testing.T) {
 		checkStagedLiveLogoutAfterProcessDeath(t, db, repo, schema)
 	})
-	t.Run("WebSocket retry survives failed write and restart", func(t *testing.T) {
-		checkLogoutWebSocketRetrySurvivesFailedWriteAndRestart(t, db)
+	t.Run("WebSocket retry across workers", func(t *testing.T) {
+		checkLogoutWebSocketRetryAcrossWorkers(t, db)
 	})
 	for _, dialect := range []string{"sqlite", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {

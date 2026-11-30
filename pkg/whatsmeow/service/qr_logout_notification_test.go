@@ -28,29 +28,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestLegacyLogoutWebSocketKeepsEmptyRoutePending(t *testing.T) {
-	cfg := &config.Config{LogDirectory: t.TempDir()}
-	logger := logger_wrapper.NewLoggerManager(cfg)
-	producer := websocket_producer.NewWebsocketProducer(logger)
-	producer.MarkServing()
-	id := uuid.New()
-	instance := &instance_model.Instance{Id: id.String(), Events: "CONNECTION", WebSocketEnable: "enabled"}
-	completed := false
-	worker := &whatsmeowService{config: cfg, websocketProducer: producer, loggerWrapper: logger,
-		instanceRepository: logoutRetryRepository{instance: instance, complete: func() { completed = true }}}
-	job := &instance_model.QRLogoutNotification{
-		QRHistoryRevocation: instance_model.QRHistoryRevocation{InstanceID: id}, NotificationConfirmedDestinations: "{}",
-	}
-	if err := worker.deliverQRLogout(t.Context(), job); err == nil || completed {
-		t.Fatalf("an older outbox record was completed without a WebSocket recipient: %v", err)
-	}
-	job.WebSocketRecipientTracking = true
-	if err := worker.deliverQRLogout(t.Context(), job); err != nil || !completed {
-		t.Fatalf("a tracked outbox record with an initially empty route stayed pending: %v", err)
-	}
-}
-
-func checkLogoutWebSocketRetrySurvivesFailedWriteAndRestart(t *testing.T, db *gorm.DB) {
+func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := t.Context()
 	instanceID, storeID, generation := uuid.New(), uuid.New(), uuid.New()
@@ -100,41 +78,42 @@ func checkLogoutWebSocketRetrySurvivesFailedWriteAndRestart(t *testing.T, db *go
 		t.Cleanup(func() { _ = client.Close(); _ = peer.Close() })
 		return peer, client
 	}
-	producer := websocket_producer.NewWebsocketProducer(logger)
-	producer.MarkServing()
-	broken, _ := connect()
-	producer.AddClient(instance.Id, broken)
-	_ = broken.Close()
-	worker := &whatsmeowService{config: cfg, instanceRepository: repo, websocketProducer: producer, loggerWrapper: logger}
+	newWorker := func(producer producer_interfaces.Producer) *whatsmeowService {
+		return &whatsmeowService{config: cfg, instanceRepository: instance_repository.NewInstanceRepository(db),
+			websocketProducer: producer, loggerWrapper: logger}
+	}
 	expireClaim := func() {
 		t.Helper()
 		if err := db.Exec("UPDATE qr_history_revocations SET notification_due_at = statement_timestamp() WHERE instance_id = ?", instanceID).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
-	if claimed, err := worker.deliverNextQRLogout(ctx, owner); err == nil || !claimed {
+	connectedProducer := websocket_producer.NewWebsocketProducer(logger)
+	peer, client := connect()
+	connectedProducer.AddClient(instance.Id, peer)
+	connectedWorker := newWorker(connectedProducer)
+	emptyWorker := newWorker(websocket_producer.NewWebsocketProducer(logger))
+	if claimed, err := emptyWorker.deliverNextQRLogout(ctx, owner); err == nil || !claimed {
+		t.Fatalf("a worker without a subscriber completed a logout for another worker: %v", err)
+	}
+	expireClaim()
+	brokenProducer := websocket_producer.NewWebsocketProducer(logger)
+	broken, _ := connect()
+	brokenProducer.AddClient(instance.Id, broken)
+	_ = broken.Close()
+	if claimed, err := newWorker(brokenProducer).deliverNextQRLogout(ctx, owner); err == nil || !claimed {
 		t.Fatalf("the closed WebSocket completed the logout: %v", err)
 	}
-	var recorded bool
-	if err := db.Raw(`SELECT EXISTS (SELECT 1 FROM jsonb_object_keys(notification_confirmed_destinations) AS key
-		WHERE key LIKE 'websocket-recipient:%') FROM qr_history_revocations WHERE instance_id = ?`, instanceID).Scan(&recorded).Error; err != nil || !recorded {
-		t.Fatalf("the failed dispatch did not leave a durable recipient checkpoint: %v", err)
-	}
-	restarted := websocket_producer.NewWebsocketProducer(logger)
-	restarted.MarkServing()
-	worker = &whatsmeowService{config: cfg, instanceRepository: instance_repository.NewInstanceRepository(db), websocketProducer: restarted, loggerWrapper: logger}
 	expireClaim()
-	if claimed, err := worker.deliverNextQRLogout(ctx, owner); err == nil || !claimed {
-		t.Fatalf("the empty route completed a pending WebSocket retry after restart: %v", err)
-	}
-	peer, client := connect()
-	restarted.AddClient(instance.Id, peer)
-	expireClaim()
-	if claimed, err := worker.deliverNextQRLogout(ctx, owner); err != nil || !claimed {
-		t.Fatalf("the reconnected WebSocket did not complete the logout: %v", err)
+	if claimed, err := emptyWorker.deliverNextQRLogout(ctx, owner); err == nil || !claimed {
+		t.Fatalf("a worker without a subscriber completed a previous failed delivery: %v", err)
 	}
 	expireClaim()
-	if claimed, err := worker.deliverNextQRLogout(ctx, owner); err != nil || claimed {
+	if claimed, err := connectedWorker.deliverNextQRLogout(ctx, owner); err != nil || !claimed {
+		t.Fatalf("the worker with a subscriber did not complete the logout: %v", err)
+	}
+	expireClaim()
+	if claimed, err := connectedWorker.deliverNextQRLogout(ctx, owner); err != nil || claimed {
 		t.Fatalf("the completed logout was claimed again: %v", err)
 	}
 	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
@@ -802,7 +781,7 @@ func TestLogoutHonorsTrueForInstanceBrokerDestinations(t *testing.T) {
 	w := &whatsmeowService{config: &config.Config{}, rabbitmqProducer: broker("rabbitmq"), natsProducer: broker("nats")}
 	instance := &instance_model.Instance{Id: "fixture", Events: "CONNECTION", RabbitmqEnable: "true", NatsEnable: "true"}
 	for _, destination := range w.logoutDestinations(instance) {
-		if err := destination.send(t.Context(), nil, "logout", false, func(_ bool, publish func() error) error { return publish() }); err != nil {
+		if err := destination.send(t.Context(), nil, "logout", func(_ bool, publish func() error) error { return publish() }); err != nil {
 			t.Fatal(err)
 		}
 	}

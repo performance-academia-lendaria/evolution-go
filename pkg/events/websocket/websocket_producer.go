@@ -16,9 +16,8 @@ import (
 )
 
 var upgrader = websocket.Upgrader{
-	HandshakeTimeout: 5 * time.Second,
-	ReadBufferSize:   1024,
-	WriteBufferSize:  1024,
+	ReadBufferSize:  1024,
+	WriteBufferSize: 1024,
 	CheckOrigin: func(r *http.Request) bool {
 		logger.LogInfo("Verificando origem da conexão WebSocket")
 		return true
@@ -28,8 +27,6 @@ var upgrader = websocket.Upgrader{
 type websocketProducer struct {
 	clients       map[string]*websocketWriter
 	broadcast     []*websocketWriter
-	upgrading     map[string]int
-	serving       bool
 	clientsMux    sync.RWMutex
 	loggerWrapper *logger_wrapper.LoggerManager
 }
@@ -65,36 +62,13 @@ func (w *websocketWriter) write(ctx context.Context, message []byte) error {
 func NewWebsocketProducer(loggerWrapper *logger_wrapper.LoggerManager) *websocketProducer {
 	return &websocketProducer{
 		clients:       make(map[string]*websocketWriter),
-		upgrading:     make(map[string]int),
 		clientsMux:    sync.RWMutex{},
 		loggerWrapper: loggerWrapper,
 	}
 }
 
-func (p *websocketProducer) MarkServing() {
-	p.clientsMux.Lock()
-	p.serving = true
-	p.clientsMux.Unlock()
-}
-
-func (p *websocketProducer) beginUpgrade(instanceID string) func() {
-	p.clientsMux.Lock()
-	p.upgrading[instanceID]++
-	p.clientsMux.Unlock()
-	return func() {
-		p.clientsMux.Lock()
-		p.upgrading[instanceID]--
-		if p.upgrading[instanceID] == 0 {
-			delete(p.upgrading, instanceID)
-		}
-		p.clientsMux.Unlock()
-	}
-}
-
 // ServeWs lida com as requisições de upgrade para websocket
 func ServeWs(w http.ResponseWriter, r *http.Request, instanceId string, producer *websocketProducer) {
-	finishUpgrade := producer.beginUpgrade(instanceId)
-	defer finishUpgrade()
 	logger.LogInfo("Iniciando upgrade da conexão WebSocket")
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -163,66 +137,18 @@ func (p *websocketProducer) removeClient(instanceID string, conn *websocket.Conn
 }
 
 func (p *websocketProducer) Produce(queueName string, payload []byte, instanceID string, _ string) error {
-	return p.send(context.Background(), queueName, payload, instanceID, p.snapshot(instanceID), false)
+	return p.send(context.Background(), queueName, payload, instanceID, false)
 }
 
 func (p *websocketProducer) PublishHistory(ctx context.Context, instanceID string, payload []byte, _ string) error {
-	return p.send(ctx, instanceID+".historysync", payload, instanceID, p.snapshot(instanceID), true)
+	return p.send(ctx, instanceID+".historysync", payload, instanceID, true)
 }
 
 func (p *websocketProducer) PublishLogout(ctx context.Context, instanceID string, payload []byte, _ string) error {
-	return p.send(ctx, instanceID+".loggedout", payload, instanceID, p.snapshot(instanceID), true)
+	return p.send(ctx, instanceID+".loggedout", payload, instanceID, true)
 }
 
-type routeSnapshot struct {
-	client           *websocketWriter
-	broadcast        []*websocketWriter
-	canCompleteEmpty bool
-}
-
-func (r routeSnapshot) empty() bool {
-	return r.client == nil && len(r.broadcast) == 0
-}
-
-func (p *websocketProducer) snapshot(instanceID string) routeSnapshot {
-	p.clientsMux.RLock()
-	defer p.clientsMux.RUnlock()
-	return routeSnapshot{
-		client: p.clients[instanceID], broadcast: append([]*websocketWriter(nil), p.broadcast...),
-		canCompleteEmpty: p.serving && p.upgrading[instanceID] == 0 && p.upgrading[""] == 0,
-	}
-}
-
-var errNoWebSocketRecipients = errors.New("no connected WebSocket recipients")
-
-// PublishFencedLogout lets the relay checkpoint a recipient before dispatch.
-func (p *websocketProducer) PublishFencedLogout(ctx context.Context, instanceID string, payload []byte, requireRecipient bool, authorize func(bool, func() error) error) error {
-	hasRecipient := !p.snapshot(instanceID).empty()
-	if !hasRecipient && requireRecipient {
-		return errNoWebSocketRecipients
-	}
-	accepted := false
-	err := authorize(hasRecipient, func() error {
-		// An instance may have replaced its connection during authorization.
-		current := p.snapshot(instanceID)
-		if !hasRecipient {
-			// Any new recipient needs a checkpoint before dispatch.
-			if !current.empty() || !current.canCompleteEmpty {
-				return errNoWebSocketRecipients
-			}
-			return ctx.Err()
-		}
-		err := p.send(ctx, instanceID+".loggedout", payload, instanceID, current, true)
-		accepted = err == nil
-		return err
-	})
-	if accepted {
-		return nil
-	}
-	return err
-}
-
-func (p *websocketProducer) send(ctx context.Context, queueName string, payload []byte, instanceID string, route routeSnapshot, confirmed bool) error {
+func (p *websocketProducer) send(ctx context.Context, queueName string, payload []byte, instanceID string, history bool) error {
 	message := map[string]string{
 		"queue":   strings.ToLower(queueName),
 		"payload": string(payload),
@@ -233,44 +159,48 @@ func (p *websocketProducer) send(ctx context.Context, queueName string, payload 
 		return err
 	}
 
+	p.clientsMux.RLock()
+	client := p.clients[instanceID]
+	broadcast := append([]*websocketWriter(nil), p.broadcast...)
+	p.clientsMux.RUnlock()
 	write := func(writer *websocketWriter) error {
 		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		return writer.write(attempt, encoded.Bytes())
 	}
-	if confirmed {
-		if route.client != nil {
-			route.broadcast = append(route.broadcast, route.client)
+	if history {
+		if client != nil {
+			broadcast = append(broadcast, client)
 		}
-		if len(route.broadcast) == 0 {
-			return errNoWebSocketRecipients
+		if len(broadcast) == 0 {
+			return errors.New("history has no connected WebSocket recipients")
 		}
-		results := make(chan error, len(route.broadcast))
-		for _, receiver := range route.broadcast {
+		results := make(chan error, len(broadcast))
+		for _, receiver := range broadcast {
 			go func() { results <- write(receiver) }()
 		}
 		var sendErr error
 		accepted := false
-		for range route.broadcast {
+		for range broadcast {
 			err := <-results
 			if err != nil {
-				p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar evento websocket: %v", err)
+				p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar histórico websocket: %v", err)
 			}
 			accepted = accepted || err == nil
 			sendErr = errors.Join(sendErr, err)
 		}
-		// A live route is accepted once a frame was written to a receiver.
+		// Live history is accepted once a frame was written to a receiver.
 		if accepted {
 			return nil
 		}
 		return sendErr
 	}
-	if route.client != nil {
-		if err := write(route.client); err != nil {
+	if client != nil {
+		if err := write(client); err != nil {
 			p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar mensagem websocket: %v", err)
 		}
 	}
-	for _, conn := range route.broadcast {
+	for _, conn := range broadcast {
 		if err := write(conn); err != nil {
 			p.loggerWrapper.GetLogger(instanceID).LogError("Erro ao enviar mensagem broadcast websocket: %v", err)
 		}

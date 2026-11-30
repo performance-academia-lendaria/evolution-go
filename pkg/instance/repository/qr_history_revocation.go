@@ -480,13 +480,13 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		values["retry_at"] = proof.RetryAt
 	}
 	if notificationFields {
-		// Only proofs written by an aware relay can prove that no WebSocket has been attempted.
+		// Notification state starts empty even if the database has legacy defaults.
 		values["on_connect"] = nil
 		values["notification_due_at"] = nil
 		values["notification_pending_at"] = nil
 		values["notification_completed_at"] = nil
 		values["notification_claim_id"] = nil
-		values["notification_confirmed_destinations"] = gorm.Expr("jsonb_build_object(?::text, true)", qrLogoutWebSocketTrackingKey)
+		values["notification_confirmed_destinations"] = nil
 		values["notification_webhook_payload"] = nil
 		values["notification_webhook_payload_finalized"] = nil
 		if proof.LogoutHandledLive {
@@ -505,8 +505,7 @@ func insertQRHistoryRevocation(tx *gorm.DB, proof instance_model.QRHistoryRevoca
 		if notice == qrProofPendingNotice && proof.OnConnect != nil {
 			// No older proof can have supplied competing metadata. An
 			// explicit false distinguishes this from a legacy pending row.
-			values["notification_confirmed_destinations"] = gorm.Expr("jsonb_build_object(?::text, false, ?::text, true)",
-				qrLogoutIntentMetadataKey, qrLogoutWebSocketTrackingKey)
+			values["notification_confirmed_destinations"] = gorm.Expr("jsonb_build_object(?::text, false)", qrLogoutIntentMetadataKey)
 		}
 	}
 	insert := tx.Table("qr_history_revocations").Clauses(clause.OnConflict{DoNothing: true}).Create(values)
