@@ -113,11 +113,20 @@ func TestReceiptPostgresConfigPreservesSessionOptions(t *testing.T) {
 
 func TestReceiptPostgresConfigPreservesMixedCaseSessionSettings(t *testing.T) {
 	t.Setenv("PGOPTIONS", "-c search_path=auth_fixture")
-	config, err := receiptPostgresConfig(`dbname=fixture Options='-c search_path=explicit_fixture' Client_Encoding=LATIN1 DateStyle='ISO, DMY'`)
+	config, err := receiptPostgresConfig(`dbname=fixture options='-c search_path=explicit_fixture' Client_Encoding=LATIN1 DateStyle='ISO, DMY'`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"options", "client_encoding", "datestyle"} {
+	for key, expected := range map[string]string{
+		"options":         "-c search_path=explicit_fixture",
+		"Client_Encoding": "LATIN1",
+		"DateStyle":       "ISO, DMY",
+	} {
+		if actual := config.RuntimeParams[key]; actual != expected {
+			t.Errorf("session setting %s is %q, want %q", key, actual, expected)
+		}
+	}
+	for _, key := range []string{"client_encoding", "datestyle"} {
 		if _, duplicated := config.RuntimeParams[key]; duplicated {
 			t.Errorf("default duplicated the explicit session setting %s", key)
 		}
