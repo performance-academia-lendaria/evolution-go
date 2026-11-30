@@ -86,6 +86,9 @@ var checkQRHost = flag.Bool("check-qr-cutover", false, "Check the configured QR 
 //go:embed qr_instance.sql
 var qrInstanceSchema string
 
+//go:embed qr_instance_write_guards.sql
+var qrInstanceWriteGuardsDDL string
+
 var version = "0.0.0"
 
 func init() {
@@ -296,17 +299,23 @@ func migrate(db *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('qr_instance_commands:migration', 0))").Error; err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}); err != nil {
+		if err := tx.AutoMigrate(&instance_model.Instance{}, &instance_model.QRCommand{}, &label_model.Label{}); err != nil {
 			return err
 		}
 		if err := instance_repository.EnsureQRLogoutFallbackTable(tx); err != nil {
 			return err
 		}
-		return installPairingCheckpointGuard(tx)
+		if err := installPairingCheckpointGuard(tx); err != nil {
+			return err
+		}
+		if installed, err := qrInstanceWriteGuardsInstalled(tx); err != nil || installed {
+			return err
+		}
+		return tx.Exec(qrInstanceWriteGuardsDDL).Error
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted}); err != nil {
 		return err
 	}
-	return db.AutoMigrate(&message_model.Message{}, &label_model.Label{})
+	return db.AutoMigrate(&message_model.Message{})
 }
 
 func checkPendingLegacyQRUnlinks(ctx context.Context, db *gorm.DB, clientName string) error {
@@ -449,7 +458,31 @@ func installQRInstanceSchema(ctx context.Context, dsn string) error {
 
 func applyQRInstanceSchema(ctx context.Context, connection *sql.DB) error {
 	return qrauth.MigratePostgres(ctx, connection, qrInstanceSchema+instance_repository.QRHistoryRevocationSchema+
-		pairingCheckpointGuardDDL+legacyLogoutReceiptGuardDDL)
+		pairingCheckpointGuardDDL+legacyLogoutReceiptGuardDDL+qrInstanceWriteGuardsDDL)
+}
+
+func qrInstanceWriteGuardsInstalled(db *gorm.DB) (bool, error) {
+	var installed bool
+	err := db.Raw(`WITH tables AS (
+		SELECT to_regclass(format('%I.instances', current_schema())) AS instances,
+		       to_regclass(format('%I.labels', current_schema())) AS labels
+	)
+	SELECT EXISTS (
+		SELECT FROM pg_catalog.pg_trigger t
+		JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+		WHERE t.tgrelid = tables.instances AND t.tgname = 'instances_reject_retired_qr_id'
+		  AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A') AND t.tgtype = 7 AND t.tgqual IS NULL
+		  AND p.pronamespace = c.relnamespace AND p.proname = 'reject_retired_qr_instance_id' AND p.prosecdef
+	) AND (tables.labels IS NULL OR EXISTS (
+		SELECT FROM pg_catalog.pg_constraint fk
+		JOIN pg_catalog.pg_attribute source ON source.attrelid = fk.conrelid AND source.attname = 'instance_id'
+		JOIN pg_catalog.pg_attribute target ON target.attrelid = fk.confrelid AND target.attname = 'id'
+		WHERE fk.conrelid = tables.labels AND fk.confrelid = tables.instances
+		  AND fk.conname = 'labels_qr_instance_fk' AND fk.contype = 'f' AND fk.confdeltype = 'c'
+		  AND fk.conkey = ARRAY[source.attnum] AND fk.confkey = ARRAY[target.attnum]
+	)) FROM tables`).Scan(&installed).Error
+	return installed, err
 }
 
 type qrSavedAuthStore struct {
@@ -511,6 +544,11 @@ func checkQRCutover(ctx context.Context, db *gorm.DB, postgresAuthDSN, exPath st
 		return fmt.Errorf("QR cutover pairing checkpoint guard check: %w", err)
 	} else if !installed {
 		return errors.New("QR cutover requires the pairing checkpoint guard")
+	}
+	if installed, err := qrInstanceWriteGuardsInstalled(db.WithContext(ctx)); err != nil {
+		return fmt.Errorf("QR cutover instance write guards check: %w", err)
+	} else if !installed {
+		return errors.New("QR cutover requires the retired instance and label write guards")
 	}
 	devices, err := qrauth.OpenDeviceStoreForRevocation(postgresAuthDSN, exPath)
 	if err != nil {

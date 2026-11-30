@@ -1,0 +1,112 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	label_model "github.com/evolution-foundation/evolution-go/pkg/label/model"
+	label_repository "github.com/evolution-foundation/evolution-go/pkg/label/repository"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"gorm.io/gorm"
+)
+
+func TestQRMigrationProtectsWritesFromOlderHosts(t *testing.T) {
+	ctx := t.Context()
+	db, connection := newQRCutoverTestDB(t)
+	if err := db.AutoMigrate(&instance_model.Instance{}, &label_model.Label{}); err != nil {
+		t.Fatal(err)
+	}
+	labels := label_repository.NewLabelRepository(db)
+	historicalOrphan := label_model.Label{InstanceID: uuid.NewString(), LabelID: "historical"}
+	if err := labels.UpsertLabel(historicalOrphan); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyQRInstanceSchema(ctx, connection); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := labels.GetAllLabelsByInstanceID(historicalOrphan.InstanceID); err != nil || len(kept) != 1 {
+		t.Fatalf("migration changed existing label rows: %v", err)
+	}
+	instance := instance_model.Instance{
+		Id: uuid.NewString(), Name: "test-agent", Token: uuid.NewString(), ClientName: "named-host",
+	}
+	// Older binaries write directly through GORM without consulting QR receipts.
+	if err := db.Create(&instance).Error; err != nil {
+		t.Fatalf("legacy create of a fresh ID failed: %v", err)
+	}
+	if err := labels.UpsertLabel(label_model.Label{InstanceID: instance.Id, LabelID: "while active"}); err != nil {
+		t.Fatalf("label of a live instance was blocked: %v", err)
+	}
+	repo := instance_repository.NewInstanceRepository(db)
+	command := instance_repository.QRDelete{
+		InstanceID: instance.Id, OperationID: uuid.NewString(), ClientName: instance.ClientName,
+		Agent: instance.Name, Fingerprint: strings.Repeat("a", 64), Force: true,
+	}
+	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != instance_repository.QRDeleted {
+		t.Fatalf("fixture could not delete the instance: %q %v", outcome, err)
+	}
+	t.Run("late label", func(t *testing.T) {
+		var pgErr *pgconn.PgError
+		err := labels.UpsertLabel(label_model.Label{InstanceID: instance.Id, LabelID: "late"})
+		if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+			t.Fatalf("older host wrote a label after deletion: %v", err)
+		}
+	})
+	t.Run("legacy recreation", func(t *testing.T) {
+		var pgErr *pgconn.PgError
+		if err := db.Create(&instance).Error; !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+			t.Fatalf("older binary recreated a retired instance: %v", err)
+		}
+	})
+	if _, err := repo.GetInstanceByID(instance.Id); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("retired instance is present: %v", err)
+	}
+	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != instance_repository.QRDeleted {
+		t.Fatalf("replay no longer returns the original receipt: %q %v", outcome, err)
+	}
+	t.Run("concurrent absent receipt", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		id := uuid.NewString()
+		tx := db.WithContext(ctx).Begin(&sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if tx.Error != nil {
+			t.Fatal(tx.Error)
+		}
+		defer tx.Rollback()
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 1299755))", id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Create(&instance_model.QRCommand{
+			InstanceID: id, OperationID: uuid.NewString(), ClientName: "named-host", Action: "delete",
+			Fingerprint: strings.Repeat("b", 64), Outcome: instance_repository.QRAbsent,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() {
+			result <- db.WithContext(ctx).Create(&instance_model.Instance{Id: id, Token: uuid.NewString()}).Error
+		}()
+		select {
+		case err := <-result:
+			t.Fatalf("legacy create did not wait for the receipt transaction: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if err := tx.Commit().Error; err != nil {
+			t.Fatal(err)
+		}
+		var pgErr *pgconn.PgError
+		if err := <-result; !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+			t.Fatalf("legacy create did not see the committed absent receipt: %v", err)
+		}
+	})
+}
