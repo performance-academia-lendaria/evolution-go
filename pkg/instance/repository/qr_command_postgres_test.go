@@ -424,8 +424,16 @@ func TestQRForceRemovalRetiresInstanceWithoutSavedDevice(t *testing.T) {
 	if outcome, _, err := repo.DeleteQR(ctx, command, nil); err != nil || outcome != QRDeleted {
 		t.Fatalf("a stale instance could not be retired after a successful credential lookup: %s %v", outcome, err)
 	}
-	if status, err := repo.ReadQRDeleteReceipt(ctx, id, operation, owner, ""); err != nil || !status.UnlinkPending {
+	if status, err := repo.ReadQRDeleteReceipt(ctx, id, operation, owner, ""); err != nil || !status.UnlinkPending || !status.UnlinkReconciliationRequired {
 		t.Fatalf("retiring the stale instance lost the unverified unlink: %+v %v", status, err)
+	}
+	alias := command
+	alias.OperationID = uuid.NewString()
+	if outcome, _, err := repo.DeleteQR(ctx, alias, nil); err != nil || outcome != QRAbsent {
+		t.Fatalf("a new receipt did not confirm the instance was absent: %s %v", outcome, err)
+	}
+	if status, err := repo.ReadQRDeleteReceipt(ctx, id, alias.OperationID, owner, ""); err != nil || !status.UnlinkPending || !status.UnlinkReconciliationRequired {
+		t.Fatalf("the absent receipt hid the previous unlink that needs reconciliation: %+v %v", status, err)
 	}
 	var receipt instance_model.QRCommand
 	if err := db.Where("instance_id = ? AND operation_id = ?", id, operation).Take(&receipt).Error; err != nil ||

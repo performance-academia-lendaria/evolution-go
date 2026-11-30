@@ -17,10 +17,11 @@ import (
 
 type qrCommandService struct {
 	instance_service.InstanceService
-	created       string
-	deleted       instance_service.QRDeleteBody
-	unlinkPending bool
-	resetInstance string
+	created                string
+	deleted                instance_service.QRDeleteBody
+	unlinkPending          bool
+	reconciliationRequired bool
+	resetInstance          string
 }
 
 func (s *qrCommandService) CreateQR(_ context.Context, data *instance_service.CreateStruct, _ string) error {
@@ -37,12 +38,13 @@ func (s *qrCommandService) DeleteQR(_ context.Context, _, _ string, body instanc
 }
 
 func (s *qrCommandService) ReadQRDelete(context.Context, string, string) (instance_model.QRDeleteReceipt, error) {
-	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: s.unlinkPending}, nil
+	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: s.unlinkPending,
+		UnlinkReconciliationRequired: s.reconciliationRequired}, nil
 }
 
 func (s *qrCommandService) Delete(_ context.Context, id string) (instance_model.QRDeleteReceipt, error) {
 	return instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: s.unlinkPending,
-		OperationID: instance_repository.LegacyQRDeleteOperationID(id)}, nil
+		UnlinkReconciliationRequired: s.reconciliationRequired, OperationID: instance_repository.LegacyQRDeleteOperationID(id)}, nil
 }
 
 func (s *qrCommandService) ResetRejectedPairing(_ context.Context, id string) error {
@@ -75,7 +77,7 @@ func TestLogoutRequiresExplicitOptInToResetRejectedPairing(t *testing.T) {
 
 func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {
 	const id = "ab2874ed-0f43-4c9c-bb07-6701bcb66518"
-	service := &qrCommandService{unlinkPending: true}
+	service := &qrCommandService{unlinkPending: true, reconciliationRequired: true}
 	engine := gin.New()
 	handler := NewInstanceHandler(service, &config.Config{})
 	engine.DELETE("/instance/delete/:instanceId", handler.Delete)
@@ -89,12 +91,14 @@ func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {
 	response := call()
 	location := "/instance/qr-delete/" + id + "/" + instance_repository.LegacyQRDeleteOperationID(id)
 	if response.Code != http.StatusAccepted || response.Header().Get("Location") != location ||
-		!strings.Contains(response.Body.String(), `"unlinkPending":true`) {
+		!strings.Contains(response.Body.String(), `"unlinkPending":true`) ||
+		!strings.Contains(response.Body.String(), `"unlinkReconciliationRequired":true`) {
 		t.Fatalf("legacy deletion hid its pending unlink: %d %s", response.Code, response.Body)
 	}
 	poll := httptest.NewRecorder()
 	engine.ServeHTTP(poll, httptest.NewRequest(http.MethodGet, response.Header().Get("Location"), nil))
-	if poll.Code != http.StatusAccepted || !strings.Contains(poll.Body.String(), `"unlinkPending":true`) {
+	if poll.Code != http.StatusAccepted || !strings.Contains(poll.Body.String(), `"unlinkPending":true`) ||
+		!strings.Contains(poll.Body.String(), `"unlinkReconciliationRequired":true`) {
 		t.Fatalf("the advertised receipt could not be read: %d %s", poll.Code, poll.Body)
 	}
 	reserved := httptest.NewRecorder()
@@ -103,7 +107,9 @@ func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {
 		t.Fatalf("the reserved operation accepted a new command: %d %s", reserved.Code, reserved.Body)
 	}
 	service.unlinkPending = false
-	if response := call(); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"message":"success"`) {
+	service.reconciliationRequired = false
+	if response := call(); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"message":"success"`) ||
+		!strings.Contains(response.Body.String(), `"operationId":"`+instance_repository.LegacyQRDeleteOperationID(id)+`"`) {
 		t.Fatalf("completed deletion lost its legacy response: %d %s", response.Code, response.Body)
 	}
 }

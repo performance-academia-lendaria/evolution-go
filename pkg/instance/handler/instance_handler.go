@@ -520,7 +520,7 @@ func (i *instanceHandler) Delete(ctx *gin.Context) {
 		respondQRDelete(ctx, receipt, nil)
 		return
 	}
-	ctx.JSON(http.StatusOK, gin.H{"message": "success"})
+	ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": receipt})
 }
 
 // Set proxy

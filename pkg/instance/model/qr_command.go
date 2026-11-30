@@ -27,9 +27,10 @@ type QRUnlinkCredential struct {
 
 // QRDeleteReceipt separates the relational delete from device unlink.
 type QRDeleteReceipt struct {
-	Outcome       string `json:"outcome"`
-	UnlinkPending bool   `json:"unlinkPending"`
-	OperationID   string `json:"operationId,omitempty"`
+	Outcome                      string `json:"outcome"`
+	UnlinkPending                bool   `json:"unlinkPending"`
+	UnlinkReconciliationRequired bool   `json:"unlinkReconciliationRequired,omitempty"`
+	OperationID                  string `json:"operationId,omitempty"`
 }
 
 func (QRCommand) TableName() string {

@@ -231,11 +231,21 @@ func (i *instanceRepository) ReadQRDeleteReceipt(ctx context.Context, instanceID
 		}
 		status.Outcome = receipt.Outcome
 		status.UnlinkPending = receipt.UnlinkDueAt != nil
+		status.UnlinkReconciliationRequired = status.UnlinkPending && receipt.UnlinkReconciliationRequired
 		if (status.Outcome == QRAbsent || status.Outcome == QRDeleted) && !status.UnlinkPending {
 			// Another receipt on the same host can still own the cleanup.
-			return tx.Raw(`SELECT EXISTS (SELECT 1 FROM qr_instance_commands
-				WHERE instance_id = ? AND client_name = ? AND unlink_due_at IS NOT NULL)`, instanceID, clientName).
-				Scan(&status.UnlinkPending).Error
+			var pending struct {
+				UnlinkPending                bool
+				UnlinkReconciliationRequired bool
+			}
+			if err := tx.Raw(`SELECT count(*) > 0 AS unlink_pending,
+				COALESCE(bool_or(unlink_reconciliation_required), false) AS unlink_reconciliation_required
+				FROM qr_instance_commands WHERE instance_id = ? AND client_name = ? AND unlink_due_at IS NOT NULL`, instanceID, clientName).
+				Scan(&pending).Error; err != nil {
+				return err
+			}
+			status.UnlinkPending = pending.UnlinkPending
+			status.UnlinkReconciliationRequired = pending.UnlinkReconciliationRequired
 		}
 		return nil
 	}
