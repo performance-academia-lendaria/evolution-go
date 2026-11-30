@@ -162,14 +162,52 @@ func TestQRWriteGuardPreflightChecksForeignKeyTriggers(t *testing.T) {
 }
 
 func TestQRAuthMigrationPreparesEmptyPostgres(t *testing.T) {
+	for _, fixture := range []string{"empty", "interrupted bootstrap", "version in another schema"} {
+		t.Run(fixture, func(t *testing.T) {
+			db, connection := newQRCutoverTestDB(t)
+			const versionTable = "whatsmeow_version (version integer, compat integer)"
+			switch fixture {
+			case "interrupted bootstrap":
+				if err := db.Exec("CREATE TABLE " + versionTable).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "version in another schema":
+				otherSchema := "auth_fixture_" + uuid.NewString()[:8]
+				if err := db.Exec("CREATE SCHEMA " + otherSchema).Error; err != nil {
+					t.Fatal(err)
+				}
+				defer db.Exec("DROP SCHEMA " + otherSchema + " CASCADE")
+				if err := db.Exec("CREATE TABLE " + otherSchema + "." + versionTable).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := applyQRAuthPostgresSchema(t.Context(), connection); err != nil {
+				t.Fatal(err)
+			}
+			var ready bool
+			if err := db.Raw(`SELECT to_regclass('whatsmeow_device') IS NOT NULL
+				AND to_regclass('whatsmeow_identity_keys') IS NOT NULL`).Scan(&ready).Error; err != nil || !ready {
+				t.Fatalf("blank PostgreSQL auth store was not prepared for cutover: %v", err)
+			}
+		})
+	}
+}
+
+func TestQRWriteGuardPreflightChecksEveryLabelUpdate(t *testing.T) {
 	db, connection := newQRCutoverTestDB(t)
-	if err := applyQRAuthPostgresSchema(t.Context(), connection); err != nil {
+	if err := migrate(db); err != nil {
 		t.Fatal(err)
 	}
-	var ready bool
-	if err := db.Raw(`SELECT to_regclass('whatsmeow_device') IS NOT NULL
-		AND to_regclass('whatsmeow_identity_keys') IS NOT NULL`).Scan(&ready).Error; err != nil || !ready {
-		t.Fatalf("blank PostgreSQL auth store was not prepared for cutover: %v", err)
+	if err := applyQRInstanceSchema(t.Context(), connection); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`DROP TRIGGER labels_require_instance_on_update ON labels;
+		CREATE TRIGGER labels_require_instance_on_update BEFORE UPDATE OF instance_id ON labels
+		FOR EACH ROW WHEN (NEW.instance_id IS NOT NULL) EXECUTE FUNCTION require_qr_label_parent()`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if installed, err := qrInstanceWriteGuardsInstalled(db); err != nil || installed {
+		t.Fatalf("preflight accepted a guard that misses label edits: %v", err)
 	}
 }
 

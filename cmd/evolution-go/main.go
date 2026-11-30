@@ -445,12 +445,22 @@ func applyQRAuthPostgresSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	var empty bool
-	if err := db.QueryRowContext(ctx, `SELECT to_regclass('whatsmeow_version') IS NULL
-		AND to_regclass('whatsmeow_device') IS NULL
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('whatsmeow_device') IS NULL
 		AND to_regclass('whatsmeow_identity_keys') IS NULL`).Scan(&empty); err != nil || !empty {
 		return err
 	}
-	// Enable preflight on a fresh database without starting a WhatsApp worker.
+	// The SDK searches the catalog across schemas for this table. Create it
+	// in the active schema and allow retry after an interrupted bootstrap.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS whatsmeow_version (version integer, compat integer)`); err != nil {
+		return err
+	}
+	var initialized bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT FROM whatsmeow_version WHERE version > 0)").Scan(&initialized); err != nil {
+		return err
+	}
+	if initialized {
+		return errors.New("the initialized WhatsApp SDK schema is missing its credential tables")
+	}
 	_, err := qrauth.NewDeviceStore(ctx, db, "postgres", nil)
 	return err
 }
@@ -478,7 +488,8 @@ func qrInstanceWriteGuardsInstalled(db *gorm.DB) (bool, error) {
 		       to_regclass(format('%I.qr_instance_commands', current_schema())) AS commands,
 		       to_regclass(format('%I.qr_instance_id_guard', current_schema())) AS id_guard
 	), guards AS (
-		SELECT t.tgrelid, t.tgname, t.tgtype, p.proname FROM pg_catalog.pg_trigger t
+		SELECT t.tgrelid, t.tgname, t.tgtype, p.proname,
+		       cardinality(t.tgattr::smallint[]) = 0 AS all_columns FROM pg_catalog.pg_trigger t
 		JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
 		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
 		WHERE NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')
@@ -490,7 +501,7 @@ func qrInstanceWriteGuardsInstalled(db *gorm.DB) (bool, error) {
 	AND EXISTS (SELECT FROM guards WHERE tgrelid = tables.commands AND tgname = 'qr_commands_record_retired_id'
 		AND proname = 'record_retired_qr_instance_id' AND tgtype = 21)
 	AND EXISTS (SELECT FROM guards WHERE tgrelid = tables.labels AND tgname = 'labels_require_instance_on_update'
-		AND proname = 'require_qr_label_parent' AND tgtype = 19)
+		AND proname = 'require_qr_label_parent' AND tgtype = 19 AND all_columns)
 	AND EXISTS (
 		SELECT FROM pg_catalog.pg_constraint fk
 		JOIN pg_catalog.pg_attribute source ON source.attrelid = fk.conrelid AND source.attname = 'instance_id'
