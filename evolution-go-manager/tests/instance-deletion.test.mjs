@@ -13,6 +13,7 @@ const instance = {
   token: 'instance-fixture-key',
   connected: false,
 };
+const other = { ...instance, id: 'b1ccfca5-b956-46db-806c-e9d0a680b7f2', name: 'outro-teste-manager' };
 const operationId = '10a4b179-971f-4d32-8a45-eb3ed8c3d5a1';
 const location = `/instance/qr-delete/${instance.id}/${operationId}`;
 const pending = { data: { outcome: 'unlink-pending', unlinkPending: true, operationId } };
@@ -196,7 +197,6 @@ test('still tracks an accepted deletion after closing and reopening the Manager'
 });
 
 test('retains both receipts when deleting instances from separate tabs', async (t) => {
-  const other = { ...instance, id: 'b1ccfca5-b956-46db-806c-e9d0a680b7f2', name: 'outro-teste-manager' };
   const { origin, context, page } = await openManager(t, { instances: [instance, other] });
   const second = await context.newPage();
   await Promise.all([deleteFromList(page, origin), deleteFromList(second, origin, other)]);
@@ -665,8 +665,10 @@ test('confirms pairing while the QR request is still waiting', { timeout: 20_000
 test('omits the refresh toast when the pairing modal was closed', { timeout: 20_000 }, async (t) => {
   const qrcode = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
   const { origin, page } = await openManager(t, { qrData: { qrcode } });
+  await page.clock.install();
   await openPairing(page, origin);
   await page.getByAltText('QR Code', { exact: true }).waitFor();
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 100));
   const { promise: requested, resolve: markRequested } = deferred();
   const { promise: response, resolve: sendResponse } = deferred();
   t.after(sendResponse);
@@ -683,6 +685,39 @@ test('omits the refresh toast when the pairing modal was closed', { timeout: 20_
   sendResponse();
   await (await lateResponse).finished();
   await assert.rejects(page.getByText('QR Code atualizado!', { exact: true }).waitFor({ timeout: 600 }), { name: 'TimeoutError' });
+});
+
+test('allows refreshing a second instance while the first request is finishing', { timeout: 20_000 }, async (t) => {
+  const qrcode = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const { origin, page, connectFixture } = await openManager(t, { qrData: { qrcode }, instances: [instance, other] });
+  await page.goto(`${origin}/manager/instances`);
+  const qr = page.getByAltText('QR Code', { exact: true });
+  const refresh = page.getByRole('button', { name: 'Atualizar QR Code' });
+  const openInstance = async (target) => {
+    const heading = page.getByRole('heading', { name: target.name, exact: true });
+    await page.locator('div.group').filter({ has: heading }).getByRole('button', { name: 'Conectar', exact: true }).click();
+    await page.locator('form').getByRole('button', { name: 'Conectar', exact: true }).click();
+    await qr.waitFor();
+  };
+  await openInstance(instance);
+  const { promise: requested, resolve: markRequested } = deferred();
+  const { promise: response, resolve: sendResponse } = deferred();
+  t.after(sendResponse);
+  await page.route('**/instance/qr', async (route) => {
+    markRequested();
+    await response;
+    await route.continue();
+  }, { times: 1 });
+  await refresh.click();
+  await requested;
+  connectFixture();
+  const confirmed = page.getByRole('dialog', { name: 'Conectado com Sucesso!' });
+  await confirmed.waitFor();
+  await page.keyboard.press('Escape');
+  await confirmed.waitFor({ state: 'hidden' });
+  await openInstance(other);
+  assert.ok(await refresh.isEnabled({ timeout: 1000 }));
+  sendResponse();
 });
 
 test('renders a standard QR code from the current server response', async (t) => {

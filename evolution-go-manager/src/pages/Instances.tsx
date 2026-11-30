@@ -541,12 +541,15 @@ export default function Instances() {
       />
 
       {/* QR Code Modal */}
-      <QRCodeModal
-        instance={qrcodeModal.instance}
-        open={qrcodeModal.isOpen}
-        onOpenChange={closeQrcodeModal}
-        onRefresh={handleRefreshQrcode}
-      />
+      {qrcodeModal.instance && (
+        <QRCodeModal
+          key={qrcodeModal.instance.id}
+          instance={qrcodeModal.instance}
+          open={qrcodeModal.isOpen}
+          onOpenChange={closeQrcodeModal}
+          onRefresh={handleRefreshQrcode}
+        />
+      )}
 
       {/* Connect Config Modal */}
       <ConnectConfigModal
