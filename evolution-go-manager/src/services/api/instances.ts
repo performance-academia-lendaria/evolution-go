@@ -277,11 +277,18 @@ export const logoutInstance = async (instanceToken: string): Promise<void> => {
   });
 };
 
-type DeleteReceipt = { outcome?: string; unlinkPending?: boolean; operationId?: string };
+type DeleteReceipt = {
+  outcome?: string;
+  unlinkPending?: boolean;
+  unlinkReconciliationRequired?: boolean;
+  operationId?: string;
+};
+
+export type DeletionStatus = 'completed' | 'pending' | 'reconciliation';
 
 type DeletionResult =
-  | { status: 'completed' }
-  | { status: 'pending'; operationId: string };
+  | { status: 'completed'; operationId?: string }
+  | { status: 'pending' | 'reconciliation'; operationId: string };
 
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 
@@ -298,7 +305,8 @@ export async function deleteInstance(instanceId: string, auth: LoginCredentials)
     { baseURL: auth.apiUrl, headers: { apikey: auth.apiKey } },
   );
   if (response.status === 200 && response.data?.message === 'success') {
-    return { status: 'completed' };
+    const operationId = response.data.data?.operationId;
+    return { status: 'completed', operationId: operationId && uuid.test(operationId) ? operationId : undefined };
   }
   if (response.status === 202 && response.data?.data?.unlinkPending === true) {
     const operationId = response.data.data.operationId ?? '';
@@ -311,7 +319,7 @@ export async function deleteInstance(instanceId: string, auth: LoginCredentials)
         throw new Error('O endereço do recibo da exclusão é inválido.');
       }
     }
-    return { status: 'pending', operationId };
+    return { status: response.data.data.unlinkReconciliationRequired ? 'reconciliation' : 'pending', operationId };
   }
   throw new Error('O servidor ainda não confirmou a exclusão da instância.');
 }
@@ -320,13 +328,15 @@ export async function checkInstanceDeletion(
   instanceId: string,
   operationId: string,
   auth: LoginCredentials,
-): Promise<'completed' | 'pending'> {
+): Promise<DeletionStatus> {
   const response = await apiClient.get<{ data?: DeleteReceipt }>(deleteReceiptPath(instanceId, operationId), {
     baseURL: auth.apiUrl,
     headers: { apikey: auth.apiKey },
   });
   const receipt = response.data?.data;
-  if (response.status === 202 && receipt?.unlinkPending === true) return 'pending';
+  if (response.status === 202 && receipt?.unlinkPending === true) {
+    return receipt.unlinkReconciliationRequired ? 'reconciliation' : 'pending';
+  }
   if (response.status === 200 && receipt?.unlinkPending === false &&
       (receipt.outcome === 'deleted' || receipt.outcome === 'absent')) return 'completed';
   throw new Error('O recibo ainda não confirma a desvinculação do aparelho.');

@@ -18,6 +18,10 @@ export default function PendingInstanceDeletions({ receipts, onCompleted }: {
         toast.info('O aparelho ainda está sendo desvinculado.');
         return;
       }
+      if (status === 'reconciliation') {
+        toast.warning('A desvinculação requer revisão pelo responsável pelo servidor.');
+        return;
+      }
       onCompleted(receipt.instanceId);
       toast.success(`Instância ${receipt.instanceName} removida com sucesso!`);
     } catch (error) {
@@ -36,10 +40,18 @@ export default function PendingInstanceDeletions({ receipts, onCompleted }: {
         <li key={receipt.instanceId} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-sidebar-border bg-sidebar p-3">
           <div>
             <p className="text-sm font-medium">{receipt.instanceName}</p>
-            <p className="text-sm text-muted-foreground">Desvinculação pendente</p>
+            <p className="text-sm text-muted-foreground">
+              {receipt.reconciliationRequired ? 'Desvinculação requer revisão' :
+                receipt.operationId ? 'Desvinculação pendente' : 'Aguardando confirmação da exclusão'}
+            </p>
+            {receipt.reconciliationRequired && (
+              <p className="text-sm text-muted-foreground">Peça ao responsável pelo servidor para revisar o recibo.</p>
+            )}
           </div>
           <Button variant="outline" size="sm" disabled={checking !== undefined} onClick={() => check(receipt)}>
-            {checking === receipt.instanceId ? 'Verificando...' : 'Verificar desvinculação'}
+            {checking === receipt.instanceId ? 'Verificando...' :
+              !receipt.operationId ? 'Retomar exclusão' :
+                receipt.reconciliationRequired ? 'Consultar recibo' : 'Verificar desvinculação'}
           </Button>
         </li>
       ))}

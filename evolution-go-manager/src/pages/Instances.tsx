@@ -92,13 +92,12 @@ export default function Instances() {
   }, [fetchInstances]);
 
   useEffect(() => {
-    if (!qrcodeModal.isOpen) return;
     const interval = setInterval(() => {
       fetchInstances({ background: true });
     }, 5000);
 
     return () => clearInterval(interval);
-  }, [fetchInstances, qrcodeModal.isOpen]);
+  }, [fetchInstances]);
 
   const { paginatedInstances, totalCount } = useMemo(() => {
     // First filter by search query
@@ -396,7 +395,7 @@ export default function Instances() {
         // Update the modal with fresh QR code
         const instanceWithQr: Instance = {
           ...updatedInstance,
-          qrcode: qrData,
+          qrcode: { ...qrData, pairingCode: qrcodeModal.instance.qrcode?.pairingCode },
         };
 
         setQrcodeModal({
@@ -407,7 +406,7 @@ export default function Instances() {
         // QR might be expired, just update with fetched data
         setQrcodeModal({
           isOpen: true,
-          instance: updatedInstance,
+          instance: { ...updatedInstance, qrcode: qrcodeModal.instance.qrcode },
         });
       }
     } catch (error) {
@@ -425,7 +424,7 @@ export default function Instances() {
     try {
       const status = await requestDeletion(instance);
       closeDeleteModal();
-      if (status === 'pending') {
+      if (status !== 'completed') {
         await fetchInstances();
         return;
       }

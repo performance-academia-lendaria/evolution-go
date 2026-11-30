@@ -19,6 +19,12 @@ const pending = { data: { outcome: 'unlink-pending', unlinkPending: true, operat
 const completed = { data: { outcome: 'deleted', unlinkPending: false } };
 let browser;
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 before(async () => {
   browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
 });
@@ -54,10 +60,17 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
     const selected = instances.find((item) => path === `/instance/info/${item.id}` || path === `/instance/delete/${item.id}`);
     if (selected && path.startsWith('/instance/info/') && !deleted.has(selected.id)) return json(200, { message: 'success', data: selected });
     if (path === '/instance/connect') return json(200, { message: 'success', data: {} });
-    if (path === '/instance/qr' && qrData) return json(200, { message: 'success', data: qrData });
+    if (path === '/instance/pair') return json(200, { message: 'success', data: { PairingCode: 'ABCD-1234' } });
+    if (path === '/instance/qr' && qrData) {
+      const reads = requests.filter(({ path }) => path === '/instance/qr').length;
+      return json(200, { message: 'success', data: typeof qrData === 'function' ? qrData(reads) : qrData });
+    }
     if (selected && path.startsWith('/instance/delete/') && request.method === 'DELETE') {
       deleted.add(selected.id);
       if (initialDelete === 'legacy') return json(200, { message: 'success' });
+      if (initialDelete === 'needs-review') {
+        return json(202, { data: { ...pending.data, unlinkReconciliationRequired: true } }, { Location: location });
+      }
       if (initialDelete === 'malformed') return json(202, pending, { Location: 'https://unrelated.invalid/receipt' });
       if (initialDelete === 'no-location') return json(202, pending);
       if (initialDelete === 'absolute') return json(202, pending, { Location: `${origin}${location}` });
@@ -91,13 +104,17 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
   return { origin, context, page: await context.newPage(), requests, setReceiptStatus: (status) => { receiptStatus = status; } };
 }
 
-async function deleteFromList(page, origin, target = instance) {
-  await page.goto(`${origin}/manager/instances`);
+async function prepareDelete(page, target = instance) {
   const heading = page.getByRole('heading', { name: target.name, exact: true });
   await heading.waitFor();
   await page.locator('div.group').filter({ has: heading }).getByRole('button', { name: 'Remover instância' }).click();
   await page.getByPlaceholder(target.name).fill(target.name);
-  await page.getByRole('dialog').getByRole('button', { name: 'Remover Instância', exact: true }).click();
+  return page.getByRole('dialog').getByRole('button', { name: 'Remover Instância', exact: true });
+}
+
+async function deleteFromList(page, origin, target = instance) {
+  await page.goto(`${origin}/manager/instances`);
+  await (await prepareDelete(page, target)).click();
 }
 
 for (const settings of [false, true]) {
@@ -194,14 +211,74 @@ test('accepts an origin-relative receipt address behind an API path prefix', asy
   assert.equal(requests.filter(({ path }) => path === `${apiPrefix}${location}`).length, 1);
 });
 
-test('keeps the instance list steady while the pairing dialog is closed', async (t) => {
+test('keeps the instance list steady during a background fetch', async (t) => {
   const { origin, page } = await openManager(t);
   await page.clock.install();
   await page.goto(`${origin}/manager/instances`);
-  await page.getByRole('heading', { name: instance.name }).waitFor();
-  const backgroundFetch = page.waitForRequest((request) => new URL(request.url()).pathname === '/instance/all', { timeout: 900 });
-  await assert.rejects(Promise.all([backgroundFetch, page.clock.fastForward(5100)]), { name: 'TimeoutError' });
-  assert.ok(await page.getByRole('heading', { name: instance.name }).isVisible());
+  const heading = page.getByRole('heading', { name: instance.name });
+  await heading.waitFor();
+  const { promise: release, resolve: finish } = deferred();
+  t.after(finish);
+  await page.route('**/instance/all', async (route) => {
+    await release;
+    await route.continue();
+  });
+  const request = page.waitForRequest((request) => new URL(request.url()).pathname === '/instance/all');
+  await page.clock.fastForward(5100);
+  await request;
+  assert.ok(await heading.isVisible());
+  finish();
+});
+
+test('does not restore a confirmed receipt when another tab receives a delayed 202', async (t) => {
+  const { origin, context, page, setReceiptStatus } = await openManager(t);
+  const second = await context.newPage();
+  const url = `${origin}/manager/instances`;
+  await Promise.all([page.goto(url), second.goto(url)]);
+  const [firstDelete, secondDelete] = await Promise.all([prepareDelete(page), prepareDelete(second)]);
+  const { promise: captured, resolve: capture } = deferred();
+  const { promise: release, resolve: send } = deferred();
+  t.after(send);
+  await second.route('**/instance/delete/*', async (route) => {
+    const response = await route.fetch();
+    capture();
+    await release;
+    await route.fulfill({ response });
+  });
+  await secondDelete.click();
+  await captured;
+  await firstDelete.click();
+  setReceiptStatus(200);
+  await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
+  await page.getByText(`Instância ${instance.name} removida com sucesso!`, { exact: true }).waitFor();
+  send();
+  await second.getByRole('dialog').waitFor({ state: 'hidden' });
+  await second.reload();
+  await second.getByText('Nenhuma instância encontrada', { exact: true }).waitFor();
+  assert.equal(await second.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
+});
+
+test('recovers a committed deletion after losing the response and reopening the tab', async (t) => {
+  const { origin, context, page, requests } = await openManager(t);
+  await page.route('**/instance/delete/*', async (route) => {
+    await route.fetch();
+    await route.abort('failed');
+  });
+  await deleteFromList(page, origin);
+  await page.getByText(/Erro de conexão/).waitFor();
+  await page.close();
+  const reopened = await context.newPage();
+  await reopened.goto(`${origin}/manager/instances`);
+  await reopened.getByRole('button', { name: 'Retomar exclusão' }).click();
+  await reopened.getByText('Desvinculação pendente', { exact: true }).waitFor();
+  assert.equal(requests.filter(({ method }) => method === 'DELETE').length, 2);
+});
+
+test('shows when the server requires reconciliation before unlinking', async (t) => {
+  const { origin, page } = await openManager(t, { initialDelete: 'needs-review' });
+  await deleteFromList(page, origin);
+  await page.getByText('Desvinculação requer revisão', { exact: true }).waitFor();
+  assert.equal(await page.getByText('Desvinculação pendente', { exact: true }).count(), 0);
 });
 
 test('rejects an unexpected receipt address without reporting success', async (t) => {
@@ -212,9 +289,10 @@ test('rejects an unexpected receipt address without reporting success', async (t
   assert.equal(requests.filter(({ path }) => path === location).length, 0);
 });
 
-async function openPairing(page, origin) {
+async function openPairing(page, origin, phone) {
   await page.goto(`${origin}/manager/instances`);
   await page.getByRole('button', { name: 'Conectar', exact: true }).click();
+  if (phone) await page.getByLabel('Telefone para Pairing Code (opcional)').fill(phone);
   await page.locator('form').getByRole('button', { name: 'Conectar', exact: true }).click();
 }
 
@@ -236,4 +314,16 @@ test('renders a standard QR code from the current server response', async (t) =>
   const image = page.getByRole('dialog', { name: 'Conectar WhatsApp' }).getByAltText('QR Code');
   await image.waitFor();
   assert.equal(await image.getAttribute('src'), qrcode);
+});
+
+test('keeps the phone pairing code while refreshing the QR image', async (t) => {
+  const qrcode = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const { origin, page } = await openManager(t, { qrData: (reads) => ({ qrcode: `${qrcode}#${reads}` }) });
+  await page.clock.install();
+  await openPairing(page, origin, '+15555550101');
+  const dialog = page.getByRole('dialog', { name: 'Conectar WhatsApp' });
+  await dialog.getByText('ABCD-1234', { exact: true }).waitFor();
+  await page.clock.fastForward(10_500);
+  await dialog.locator('img[alt="QR Code"][src$="#2"]').waitFor();
+  await dialog.getByText('ABCD-1234', { exact: true }).waitFor();
 });
