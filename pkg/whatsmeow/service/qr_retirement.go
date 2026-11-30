@@ -13,6 +13,19 @@ import (
 	"gorm.io/gorm"
 )
 
+const qrStateWriteTimeout = 2 * time.Second
+
+func (run *clientRun) awaitRetirement() error {
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-run.stopped:
+		return nil
+	case <-timer.C:
+		return ErrQRPairingPending
+	}
+}
+
 type qrRemovalFence struct {
 	done    chan struct{}
 	retired bool // read only after done closes
@@ -83,7 +96,7 @@ func (mycli *MyClient) updateCurrentQR(code string) error {
 		if mycli.run.ctx.Err() != nil || mycli.pendingQRPairing() != nil {
 			return nil
 		}
-		ctx, cancel := context.WithTimeout(mycli.run.ctx, 2*time.Second)
+		ctx, cancel := context.WithTimeout(mycli.run.ctx, qrStateWriteTimeout)
 		defer cancel()
 		return mycli.instanceRepository.UpdateQrcodeContext(ctx, mycli.userID, code)
 	}

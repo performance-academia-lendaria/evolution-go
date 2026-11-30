@@ -77,6 +77,7 @@ type InstanceRepository interface {
 	ResolveQRPairingReservation(ctx context.Context, id, owner, jid, attemptID string, checkCredential func(context.Context, instance_model.QRPairingCheckpoint) (bool, error)) error
 	UpdatePairing(ctx context.Context, id, jid, attemptID string, verifyReceipt func(context.Context, instance_model.QRPairingCheckpoint) error) error
 	UpdateConnected(userId string, status bool, disconnectReason string) error
+	UpdateConnectedContext(ctx context.Context, userId string, status bool, disconnectReason string) error
 	UpdateQrcode(userId string, qr string) error
 	UpdateQrcodeContext(ctx context.Context, userId string, qr string) error
 	UpdateProxy(userId string, proxy string) error
@@ -294,11 +295,15 @@ func (i *instanceRepository) UpdateConnectionSettings(ctx context.Context, insta
 }
 
 func (i *instanceRepository) UpdateConnected(userId string, status bool, disconnectReason string) error {
+	return i.UpdateConnectedContext(context.Background(), userId, status, disconnectReason)
+}
+
+func (i *instanceRepository) UpdateConnectedContext(ctx context.Context, userId string, status bool, disconnectReason string) error {
 	var reason any = disconnectReason
 	if !status && disconnectReason == "Reconnecting" {
 		reason = gorm.Expr("CASE WHEN disconnect_reason IN ? THEN disconnect_reason ELSE ? END", qrPairingRejections[:], disconnectReason)
 	}
-	return i.db.Model(&instance_model.Instance{}).Where("id = ?", userId).
+	return i.db.WithContext(ctx).Model(&instance_model.Instance{}).Where("id = ?", userId).
 		Updates(map[string]any{"connected": status, "disconnect_reason": reason}).Error
 }
 

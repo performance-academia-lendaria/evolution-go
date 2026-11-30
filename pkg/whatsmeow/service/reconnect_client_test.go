@@ -206,7 +206,7 @@ type qrTimeoutBarrierRepository struct {
 	release chan struct{}
 }
 
-func (r *qrTimeoutBarrierRepository) UpdateQrcode(string, string) error {
+func (r *qrTimeoutBarrierRepository) UpdateQrcodeContext(context.Context, string, string) error {
 	close(r.entered)
 	<-r.release
 	return nil
@@ -252,6 +252,67 @@ func TestCanceledQRTimeoutCannotStopReplacement(t *testing.T) {
 	}
 	if len(replacementKill) != 0 {
 		t.Fatal("old QR timeout sent a stop signal to the replacement")
+	}
+}
+
+type stalledQRExpiryRepository struct {
+	instance_repository.InstanceRepository
+	status  bool
+	release <-chan struct{}
+}
+
+func (r *stalledQRExpiryRepository) UpdateQrcode(id, qr string) error {
+	return r.UpdateQrcodeContext(context.Background(), id, qr)
+}
+
+func (r *stalledQRExpiryRepository) UpdateQrcodeContext(ctx context.Context, _, _ string) error {
+	if !r.status {
+		return r.wait(ctx)
+	}
+	return nil
+}
+
+func (r *stalledQRExpiryRepository) UpdateConnected(id string, connected bool, reason string) error {
+	return r.UpdateConnectedContext(context.Background(), id, connected, reason)
+}
+
+func (r *stalledQRExpiryRepository) UpdateConnectedContext(ctx context.Context, _ string, _ bool, _ string) error {
+	if r.status {
+		return r.wait(ctx)
+	}
+	return nil
+}
+
+func (r *stalledQRExpiryRepository) wait(ctx context.Context) error {
+	select {
+	case <-r.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestExpiredQRSignalsRetirementWhenDatabaseWriteStalls(t *testing.T) {
+	for _, name := range []string{"clear QR", "update status"} {
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			cfg := &config.Config{LogDirectory: t.TempDir()}
+			stop := make(chan bool, 1)
+			client := &MyClient{
+				ctx: t.Context(), userID: "test", killSignal: stop,
+				Instance:           &instance_model.Instance{Id: "test"},
+				instanceRepository: &stalledQRExpiryRepository{status: name == "update status", release: release},
+				loggerWrapper:      logger_wrapper.NewLoggerManager(cfg), config: cfg,
+				service: &archiveCaptureService{calls: make(chan archiveWebhookCall, 1)},
+			}
+			go client.teardownQR("QR expired", false)
+			select {
+			case <-stop:
+			case <-time.After(3 * time.Second):
+				t.Fatal("expiry could not retire while the database write waited")
+			}
+		})
 	}
 }
 
@@ -439,6 +500,56 @@ func TestReconnectRetiresWorkerStillInitializingStore(t *testing.T) {
 func TestStartClientWaitsForRetiringReservation(t *testing.T) {
 	t.Run("canceled", func(t *testing.T) { checkStartWaitsForRetirement(t, false) })
 	t.Run("QR timeout", func(t *testing.T) { checkStartWaitsForRetirement(t, true) })
+}
+
+func TestStartClientReturnsPendingForStalledQRRetirement(t *testing.T) {
+	checkPendingForStalledQRRetirement(t, func(w *whatsmeowService) error {
+		unlock := w.lockLifecycle("test")
+		defer unlock()
+		return w.startClient(&ClientData{Instance: &instance_model.Instance{Id: "test"}}, false)
+	})
+}
+
+func TestReconnectReturnsPendingForStalledQRRetirement(t *testing.T) {
+	checkPendingForStalledQRRetirement(t, func(w *whatsmeowService) error {
+		_, err := w.attemptReconnect("test", nil)
+		return err
+	})
+}
+
+func checkPendingForStalledQRRetirement(t *testing.T, restart func(*whatsmeowService) error) {
+	t.Helper()
+	resetWAVersionInitializationForTest()
+	t.Cleanup(resetWAVersionInitializationForTest)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	old := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{})}
+	old.qrEnding.Store(true)
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	w := &whatsmeowService{
+		config: cfg, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+			return nil, gorm.ErrRecordNotFound
+		}},
+	}
+	w.starts.Store("test", old)
+	defer func() {
+		w.starts.CompareAndDelete("test", old)
+		close(old.stopped)
+	}()
+	result := make(chan error, 1)
+	go func() { result <- restart(w) }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrQRPairingPending) {
+			t.Fatalf("restart should remain pending while the expired worker owns the slot: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("restart remained blocked waiting for the expired worker")
+	}
+	if current, _ := w.starts.Load("test"); current != old {
+		t.Fatal("restart replaced a worker that had not finished retiring")
+	}
 }
 
 func checkStartWaitsForRetirement(t *testing.T, qrTimeout bool) {

@@ -346,7 +346,9 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 
 	instance.Connected = false
 	instance.DisconnectReason = "Reconnecting"
-	err = w.instanceRepository.UpdateConnected(instanceId, false, "Reconnecting")
+	writeCtx, cancelWrite := context.WithTimeout(context.Background(), qrStateWriteTimeout)
+	err = w.instanceRepository.UpdateConnectedContext(writeCtx, instanceId, false, "Reconnecting")
+	cancelWrite()
 	if err != nil {
 		w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] Failed to update disconnect status: %v", instanceId, err)
 	}
@@ -369,8 +371,16 @@ func (w *whatsmeowService) retireClientForRestart(instanceID string) error {
 			run.pairingGate.Unlock()
 			return ErrQRPairingPending
 		}
-		run.cancel()
+		endingQR := run.qrEnding.Load()
+		if !endingQR {
+			run.cancel()
+		}
 		run.pairingGate.Unlock()
+		if endingQR {
+			if err := run.awaitRetirement(); err != nil {
+				return err
+			}
+		}
 	}
 	w.retireClient(instanceID)
 	return nil
@@ -575,9 +585,15 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 				return err
 			}
 		}
-		<-old.stopped
+		if err := old.awaitRetirement(); err != nil {
+			cancel()
+			return err
+		}
 		if cd.Instance.Qrcode != "" {
-			if err := w.instanceRepository.UpdateQrcode(cd.Instance.Id, ""); err != nil {
+			writeCtx, cancelWrite := context.WithTimeout(ctx, qrStateWriteTimeout)
+			err := w.instanceRepository.UpdateQrcodeContext(writeCtx, cd.Instance.Id, "")
+			cancelWrite()
+			if err != nil {
 				cancel()
 				return err
 			}
@@ -1029,7 +1045,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 			cd.Instance.Connected = false
 
-			err := w.instanceRepository.UpdateConnected(cd.Instance.Id, cd.Instance.Connected, cd.Instance.DisconnectReason)
+			writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(clientCtx), qrStateWriteTimeout)
+			err := w.instanceRepository.UpdateConnectedContext(writeCtx, cd.Instance.Id, false, cd.Instance.DisconnectReason)
+			cancelWrite()
 			if err != nil {
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Error updating instance: %s", cd.Instance.Id, err)
 			}
@@ -1259,13 +1277,19 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 		return
 	}
 	instanceID := mycli.userID
+	ctx := mycli.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, qrStateWriteTimeout)
+	defer cancel()
 	if forceLogout && mycli.WAClient != nil && mycli.WAClient.IsConnected() {
-		if err := mycli.WAClient.Logout(context.Background()); err != nil && !errors.Is(err, whatsmeow.ErrNotLoggedIn) {
+		if err := mycli.WAClient.Logout(writeCtx); err != nil && !errors.Is(err, whatsmeow.ErrNotLoggedIn) {
 			mycli.loggerWrapper.GetLogger(instanceID).LogWarn("[%s] Error during forced logout: %v", instanceID, err)
 		}
 	}
 
-	if err := mycli.instanceRepository.UpdateQrcode(instanceID, ""); err != nil {
+	if err := mycli.instanceRepository.UpdateQrcodeContext(writeCtx, instanceID, ""); err != nil {
 		mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Error updating instance: %s", instanceID, err)
 	}
 	if mycli.ctx != nil && mycli.ctx.Err() != nil {
@@ -1273,7 +1297,7 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	}
 
 	if reason != "" {
-		if err := mycli.instanceRepository.UpdateConnected(instanceID, false, reason); err != nil {
+		if err := mycli.instanceRepository.UpdateConnectedContext(writeCtx, instanceID, false, reason); err != nil {
 			mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Error updating instance status: %v", instanceID, err)
 		}
 	}
@@ -2918,7 +2942,10 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 	}
 
 	if instance.Qrcode != "" && !w.HasQRWorker(instanceId) {
-		if err := w.instanceRepository.UpdateQrcode(instanceId, ""); err != nil {
+		writeCtx, cancelWrite := context.WithTimeout(context.Background(), qrStateWriteTimeout)
+		err := w.instanceRepository.UpdateQrcodeContext(writeCtx, instanceId, "")
+		cancelWrite()
+		if err != nil {
 			return err
 		}
 		instance.Qrcode = ""
