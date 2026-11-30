@@ -148,6 +148,19 @@ func (p *websocketProducer) PublishLogout(ctx context.Context, instanceID string
 	return p.send(ctx, instanceID+".loggedout", payload, instanceID, true)
 }
 
+func (p *websocketProducer) LogoutWebSocketReceivers() ([]string, bool) {
+	p.clientsMux.RLock()
+	defer p.clientsMux.RUnlock()
+	if len(p.broadcast) != 0 {
+		return nil, true
+	}
+	ids := make([]string, 0, len(p.clients))
+	for id := range p.clients {
+		ids = append(ids, id)
+	}
+	return ids, false
+}
+
 func (p *websocketProducer) send(ctx context.Context, queueName string, payload []byte, instanceID string, history bool) error {
 	message := map[string]string{
 		"queue":   strings.ToLower(queueName),

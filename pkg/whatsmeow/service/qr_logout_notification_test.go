@@ -184,18 +184,14 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 			(minimum + logoutPollInterval).Milliseconds(), instanceID).Scan(&scheduled).Error; err != nil || !scheduled {
 			t.Fatalf("the pending logout did not release its lease with the expected backoff: %v", err)
 		}
-		if first {
-			if err := db.Exec(`SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM (notification_due_at - clock_timestamp()))))
-				FROM qr_history_revocations WHERE instance_id = ?`, instanceID).Error; err != nil {
-				t.Fatal(err)
-			}
-			return
+		var cooldown time.Duration
+		if !first {
+			cooldown = 30 * time.Second
 		}
-		// Advance the long delay only after verifying its actual persisted bounds.
-		due := db.Exec(`UPDATE qr_history_revocations SET notification_due_at = statement_timestamp()
-			WHERE instance_id = ? AND notification_completed_at IS NULL AND isfinite(notification_due_at)`, instanceID)
-		if due.Error != nil || due.RowsAffected != 1 {
-			t.Fatalf("could not advance the verified retry deadline: %v", due.Error)
+		if err := db.Exec(`SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+			(notification_due_at - ? * interval '1 millisecond' - clock_timestamp()))))
+			FROM qr_history_revocations WHERE instance_id = ?`, cooldown.Milliseconds(), instanceID).Error; err != nil {
+			t.Fatal(err)
 		}
 	}
 	connectedProducer := websocket_producer.NewWebsocketProducer(logger)
@@ -209,9 +205,11 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 	brokenProducer.AddClient(instance.Id, broken)
 	_ = broken.Close()
 	failDelivery(newWorker(brokenProducer), false)
-	failDelivery(emptyWorker, false)
+	if claimed, err := emptyWorker.deliverNextQRLogout(ctx, owner); err != nil || claimed {
+		t.Fatalf("an empty worker claimed a notice during the WebSocket cooldown: %v", err)
+	}
 	if claimed, err := connectedWorker.deliverNextQRLogout(ctx, owner); err != nil || !claimed {
-		t.Fatalf("the worker with a subscriber did not complete the logout: %v", err)
+		t.Fatalf("a worker with a subscriber could not complete the logout during the cooldown: %v", err)
 	}
 	var completed bool
 	if err := db.Raw(`SELECT notification_completed_at IS NOT NULL AND notification_due_at IS NULL AND notification_claim_id IS NULL

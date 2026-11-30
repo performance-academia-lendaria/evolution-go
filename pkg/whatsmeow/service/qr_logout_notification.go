@@ -131,7 +131,16 @@ func (w *whatsmeowService) drainQRLogoutWork(ctx context.Context, owner string, 
 
 func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string) (bool, error) {
 	claim, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
-	job, err := w.instanceRepository.ClaimQRLogoutNotification(claim, owner, logoutClaimLease)
+	claimNotice := w.instanceRepository.ClaimQRLogoutNotification
+	if local, ok := w.websocketProducer.(interface{ LogoutWebSocketReceivers() ([]string, bool) }); ok {
+		instanceIDs, broadcast := local.LogoutWebSocketReceivers()
+		if broadcast || len(instanceIDs) != 0 {
+			claimNotice = func(ctx context.Context, owner string, lease time.Duration) (*instance_model.QRLogoutNotification, error) {
+				return w.instanceRepository.ClaimQRLogoutWithWebSocketReceivers(ctx, owner, lease, instanceIDs, broadcast)
+			}
+		}
+	}
+	job, err := claimNotice(claim, owner, logoutClaimLease)
 	stop()
 	if err != nil || job == nil {
 		return false, err

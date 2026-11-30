@@ -8,6 +8,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -49,6 +50,8 @@ const qrLogoutProofWriteReserve = 8 * time.Second
 const qrLogoutNoticeDueAt = "COALESCE(notification_due_at, notification_pending_at)"
 const qrLogoutIntentMetadataKey = "intent_metadata_pending"
 const qrLogoutWebSocketRetryKey = "websocket_retry_started"
+const qrLogoutWebSocketDeferredKey = "websocket_retry_deferred"
+const qrLogoutWebSocketCooldown = 30 * time.Second
 const qrLogoutConfirmedDestinations = `COALESCE(NULLIF(notification_confirmed_destinations, 'null'::jsonb), '{}'::jsonb)`
 const qrLogoutProgressWithoutMarker = `CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
 	THEN notification_confirmed_destinations - ?::text ELSE ` + qrLogoutConfirmedDestinations + ` END`
@@ -230,6 +233,10 @@ func scheduleQRLogoutNotification(tx *gorm.DB, proof instance_model.QRHistoryRev
 }
 
 func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owner string, lease time.Duration) (*instance_model.QRLogoutNotification, error) {
+	return i.ClaimQRLogoutWithWebSocketReceivers(ctx, owner, lease, nil, false)
+}
+
+func (i *instanceRepository) ClaimQRLogoutWithWebSocketReceivers(ctx context.Context, owner string, lease time.Duration, instanceIDs []string, broadcast bool) (*instance_model.QRLogoutNotification, error) {
 	var job instance_model.QRLogoutNotification
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -254,9 +261,17 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 				qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey).
 				Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 				Where(`client_name = ? AND notification_completed_at IS NULL
-					AND (notification_due_at IS NOT NULL OR notification_pending_at IS NOT NULL)
-					AND `+qrLogoutNoticeDueAt+` <= statement_timestamp()`, owner).
+					AND (notification_due_at IS NOT NULL OR notification_pending_at IS NOT NULL)`, owner).
 				Order(qrLogoutNoticeDueAt + ", instance_id")
+			if broadcast || len(instanceIDs) != 0 {
+				query = query.Where(`(`+qrLogoutNoticeDueAt+` <= statement_timestamp() OR (
+					notification_claim_id IS NULL AND notification_confirmed_destinations -> ?::text = 'true'::jsonb
+					AND notification_due_at - ? * interval '1 millisecond' <= statement_timestamp()
+					AND (? OR instance_id::text = ANY(?::text[]))))`,
+					qrLogoutWebSocketDeferredKey, qrLogoutWebSocketCooldown.Milliseconds(), broadcast, pq.Array(instanceIDs))
+			} else {
+				query = query.Where(qrLogoutNoticeDueAt + ` <= statement_timestamp()`)
+			}
 			if len(skipped) != 0 {
 				query = query.Where("(instance_id, auth_store_id, auth_generation, jid, credential_fingerprint) NOT IN ?", skipped)
 			}
@@ -314,6 +329,8 @@ func (i *instanceRepository) RetryQRLogoutNotification(ctx context.Context, job 
 	return updateExistingInstance(qrLogoutClaim(i.db.WithContext(ctx), job).Updates(map[string]any{
 		"notification_claim_id": nil,
 		"notification_due_at":   gorm.Expr("statement_timestamp() + interval '1 second'"),
+		"notification_confirmed_destinations": gorm.Expr(`CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
+			THEN notification_confirmed_destinations - ?::text ELSE notification_confirmed_destinations END`, qrLogoutWebSocketDeferredKey),
 	}))
 }
 
@@ -322,8 +339,11 @@ func (i *instanceRepository) RetryQRLogoutWebSocket(ctx context.Context, job *in
 		"notification_claim_id": nil,
 		"notification_due_at": gorm.Expr(`statement_timestamp() + ? * interval '1 millisecond'
 			+ CASE WHEN notification_confirmed_destinations -> ?::text = 'true'::jsonb
-				THEN interval '30 seconds' ELSE interval '0 seconds' END`, delay.Milliseconds(), qrLogoutWebSocketRetryKey),
-		"notification_confirmed_destinations": gorm.Expr(qrLogoutConfirmedDestinations+` || jsonb_build_object(?::text, true)`, qrLogoutWebSocketRetryKey),
+				THEN ? * interval '1 millisecond' ELSE interval '0 seconds' END`,
+			delay.Milliseconds(), qrLogoutWebSocketRetryKey, qrLogoutWebSocketCooldown.Milliseconds()),
+		"notification_confirmed_destinations": gorm.Expr(qrLogoutConfirmedDestinations+` || jsonb_build_object(?::text, true,
+			?::text, COALESCE(notification_confirmed_destinations -> ?::text = 'true'::jsonb, false))`,
+			qrLogoutWebSocketRetryKey, qrLogoutWebSocketDeferredKey, qrLogoutWebSocketRetryKey),
 	}))
 }
 
