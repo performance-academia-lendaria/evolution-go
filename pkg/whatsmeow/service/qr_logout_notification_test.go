@@ -28,6 +28,28 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestLegacyLogoutWebSocketKeepsEmptyRoutePending(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	logger := logger_wrapper.NewLoggerManager(cfg)
+	producer := websocket_producer.NewWebsocketProducer(logger)
+	producer.MarkServing()
+	id := uuid.New()
+	instance := &instance_model.Instance{Id: id.String(), Events: "CONNECTION", WebSocketEnable: "enabled"}
+	completed := false
+	worker := &whatsmeowService{config: cfg, websocketProducer: producer, loggerWrapper: logger,
+		instanceRepository: logoutRetryRepository{instance: instance, complete: func() { completed = true }}}
+	job := &instance_model.QRLogoutNotification{
+		QRHistoryRevocation: instance_model.QRHistoryRevocation{InstanceID: id}, NotificationConfirmedDestinations: "{}",
+	}
+	if err := worker.deliverQRLogout(t.Context(), job); err == nil || completed {
+		t.Fatalf("an older outbox record was completed without a WebSocket recipient: %v", err)
+	}
+	job.WebSocketRecipientTracking = true
+	if err := worker.deliverQRLogout(t.Context(), job); err != nil || !completed {
+		t.Fatalf("a tracked outbox record with an initially empty route stayed pending: %v", err)
+	}
+}
+
 func checkLogoutWebSocketRetrySurvivesFailedWriteAndRestart(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	ctx := t.Context()
@@ -92,6 +114,11 @@ func checkLogoutWebSocketRetrySurvivesFailedWriteAndRestart(t *testing.T, db *go
 	}
 	if claimed, err := worker.deliverNextQRLogout(ctx, owner); err == nil || !claimed {
 		t.Fatalf("the closed WebSocket completed the logout: %v", err)
+	}
+	var recorded bool
+	if err := db.Raw(`SELECT EXISTS (SELECT 1 FROM jsonb_object_keys(notification_confirmed_destinations) AS key
+		WHERE key LIKE 'websocket-recipient:%') FROM qr_history_revocations WHERE instance_id = ?`, instanceID).Scan(&recorded).Error; err != nil || !recorded {
+		t.Fatalf("the failed dispatch did not leave a durable recipient checkpoint: %v", err)
 	}
 	restarted := websocket_producer.NewWebsocketProducer(logger)
 	restarted.MarkServing()

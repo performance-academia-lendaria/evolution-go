@@ -242,8 +242,9 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				}
 				return checkPayload(metadata)
 			}
-			return destination.send(send, attempt.body, eventID, confirmed[destination.recipientKey], func(requestWrite bool, dispatch func() error) error {
-				if requestWrite && destination.recipientKey != "" && !confirmed[destination.recipientKey] {
+			requireRecipient := !job.WebSocketRecipientTracking || confirmed[destination.recipientKey]
+			return destination.send(send, attempt.body, eventID, requireRecipient, func(requestWrite bool, dispatch func() error) error {
+				if requestWrite && destination.recipientKey != "" && !requireRecipient {
 					// Commit this before any frame write. If the socket disappears or
 					// the process restarts, an empty route still owes a delivery.
 					confirmed[destination.recipientKey] = true

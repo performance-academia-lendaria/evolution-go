@@ -197,21 +197,22 @@ var errNoWebSocketRecipients = errors.New("no connected WebSocket recipients")
 
 // PublishFencedLogout lets the relay checkpoint a recipient before dispatch.
 func (p *websocketProducer) PublishFencedLogout(ctx context.Context, instanceID string, payload []byte, requireRecipient bool, authorize func(bool, func() error) error) error {
-	route := p.snapshot(instanceID)
-	if route.empty() && requireRecipient {
+	hasRecipient := !p.snapshot(instanceID).empty()
+	if !hasRecipient && requireRecipient {
 		return errNoWebSocketRecipients
 	}
 	accepted := false
-	err := authorize(!route.empty(), func() error {
-		if route.empty() {
-			// Recheck after acquiring the fence. Any new recipient needs its own checkpoint.
-			current := p.snapshot(instanceID)
+	err := authorize(hasRecipient, func() error {
+		// An instance may have replaced its connection during authorization.
+		current := p.snapshot(instanceID)
+		if !hasRecipient {
+			// Any new recipient needs a checkpoint before dispatch.
 			if !current.empty() || !current.canCompleteEmpty {
 				return errNoWebSocketRecipients
 			}
 			return ctx.Err()
 		}
-		err := p.send(ctx, instanceID+".loggedout", payload, instanceID, route, true)
+		err := p.send(ctx, instanceID+".loggedout", payload, instanceID, current, true)
 		accepted = err == nil
 		return err
 	})

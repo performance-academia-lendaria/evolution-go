@@ -108,6 +108,31 @@ func TestLogoutWebSocketAcknowledgesOnlyAnEmptyServingRoute(t *testing.T) {
 	}
 }
 
+func TestLogoutWebSocketRefreshesRecipientAfterFence(t *testing.T) {
+	previous, _ := connectHistoryWebSocket(t)
+	next, receiver := connectHistoryWebSocket(t)
+	p := NewWebsocketProducer(logger_wrapper.NewLoggerManager(&config.Config{LogDirectory: t.TempDir()}))
+	p.AddClient("instance", previous)
+	ctx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	if err := p.PublishFencedLogout(ctx, "instance", []byte("logout"), false, func(writes bool, dispatch func() error) error {
+		if !writes {
+			t.Fatal("the original socket did not require a checkpoint")
+		}
+		p.AddClient("instance", next)
+		return dispatch()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var message map[string]string
+	if err := receiver.ReadJSON(&message); err != nil || message["queue"] != "instance.loggedout" {
+		t.Fatalf("the replacement WebSocket did not receive the logout: %v", err)
+	}
+}
+
 func TestOrdinaryWebSocketDeliveryContinuesAfterInstanceFailure(t *testing.T) {
 	broken, _ := connectHistoryWebSocket(t)
 	out, receiver := connectHistoryWebSocket(t)

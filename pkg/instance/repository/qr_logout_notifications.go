@@ -48,9 +48,11 @@ const qrLogoutIntentWriteStatementLimit = 2 * time.Second
 const qrLogoutProofWriteReserve = 8 * time.Second
 const qrLogoutNoticeDueAt = "COALESCE(notification_due_at, notification_pending_at)"
 const qrLogoutIntentMetadataKey = "intent_metadata_pending"
+const qrLogoutWebSocketTrackingKey = "websocket_recipient_tracking"
 const qrLogoutConfirmedDestinations = `COALESCE(NULLIF(notification_confirmed_destinations, 'null'::jsonb), '{}'::jsonb)`
 const qrLogoutProgressWithoutMarker = `CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
 	THEN notification_confirmed_destinations - ?::text ELSE ` + qrLogoutConfirmedDestinations + ` END`
+const qrLogoutWebSocketTracking = `COALESCE((notification_confirmed_destinations -> ?::text) = 'true'::jsonb, false)`
 const qrLogoutIntentMetadataPending = `COALESCE((notification_confirmed_destinations -> ?::text) = 'true'::jsonb, notification_pending_at IS NOT NULL)`
 const qrLogoutResolvedOnConnect = `CASE WHEN ` + qrLogoutIntentMetadataPending + `
 	THEN COALESCE(?, on_connect) ELSE COALESCE(on_connect, ?) END`
@@ -247,10 +249,13 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 		for range 8 {
 			query := tx.Table("qr_history_revocations").Select(`instance_id, auth_store_id, auth_generation, jid,
 				credential_fingerprint, client_name, on_connect,
-				`+qrLogoutProgressWithoutMarker+` AS notification_confirmed_destinations,
+				CASE WHEN jsonb_typeof(notification_confirmed_destinations) = 'object'
+					THEN notification_confirmed_destinations - ?::text - ?::text
+					ELSE `+qrLogoutConfirmedDestinations+` END AS notification_confirmed_destinations,
 				`+qrLogoutIntentMetadataPending+` AS intent_metadata_pending,
+				`+qrLogoutWebSocketTracking+` AS web_socket_recipient_tracking,
 				CASE WHEN notification_webhook_payload_finalized THEN notification_webhook_payload ELSE '' END AS webhook_payload`,
-				qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey).
+				qrLogoutIntentMetadataKey, qrLogoutWebSocketTrackingKey, qrLogoutIntentMetadataKey, qrLogoutWebSocketTrackingKey).
 				Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 				Where(`client_name = ? AND notification_completed_at IS NULL
 					AND (notification_due_at IS NOT NULL OR notification_pending_at IS NOT NULL)
@@ -389,9 +394,11 @@ func (i *instanceRepository) withQRLogoutNotification(ctx context.Context, job *
 
 func (i *instanceRepository) SaveQRLogoutProgress(ctx context.Context, job *instance_model.QRLogoutNotification, confirmed string) error {
 	return updateExistingInstance(qrLogoutClaim(i.db.WithContext(ctx), job).
-		Update("notification_confirmed_destinations", gorm.Expr(`(?::jsonb - ?::text) || CASE
+		Update("notification_confirmed_destinations", gorm.Expr(`(?::jsonb - ?::text - ?::text) || CASE
 			WHEN jsonb_exists(notification_confirmed_destinations, ?) THEN jsonb_build_object(?::text, true)
-			ELSE '{}'::jsonb END`, confirmed, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey)))
+			ELSE '{}'::jsonb END || CASE WHEN `+qrLogoutWebSocketTracking+` THEN jsonb_build_object(?::text, true)
+			ELSE '{}'::jsonb END`, confirmed, qrLogoutIntentMetadataKey, qrLogoutWebSocketTrackingKey,
+			qrLogoutIntentMetadataKey, qrLogoutIntentMetadataKey, qrLogoutWebSocketTrackingKey, qrLogoutWebSocketTrackingKey)))
 }
 
 func (i *instanceRepository) PinQRLogoutWebhookPayload(ctx context.Context, job *instance_model.QRLogoutNotification, payload string, validate func(*instance_model.Instance, *bool) error) (string, bool, error) {
