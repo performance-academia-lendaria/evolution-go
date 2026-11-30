@@ -59,6 +59,11 @@ type qrLogoutPayload struct {
 
 func (qrLogoutPayloadChanged) Error() string { return "QR logout payload changed before delivery" }
 
+type qrLogoutWebSocketFailure struct{ cause error }
+
+func (e *qrLogoutWebSocketFailure) Error() string { return e.cause.Error() }
+func (e *qrLogoutWebSocketFailure) Unwrap() error { return e.cause }
+
 // RecoverQRLogoutNotifications only uses the instance ledger and event
 // producers. It can deliver committed notices before opening the device store.
 func RecoverQRLogoutNotifications(ctx context.Context, stopClaims <-chan struct{}, cfg *config.Config, instances instance_repository.InstanceRepository,
@@ -133,7 +138,8 @@ func (w *whatsmeowService) deliverNextQRLogout(ctx context.Context, owner string
 	work, cancel := context.WithTimeout(ctx, logoutWorkTimeout)
 	defer cancel()
 	err = w.deliverQRLogout(work, job)
-	if errors.Is(err, instance_repository.ErrQRLogoutMetadataBusy) {
+	_, onlyWebSocketFailed := err.(*qrLogoutWebSocketFailure)
+	if onlyWebSocketFailed || errors.Is(err, instance_repository.ErrQRLogoutMetadataBusy) {
 		retry, stop := context.WithTimeout(ctx, historyDatabaseTimeout)
 		defer stop()
 		return true, w.instanceRepository.RetryQRLogoutNotification(retry, job)
@@ -198,6 +204,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		return nil
 	}
 	var deliveryErr error
+	var websocketErr *qrLogoutWebSocketFailure
 	var progressErr error
 	saveProgress := func() error {
 		progress, err := json.Marshal(confirmed)
@@ -344,7 +351,12 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 			return err
 		}
 		if err != nil {
-			deliveryErr = errors.Join(deliveryErr, err)
+			var failedWrite *qrLogoutWebSocketFailure
+			if errors.As(err, &failedWrite) {
+				websocketErr = failedWrite
+			} else {
+				deliveryErr = errors.Join(deliveryErr, err)
+			}
 			continue
 		}
 
@@ -360,7 +372,15 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		progressErr = saveProgress()
 	}
 	if err := errors.Join(deliveryErr, progressErr); err != nil {
+		if websocketErr != nil {
+			return errors.Join(err, websocketErr)
+		}
 		return err
+	}
+	if websocketErr != nil {
+		// The short retry applies only when the other routes and their
+		// progress writes succeeded. Their own failures keep the usual lease.
+		return websocketErr
 	}
 	check, cancel := context.WithTimeout(ctx, historyDatabaseTimeout)
 	defer cancel()
@@ -394,6 +414,9 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 			err := authorize(true, func() error {
 				err := target.PublishLogout(ctx, address, payload, eventID)
 				accepted = err == nil
+				if err != nil && kind == "websocket" {
+					return &qrLogoutWebSocketFailure{cause: err}
+				}
 				return err
 			})
 			if accepted {

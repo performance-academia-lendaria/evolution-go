@@ -37,7 +37,7 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 	logger := logger_wrapper.NewLoggerManager(cfg)
 	instance := &instance_model.Instance{
 		Id: instanceID.String(), Name: instanceID.String(), Token: instanceID.String(), ClientName: owner,
-		Jid: "15555550101:42@s.whatsapp.net", Connected: true, Events: "CONNECTION", WebSocketEnable: "enabled",
+		Jid: "15555550101:42@s.whatsapp.net", Connected: true, Events: "CONNECTION", WebSocketEnable: "enabled", NatsEnable: "enabled",
 	}
 	if err := db.Create(instance).Error; err != nil {
 		t.Fatal(err)
@@ -81,17 +81,27 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 		t.Cleanup(func() { _ = client.Close(); _ = peer.Close() })
 		return peer, client
 	}
+	brokerWrites := 0
+	broker := logoutFixtureBroker{publish: func(context.Context, string, string) error {
+		brokerWrites++
+		return nil
+	}}
 	newWorker := func(producer producer_interfaces.Producer) *whatsmeowService {
 		return &whatsmeowService{config: cfg, instanceRepository: instance_repository.NewInstanceRepository(db),
-			websocketProducer: producer, loggerWrapper: logger}
+			websocketProducer: producer, natsProducer: broker, loggerWrapper: logger}
 	}
-	expireClaim := func() {
+	waitForRetry := func() {
 		t.Helper()
-		lease := db.Exec(`UPDATE qr_history_revocations SET notification_due_at = statement_timestamp()
-			WHERE instance_id = ? AND notification_completed_at IS NULL AND notification_claim_id IS NOT NULL
-			AND isfinite(notification_due_at) AND notification_due_at > statement_timestamp()`, instanceID)
-		if lease.Error != nil || lease.RowsAffected != 1 {
-			t.Fatalf("the pending logout lost its retry lease: %v", lease.Error)
+		var scheduled bool
+		if err := db.Raw(`SELECT notification_claim_id IS NULL AND notification_completed_at IS NULL
+			AND notification_due_at > statement_timestamp()
+			AND notification_due_at <= statement_timestamp() + interval '1 second'
+			FROM qr_history_revocations WHERE instance_id = ?`, instanceID).Scan(&scheduled).Error; err != nil || !scheduled {
+			t.Fatalf("the pending logout did not release its lease with a short retry delay: %v", err)
+		}
+		if err := db.Exec(`SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM (notification_due_at - clock_timestamp()))))
+			FROM qr_history_revocations WHERE instance_id = ?`, instanceID).Error; err != nil {
+			t.Fatal(err)
 		}
 	}
 	connectedProducer := websocket_producer.NewWebsocketProducer(logger)
@@ -99,22 +109,22 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 	connectedProducer.AddClient(instance.Id, peer)
 	connectedWorker := newWorker(connectedProducer)
 	emptyWorker := newWorker(websocket_producer.NewWebsocketProducer(logger))
-	if claimed, err := emptyWorker.deliverNextQRLogout(ctx, owner); err == nil || !claimed {
-		t.Fatalf("a worker without a subscriber completed a logout for another worker: %v", err)
+	if claimed, err := emptyWorker.deliverNextQRLogout(ctx, owner); !claimed {
+		t.Fatalf("a worker without a subscriber could not claim the notice: %v", err)
 	}
-	expireClaim()
+	waitForRetry()
 	brokenProducer := websocket_producer.NewWebsocketProducer(logger)
 	broken, _ := connect()
 	brokenProducer.AddClient(instance.Id, broken)
 	_ = broken.Close()
-	if claimed, err := newWorker(brokenProducer).deliverNextQRLogout(ctx, owner); err == nil || !claimed {
-		t.Fatalf("the closed WebSocket completed the logout: %v", err)
+	if claimed, err := newWorker(brokenProducer).deliverNextQRLogout(ctx, owner); !claimed {
+		t.Fatalf("a worker with a closed WebSocket could not claim the notice: %v", err)
 	}
-	expireClaim()
-	if claimed, err := emptyWorker.deliverNextQRLogout(ctx, owner); err == nil || !claimed {
-		t.Fatalf("a worker without a subscriber completed a previous failed delivery: %v", err)
+	waitForRetry()
+	if claimed, err := emptyWorker.deliverNextQRLogout(ctx, owner); !claimed {
+		t.Fatalf("a worker without a subscriber could not claim the failed delivery: %v", err)
 	}
-	expireClaim()
+	waitForRetry()
 	if claimed, err := connectedWorker.deliverNextQRLogout(ctx, owner); err != nil || !claimed {
 		t.Fatalf("the worker with a subscriber did not complete the logout: %v", err)
 	}
@@ -129,6 +139,9 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 	var message map[string]string
 	if err := client.ReadJSON(&message); err != nil || message["queue"] != instance.Id+".loggedout" {
 		t.Fatalf("the reconnected WebSocket did not receive the logout: %v", err)
+	}
+	if brokerWrites != 1 {
+		t.Fatalf("WebSocket retries changed the confirmed broker delivery count: %d", brokerWrites)
 	}
 }
 
