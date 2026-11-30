@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -119,46 +118,6 @@ func newQRCutoverTestDB(t *testing.T) (*gorm.DB, *sql.DB) {
 		t.Fatal(err)
 	}
 	return db, connection
-}
-
-func TestQRStartupRelayLeavesWebSocketPending(t *testing.T) {
-	producers := newEventProducers(&config.Config{LogDirectory: t.TempDir()}, nil, true)
-	if producers.websocket != nil || producers.serveWebsocket != nil {
-		t.Fatal("startup recovery could confirm a WebSocket route before serving it")
-	}
-	if producers.webhook == nil || producers.rabbitmq == nil || producers.nats == nil {
-		t.Fatal("startup recovery lost a routable producer")
-	}
-}
-
-func TestHTTPBindsBeforeStartingQRWorkers(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if errors.Is(err, os.ErrPermission) {
-		t.Skip("loopback unavailable")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	server := &http.Server{Addr: listener.Addr().String()}
-	started := false
-	if err := serveHTTP(server, func() { started = true }); err == nil || started {
-		t.Error("QR workers started while the HTTP port was unavailable")
-	}
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := serveHTTP(server, func() {
-		conn, err := net.DialTimeout("tcp", server.Addr, time.Second)
-		if err != nil {
-			t.Errorf("QR workers started before HTTP was listening: %v", err)
-		} else {
-			_ = conn.Close()
-		}
-		_ = server.Close()
-	}); !errors.Is(err, http.ErrServerClosed) {
-		t.Fatalf("unexpected HTTP shutdown: %v", err)
-	}
 }
 
 func TestQROfflineMigrationPreparesLegacyCutover(t *testing.T) {

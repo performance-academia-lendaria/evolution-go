@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -157,6 +156,7 @@ func newEventProducers(config *config.Config, conn *amqp.Connection, recovering 
 	}
 
 	webhookProducer := webhook_producer.NewWebhookProducer(config.WebhookUrl, loggerWrapper)
+	websocketProducer := websocket_producer.NewWebsocketProducer(loggerWrapper)
 
 	// Cria filas globais se o RabbitMQ global estiver habilitado
 	if config.AmqpGlobalEnabled && conn != nil {
@@ -168,22 +168,15 @@ func newEventProducers(config *config.Config, conn *amqp.Connection, recovering 
 		}
 	}
 
-	producers := eventProducers{
-		rabbitmq: rabbitmqProducer, webhook: webhookProducer, nats: natsProducer, logger: loggerWrapper,
-	}
-	// Startup recovery serves no WebSocket endpoint. A missing producer
-	// keeps this destination pending while the relay delivers other routes.
-	if !recovering {
-		websocketProducer := websocket_producer.NewWebsocketProducer(loggerWrapper)
-		producers.websocket = websocketProducer
-		producers.serveWebsocket = func(w http.ResponseWriter, r *http.Request, instanceID string) {
+	return eventProducers{
+		rabbitmq: rabbitmqProducer, webhook: webhookProducer, websocket: websocketProducer, nats: natsProducer,
+		logger: loggerWrapper, serveWebsocket: func(w http.ResponseWriter, r *http.Request, instanceID string) {
 			websocket_producer.ServeWs(w, r, instanceID, websocketProducer)
-		}
+		},
 	}
-	return producers
 }
 
-func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, producers eventProducers, exPath string, runtimeCtx *core.RuntimeContext) (*gin.Engine, func()) {
+func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, producers eventProducers, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {
 	killChannel := new(runtime_registry.Map[chan bool])
 	clientPointer := new(runtime_registry.Map[*whatsmeow.Client])
 	loggerWrapper := producers.logger
@@ -274,6 +267,13 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 		server_handler.NewServerHandler(),
 	).AssignRoutes(r)
 
+	go whatsmeowService.ResumeQRUnlinks(ctx, config.ClientName)
+	go whatsmeowService.ResumeQRPairingRollbacks(ctx)
+	go whatsmeowService.ResumeQRHistoryRevocations(ctx)
+	if config.ConnectOnStartup {
+		go whatsmeowService.ConnectOnStartup(config.ClientName)
+	}
+
 	r.GET("/ws", func(c *gin.Context) {
 		token := c.Query("token")
 		instanceId := c.Query("instanceId")
@@ -287,24 +287,7 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 		producers.serveWebsocket(c.Writer, c.Request, instanceId)
 	})
 
-	startWorkers := func() {
-		go whatsmeowService.ResumeQRUnlinks(ctx, config.ClientName)
-		go whatsmeowService.ResumeQRPairingRollbacks(ctx)
-		go whatsmeowService.ResumeQRHistoryRevocations(ctx)
-		if config.ConnectOnStartup {
-			go whatsmeowService.ConnectOnStartup(config.ClientName)
-		}
-	}
-	return r, startWorkers
-}
-
-func serveHTTP(server *http.Server, startWorkers func()) error {
-	listener, err := net.Listen("tcp", server.Addr)
-	if err != nil {
-		return err
-	}
-	startWorkers()
-	return server.Serve(listener)
+	return r
 }
 
 func migrate(db *gorm.DB) error {
@@ -933,7 +916,7 @@ func main() {
 	producers := newEventProducers(cfg, conn, false)
 	processCtx, stopProcess := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopProcess()
-	r, startWorkers := setupRouter(processCtx, db, authDB, sqliteDB, cfg, producers, exPath, runtimeCtx)
+	r := setupRouter(processCtx, db, authDB, sqliteDB, cfg, producers, exPath, runtimeCtx)
 
 	core.StartHeartbeat(processCtx, runtimeCtx, startTime)
 
@@ -944,7 +927,7 @@ func main() {
 
 	go func() {
 		logger.LogInfo("Iniciando servidor na porta %s", os.Getenv("SERVER_PORT"))
-		if err := serveHTTP(srv, startWorkers); err != nil && err != http.ErrServerClosed {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}
 	}()
