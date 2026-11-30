@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -182,7 +183,7 @@ func newEventProducers(config *config.Config, conn *amqp.Connection, recovering 
 	return producers
 }
 
-func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, producers eventProducers, exPath string, runtimeCtx *core.RuntimeContext) *gin.Engine {
+func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.Config, producers eventProducers, exPath string, runtimeCtx *core.RuntimeContext) (*gin.Engine, func()) {
 	killChannel := new(runtime_registry.Map[chan bool])
 	clientPointer := new(runtime_registry.Map[*whatsmeow.Client])
 	loggerWrapper := producers.logger
@@ -273,13 +274,6 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 		server_handler.NewServerHandler(),
 	).AssignRoutes(r)
 
-	go whatsmeowService.ResumeQRUnlinks(ctx, config.ClientName)
-	go whatsmeowService.ResumeQRPairingRollbacks(ctx)
-	go whatsmeowService.ResumeQRHistoryRevocations(ctx)
-	if config.ConnectOnStartup {
-		go whatsmeowService.ConnectOnStartup(config.ClientName)
-	}
-
 	r.GET("/ws", func(c *gin.Context) {
 		token := c.Query("token")
 		instanceId := c.Query("instanceId")
@@ -293,7 +287,24 @@ func setupRouter(ctx context.Context, db *gorm.DB, authDB *sql.DB, sqliteDB *sql
 		producers.serveWebsocket(c.Writer, c.Request, instanceId)
 	})
 
-	return r
+	startWorkers := func() {
+		go whatsmeowService.ResumeQRUnlinks(ctx, config.ClientName)
+		go whatsmeowService.ResumeQRPairingRollbacks(ctx)
+		go whatsmeowService.ResumeQRHistoryRevocations(ctx)
+		if config.ConnectOnStartup {
+			go whatsmeowService.ConnectOnStartup(config.ClientName)
+		}
+	}
+	return r, startWorkers
+}
+
+func serveHTTP(server *http.Server, startWorkers func()) error {
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	startWorkers()
+	return server.Serve(listener)
 }
 
 func migrate(db *gorm.DB) error {
@@ -922,7 +933,7 @@ func main() {
 	producers := newEventProducers(cfg, conn, false)
 	processCtx, stopProcess := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopProcess()
-	r := setupRouter(processCtx, db, authDB, sqliteDB, cfg, producers, exPath, runtimeCtx)
+	r, startWorkers := setupRouter(processCtx, db, authDB, sqliteDB, cfg, producers, exPath, runtimeCtx)
 
 	core.StartHeartbeat(processCtx, runtimeCtx, startTime)
 
@@ -933,7 +944,7 @@ func main() {
 
 	go func() {
 		logger.LogInfo("Iniciando servidor na porta %s", os.Getenv("SERVER_PORT"))
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := serveHTTP(srv, startWorkers); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}
 	}()
