@@ -239,6 +239,7 @@ export const getQrCode = async (
       passkeyStage?: string;
       passkeyOpenUrl?: string;
       passkeyCode?: string;
+      passkeyExpiresInMs?: number;
     };
   }>('/instance/qr', {
     headers: {
@@ -247,13 +248,15 @@ export const getQrCode = async (
   });
 
   const data = response.data.data;
+  const remaining = data.passkeyExpiresInMs;
+  const passkeyDuration = typeof remaining === 'number' && Number.isFinite(remaining) ? Math.max(0, remaining) : 30_000;
   return {
     base64: data.qrcode ?? data.Qrcode,
     code: data.code ?? data.Code,
     passkeyStage: data.passkeyStage,
     passkeyOpenUrl: data.passkeyOpenUrl,
     passkeyCode: data.passkeyCode,
-    passkeyObservedAt: data.passkeyStage ? Date.now() : undefined,
+    passkeyExpiresAt: data.passkeyStage ? Date.now() + passkeyDuration : undefined,
   };
 };
 

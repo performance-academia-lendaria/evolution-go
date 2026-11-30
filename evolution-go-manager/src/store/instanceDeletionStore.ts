@@ -10,6 +10,7 @@ export interface PendingDeletion {
   instanceName: string;
   startedAt: number;
   submissionId: string;
+  ambiguous?: boolean;
   operationId?: string;
   reconciliationRequired?: boolean;
 }
@@ -39,6 +40,7 @@ function newSubmission() {
   return {
     startedAt: Date.now(),
     submissionId: crypto.getRandomValues(new Uint32Array(4)).join('-'),
+    ambiguous: false,
   };
 }
 
@@ -66,6 +68,7 @@ function readReceipt(key: string): PendingDeletion | undefined {
       instanceName: entry.instanceName,
       startedAt: entry.startedAt,
       submissionId: entry.submissionId,
+      ambiguous: entry.ambiguous === true,
       operationId: typeof entry.operationId === 'string' ? entry.operationId : undefined,
       reconciliationRequired: entry.reconciliationRequired === true,
     };
@@ -159,8 +162,16 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
     } catch (error) {
       const responseError = error as { status?: number; response?: { status?: number } } | null;
       const status = responseError?.status ?? responseError?.response?.status;
-      if (typeof status === 'number' && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status)) {
-        forget((item) => receiptKey(item) === receiptKey(attempt) && !item.operationId);
+      const definitive = typeof status === 'number' && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status);
+      if (definitive) {
+        if (!attempt.ambiguous) forget((item) => receiptKey(item) === receiptKey(attempt) && !item.operationId && !item.ambiguous);
+      } else {
+        // Resume an uncertain submission in the same storage slot, even when the browser is full.
+        const current = currentReceipt(attempt.apiUrl, attempt.instanceId);
+        const stored = readReceipt(receiptKey(attempt));
+        if (current && !current.operationId && stored && !stored.operationId) {
+          remember({ ...attempt, ambiguous: true });
+        }
       }
       throw error;
     }
@@ -187,6 +198,7 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
       if (existing?.operationId) {
         return existing.reconciliationRequired ? 'reconciliation' : 'pending';
       }
+      if (existing?.ambiguous) return submit(existing, auth);
       remember(fresh, true);
       return submit(fresh, auth);
     },
@@ -195,6 +207,7 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
       if (selected.apiUrl !== auth.apiUrl) throw new Error('O recibo pertence a outro servidor.');
       const receipt = currentReceipt(auth.apiUrl, selected.instanceId) ?? selected;
       if (!receipt.operationId) {
+        if (receipt.ambiguous) return submit(receipt, auth);
         const retry = { ...receipt, ...newSubmission() };
         remember(retry, true);
         return submit(retry, auth);

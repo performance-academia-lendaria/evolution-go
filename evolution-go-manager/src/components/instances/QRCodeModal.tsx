@@ -187,6 +187,7 @@ export default function QRCodeModal({
   }
 
   // Show QR Code
+  const passkeyRefreshFailed = instance.qrcode?.passkeyRefreshFailed;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
@@ -196,7 +197,8 @@ export default function QRCodeModal({
             Conectar WhatsApp
           </DialogTitle>
           <DialogDescription className="text-sidebar-foreground/70">
-            Escaneie o QR Code abaixo com seu WhatsApp para conectar a instância{' '}
+            {passkeyRefreshFailed ? 'Atualize para continuar a conexão da instância ' :
+              'Escaneie o QR Code abaixo com seu WhatsApp para conectar a instância '}
             <strong>{instance.instanceName}</strong>
           </DialogDescription>
         </DialogHeader>
@@ -217,7 +219,7 @@ export default function QRCodeModal({
                 <div className="text-center">
                   <QrCode className="mx-auto h-12 w-12 text-sidebar-foreground/40" />
                   <p className="mt-2 text-sm text-sidebar-foreground/60">
-                    Aguardando QR Code...
+                    {passkeyRefreshFailed ? 'Não foi possível atualizar a chave de acesso.' : 'Aguardando QR Code...'}
                   </p>
                 </div>
               </div>

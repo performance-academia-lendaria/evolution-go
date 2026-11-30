@@ -280,6 +280,32 @@ test('recovers a committed deletion after losing the response and reopening the 
   assert.equal(requests.filter(({ method }) => method === 'DELETE').length, 2);
 });
 
+test('reuses the durable recovery entry after multiple lost replies', async (t) => {
+  const { origin, page, requests } = await openManager(t);
+  await page.addInitScript(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith('evolution-instance-deletion:') && this.getItem(key) === null &&
+          Object.keys(this).some((item) => item.startsWith('evolution-instance-deletion:'))) {
+        throw new DOMException('Storage quota exceeded', 'QuotaExceededError');
+      }
+      return setItem.call(this, key, value);
+    };
+  });
+  const loseResponse = async (route) => { await route.fetch(); await route.abort('failed'); };
+  await page.route('**/instance/delete/*', loseResponse);
+  await deleteFromList(page, origin);
+  await page.getByText(/Erro de conexão/).waitFor();
+  await page.reload();
+  const retry = page.getByRole('button', { name: 'Retomar exclusão' });
+  await retry.click();
+  await page.getByText(/Erro de conexão/).waitFor();
+  await page.unroute('**/instance/delete/*', loseResponse);
+  await retry.click();
+  await page.getByText('Desvinculação pendente', { exact: true }).waitFor();
+  assert.equal(requests.filter(({ method }) => method === 'DELETE').length, 3);
+});
+
 test('shows when the server requires reconciliation before unlinking', async (t) => {
   const { origin, page } = await openManager(t, { initialDelete: 'needs-review' });
   await deleteFromList(page, origin);
@@ -462,6 +488,7 @@ test('keeps an active passkey visible through a temporary server error', async (
     qrFailureStatus: 502,
     qrData: (reads) => reads === 1 ? {
       passkeyStage: 'challenge', passkeyOpenUrl: `https://web.whatsapp.com/#wapk=${proof}`, passkeyCode: '123456',
+      passkeyExpiresInMs: 90_000,
     } : undefined,
   });
   await page.clock.install();
@@ -475,7 +502,10 @@ test('keeps an active passkey visible through a temporary server error', async (
   assert.ok(await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).isEnabled());
   assert.equal(requests.filter(({ path }) => path === '/instance/qr').length, 2);
   await page.clock.fastForward(31_000);
-  await page.getByText('Aguardando QR Code...', { exact: true }).waitFor();
+  await assert.rejects(page.getByText('Não foi possível atualizar a chave de acesso.', { exact: true }).waitFor({ timeout: 700 }), { name: 'TimeoutError' });
+  assert.ok(await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).isEnabled());
+  await page.clock.fastForward(60_000);
+  await page.getByText('Não foi possível atualizar a chave de acesso.', { exact: true }).waitFor();
   assert.equal(await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).count(), 0);
 });
 

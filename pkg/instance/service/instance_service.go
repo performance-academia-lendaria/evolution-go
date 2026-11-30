@@ -109,9 +109,10 @@ type QrcodeStruct struct {
 	// passkey to finish linking (no QR to scan at that point). The manager uses
 	// PasskeyStage to switch its UI and PasskeyOpenUrl for the
 	// "Abrir WhatsApp Web" button that launches the passkey ceremony.
-	PasskeyStage   string `json:"passkeyStage,omitempty"`
-	PasskeyOpenURL string `json:"passkeyOpenUrl,omitempty"`
-	PasskeyCode    string `json:"passkeyCode,omitempty"`
+	PasskeyStage       string `json:"passkeyStage,omitempty"`
+	PasskeyOpenURL     string `json:"passkeyOpenUrl,omitempty"`
+	PasskeyCode        string `json:"passkeyCode,omitempty"`
+	PasskeyExpiresInMs *int64 `json:"passkeyExpiresInMs,omitempty"`
 }
 
 type PairStruct struct {
@@ -502,10 +503,12 @@ func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, erro
 	if store := i.whatsmeowService.PasskeyCeremonyStore(); store != nil {
 		if token, state, ok := store.StateByInstance(instance.Id); ok {
 			logger.LogInfo("[%s] Passkey ceremony active (stage=%s) — returning passkey info instead of QR", instance.Id, state.Stage)
+			remaining := max(int64(0), time.Until(state.ExpiresAt).Milliseconds())
 			return &QrcodeStruct{
-				PasskeyStage:   state.Stage,
-				PasskeyCode:    state.Code,
-				PasskeyOpenURL: buildPasskeyOpenURL(token),
+				PasskeyStage:       state.Stage,
+				PasskeyCode:        state.Code,
+				PasskeyOpenURL:     buildPasskeyOpenURL(token),
+				PasskeyExpiresInMs: &remaining,
 			}, nil
 		}
 	}

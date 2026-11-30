@@ -407,14 +407,16 @@ export default function Instances() {
         const fresh = updatedInstance.qrcode;
         const responseError = error as { status?: number; response?: { status?: number } } | null;
         const status = responseError?.status ?? responseError?.response?.status;
-        const keepPasskey = previous?.passkeyStage && previous.passkeyObservedAt &&
-          Date.now() - previous.passkeyObservedAt < 30_000 && !fresh?.base64 && (status === undefined || status >= 500);
+        const keepPasskey = previous?.passkeyStage && previous.passkeyExpiresAt &&
+          Date.now() < previous.passkeyExpiresAt && !fresh?.base64 && (status === undefined || status >= 500);
         const passkey = keepPasskey ? {
           passkeyStage: previous.passkeyStage,
           passkeyOpenUrl: previous.passkeyOpenUrl,
           passkeyCode: previous.passkeyCode,
-          passkeyObservedAt: previous.passkeyObservedAt,
-        } : {};
+          passkeyExpiresAt: previous.passkeyExpiresAt,
+        } : {
+          passkeyRefreshFailed: !fresh?.base64 && Boolean(previous?.passkeyStage || previous?.passkeyRefreshFailed),
+        };
         setQrcodeModal({
           isOpen: true,
           instance: {
