@@ -444,25 +444,7 @@ func applyQRAuthPostgresSchema(ctx context.Context, db *sql.DB) error {
 	if err := qrauth.Migrate(ctx, db, "postgres"); err != nil {
 		return err
 	}
-	var empty bool
-	if err := db.QueryRowContext(ctx, `SELECT to_regclass('whatsmeow_device') IS NULL
-		AND to_regclass('whatsmeow_identity_keys') IS NULL`).Scan(&empty); err != nil || !empty {
-		return err
-	}
-	// The SDK searches the catalog across schemas for this table. Create it
-	// in the active schema and allow retry after an interrupted bootstrap.
-	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS whatsmeow_version (version integer, compat integer)`); err != nil {
-		return err
-	}
-	var initialized bool
-	if err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT FROM whatsmeow_version WHERE version > 0)").Scan(&initialized); err != nil {
-		return err
-	}
-	if initialized {
-		return errors.New("the initialized WhatsApp SDK schema is missing its credential tables")
-	}
-	_, err := qrauth.NewDeviceStore(ctx, db, "postgres", nil)
-	return err
+	return qrauth.InitializeEmptyPostgresDeviceStore(ctx, db)
 }
 
 func installQRInstanceSchema(ctx context.Context, dsn string) error {

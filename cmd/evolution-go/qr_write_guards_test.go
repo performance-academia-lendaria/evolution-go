@@ -162,7 +162,7 @@ func TestQRWriteGuardPreflightChecksForeignKeyTriggers(t *testing.T) {
 }
 
 func TestQRAuthMigrationPreparesEmptyPostgres(t *testing.T) {
-	for _, fixture := range []string{"empty", "interrupted bootstrap", "version in another schema"} {
+	for _, fixture := range []string{"empty", "interrupted bootstrap", "version in another schema", "concurrent bootstrap"} {
 		t.Run(fixture, func(t *testing.T) {
 			db, connection := newQRCutoverTestDB(t)
 			const versionTable = "whatsmeow_version (version integer, compat integer)"
@@ -181,8 +181,18 @@ func TestQRAuthMigrationPreparesEmptyPostgres(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := applyQRAuthPostgresSchema(t.Context(), connection); err != nil {
-				t.Fatal(err)
+			attempts := 1
+			if fixture == "concurrent bootstrap" {
+				attempts = 5
+			}
+			results := make(chan error, attempts)
+			for range attempts {
+				go func() { results <- applyQRAuthPostgresSchema(t.Context(), connection) }()
+			}
+			for range attempts {
+				if err := <-results; err != nil {
+					t.Fatal(err)
+				}
 			}
 			var ready bool
 			if err := db.Raw(`SELECT to_regclass('whatsmeow_device') IS NOT NULL

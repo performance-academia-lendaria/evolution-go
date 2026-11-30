@@ -186,6 +186,38 @@ func NewDeviceStore(ctx context.Context, raw *sql.DB, driver string, logger waLo
 	return devices, nil
 }
 
+// InitializeEmptyPostgresDeviceStore prepares the SDK's schema during explicit cutover.
+func InitializeEmptyPostgresDeviceStore(ctx context.Context, raw *sql.DB) error {
+	devices, err := wrapDeviceStore(raw, "postgres", nil)
+	if err != nil {
+		return err
+	}
+	return devices.doPairingTxn(ctx, func(tx context.Context) error {
+		if _, err := devices.db.Exec(tx, `SELECT pg_advisory_xact_lock(
+			hashtextextended('qr_auth_sdk_bootstrap:' || current_schema(), 0))`); err != nil {
+			return err
+		}
+		var empty bool
+		if err := devices.db.QueryRow(tx, `SELECT to_regclass('whatsmeow_device') IS NULL
+			AND to_regclass('whatsmeow_identity_keys') IS NULL`).Scan(&empty); err != nil || !empty {
+			return err
+		}
+		// The SDK's catalog lookup spans schemas. Keep the version table
+		// and the upgrade in this transaction and in the active schema.
+		if _, err := devices.db.Exec(tx, `CREATE TABLE IF NOT EXISTS whatsmeow_version (version integer, compat integer)`); err != nil {
+			return err
+		}
+		var initialized bool
+		if err := devices.db.QueryRow(tx, "SELECT EXISTS (SELECT FROM whatsmeow_version WHERE version > 0)").Scan(&initialized); err != nil {
+			return err
+		}
+		if initialized {
+			return errors.New("the initialized WhatsApp SDK schema is missing its credential tables")
+		}
+		return devices.Upgrade(tx)
+	})
+}
+
 func wrapDeviceStore(raw *sql.DB, driver string, logger waLog.Logger) (*DeviceStore, error) {
 	db, err := dbutil.NewWithDB(raw, driver)
 	if err != nil {
