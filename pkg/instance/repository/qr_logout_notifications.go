@@ -237,6 +237,12 @@ func (i *instanceRepository) ClaimQRLogoutNotification(ctx context.Context, owne
 }
 
 func (i *instanceRepository) ClaimQRLogoutWithWebSocketReceivers(ctx context.Context, owner string, lease time.Duration, instanceIDs []string, broadcast bool) (*instance_model.QRLogoutNotification, error) {
+	receivers := make([]string, 0, len(instanceIDs))
+	for _, id := range instanceIDs {
+		if parsed, err := uuid.Parse(id); err == nil && parsed.String() == id {
+			receivers = append(receivers, id)
+		}
+	}
 	var job instance_model.QRLogoutNotification
 	db := i.db.Session(&gorm.Session{Logger: qrDBLogger}).WithContext(ctx)
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -263,12 +269,13 @@ func (i *instanceRepository) ClaimQRLogoutWithWebSocketReceivers(ctx context.Con
 				Where(`client_name = ? AND notification_completed_at IS NULL
 					AND (notification_due_at IS NOT NULL OR notification_pending_at IS NOT NULL)`, owner).
 				Order(qrLogoutNoticeDueAt + ", instance_id")
-			if broadcast || len(instanceIDs) != 0 {
-				query = query.Where(`(`+qrLogoutNoticeDueAt+` <= statement_timestamp() OR (
+			if broadcast || len(receivers) != 0 {
+				query = query.Where(qrLogoutNoticeDueAt+` <= statement_timestamp() + ? * interval '1 millisecond'`, qrLogoutWebSocketCooldown.Milliseconds()).
+					Where(`(`+qrLogoutNoticeDueAt+` <= statement_timestamp() OR (
 					notification_claim_id IS NULL AND notification_confirmed_destinations -> ?::text = 'true'::jsonb
 					AND notification_due_at - ? * interval '1 millisecond' <= statement_timestamp()
-					AND (? OR instance_id::text = ANY(?::text[]))))`,
-					qrLogoutWebSocketDeferredKey, qrLogoutWebSocketCooldown.Milliseconds(), broadcast, pq.Array(instanceIDs))
+					AND (? OR instance_id = ANY(?::uuid[]))))`,
+						qrLogoutWebSocketDeferredKey, qrLogoutWebSocketCooldown.Milliseconds(), broadcast, pq.Array(receivers))
 			} else {
 				query = query.Where(qrLogoutNoticeDueAt + ` <= statement_timestamp()`)
 			}

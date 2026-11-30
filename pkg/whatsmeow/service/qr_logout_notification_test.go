@@ -197,6 +197,7 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 	connectedProducer := websocket_producer.NewWebsocketProducer(logger)
 	peer, client := connect()
 	connectedProducer.AddClient(instance.Id, peer)
+	connectedProducer.AddClient("invalid\x00receiver", peer)
 	connectedWorker := newWorker(connectedProducer)
 	emptyWorker := newWorker(websocket_producer.NewWebsocketProducer(logger))
 	failDelivery(emptyWorker, true)
