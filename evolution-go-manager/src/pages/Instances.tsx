@@ -43,6 +43,7 @@ export default function Instances() {
     isOpen: false,
     instance: null,
   });
+  const qrcodeRefresh = useRef<symbol | null>(null);
 
   // Pagination states
   const [currentPage] = useState(1);
@@ -318,6 +319,7 @@ export default function Instances() {
   };
 
   const closeQrcodeModal = () => {
+    qrcodeRefresh.current = null;
     setQrcodeModal({
       isOpen: false,
       instance: null,
@@ -365,12 +367,16 @@ export default function Instances() {
     }
   }, [connectConfigModal.instance, handleConnectWithConfig]);
 
-  const handleRefreshQrcode = useCallback(async () => {
+  const handleRefreshQrcode = useCallback(async (manual = false) => {
     if (!qrcodeModal.instance || !qrcodeModal.instance.apikey) return;
+    if (qrcodeRefresh.current && !manual) return;
+    const refresh = Symbol();
+    qrcodeRefresh.current = refresh;
 
     try {
       // Fetch fresh instance data to check connection status
       await fetchInstances({ background: true });
+      if (qrcodeRefresh.current !== refresh) return;
 
       // Find updated instance
       const updatedInstance = useInstancesStore.getState().instances.find(
@@ -391,6 +397,7 @@ export default function Instances() {
       // If not connected, get fresh QR Code
       try {
         const qrData = await instancesApi.getQrCode(qrcodeModal.instance.apikey);
+        if (qrcodeRefresh.current !== refresh) return;
 
         // Update the modal with fresh QR code
         const instanceWithQr: Instance = {
@@ -403,16 +410,19 @@ export default function Instances() {
           instance: instanceWithQr,
         });
       } catch (error) {
+        if (qrcodeRefresh.current !== refresh) return;
         const previous = qrcodeModal.instance.qrcode;
         const fresh = updatedInstance.qrcode;
         const responseError = error as { status?: number; response?: { status?: number } } | null;
         const status = responseError?.status ?? responseError?.response?.status;
-        const keepPasskey = previous?.passkeyStage && previous.passkeyExpiresAt &&
-          Date.now() < previous.passkeyExpiresAt && !fresh?.base64 && (status === undefined || status >= 500);
+        const retainUntil = previous?.passkeyExpiresAt ?? (previous?.passkeyObservedAt ?? 0) + 30_000;
+        const keepPasskey = previous?.passkeyStage &&
+          Date.now() < retainUntil && !fresh?.base64 && (status === undefined || status >= 500);
         const passkey = keepPasskey ? {
           passkeyStage: previous.passkeyStage,
           passkeyOpenUrl: previous.passkeyOpenUrl,
           passkeyCode: previous.passkeyCode,
+          passkeyObservedAt: previous.passkeyObservedAt,
           passkeyExpiresAt: previous.passkeyExpiresAt,
         } : {
           passkeyRefreshFailed: !fresh?.base64 && Boolean(previous?.passkeyStage || previous?.passkeyRefreshFailed),
@@ -428,6 +438,8 @@ export default function Instances() {
     } catch (error) {
       console.error('Erro ao atualizar QR Code:', error);
       throw error;
+    } finally {
+      if (qrcodeRefresh.current === refresh) qrcodeRefresh.current = null;
     }
   }, [qrcodeModal.instance, fetchInstances]);
 

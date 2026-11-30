@@ -411,7 +411,7 @@ test('checks an in-memory receipt if storage cannot save the larger record', asy
   assert.equal(requests.filter(({ method, path }) => method === 'GET' && path === location).length, 1);
 });
 
-test('keeps an in-memory receipt when another tab also retries the same attempt', async (t) => {
+test('keeps an in-memory receipt when another tab also retries the same attempt', { timeout: 20_000 }, async (t) => {
   const { origin, context, page, setReceiptStatus } = await openManager(t);
   await page.addInitScript(() => {
     const setItem = Storage.prototype.setItem;
@@ -552,7 +552,7 @@ test('keeps an active passkey visible through a temporary server error', async (
   assert.equal(await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).count(), 0);
 });
 
-test('hides the expired passkey while the next refresh is still waiting', async (t) => {
+test('hides the expired passkey while the next refresh is still waiting', { timeout: 20_000 }, async (t) => {
   const proof = Buffer.from(JSON.stringify({ t: 'fixture-only', b: 'https://pairing.example.test' })).toString('base64url');
   const { origin, page } = await openManager(t, {
     qrData: {
@@ -578,6 +578,59 @@ test('hides the expired passkey while the next refresh is still waiting', async 
   assert.equal(await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).count(), 0);
   sendResponse();
   await passkey.getByRole('button', { name: 'Abrir WhatsApp Web' }).waitFor();
+});
+
+test('keeps a refreshed passkey when an older poll fails', { timeout: 20_000 }, async (t) => {
+  const { origin, page } = await openManager(t, {
+    qrData: (reads) => ({
+      passkeyStage: 'challenge',
+      passkeyCode: reads === 1 ? '123456' : '654321',
+      passkeyExpiresInMs: reads === 1 ? 12_000 : 90_000,
+    }),
+  });
+  await page.clock.install();
+  await openPairing(page, origin);
+  await page.getByText('123456', { exact: true }).waitFor();
+  const { promise: requested, resolve: markRequested } = deferred();
+  const { promise: response, resolve: sendResponse } = deferred();
+  t.after(sendResponse);
+  await page.route('**/instance/qr', async (route) => {
+    markRequested();
+    await response;
+    await route.fulfill({ status: 502, json: { error: 'Falha na consulta anterior' } });
+  }, { times: 1 });
+  await page.clock.fastForward(12_500);
+  await requested;
+  await page.getByRole('button', { name: 'Atualizar QR Code' }).click();
+  await page.getByText('654321', { exact: true }).waitFor();
+  const oldResponse = page.waitForResponse((item) => item.url().endsWith('/instance/qr') && item.status() === 502);
+  sendResponse();
+  await (await oldResponse).finished();
+  await assert.rejects(page.getByText('Não foi possível atualizar a chave de acesso.', { exact: true }).waitFor({ timeout: 600 }), { name: 'TimeoutError' });
+  assert.ok(await page.getByText('654321', { exact: true }).isVisible());
+});
+
+test('keeps a legacy passkey usable during a slow poll without an explicit deadline', { timeout: 20_000 }, async (t) => {
+  const proof = Buffer.from(JSON.stringify({ t: 'fixture-only', b: 'https://pairing.example.test' })).toString('base64url');
+  const { origin, page } = await openManager(t, {
+    qrData: { passkeyStage: 'challenge', passkeyOpenUrl: `https://web.whatsapp.com/#wapk=${proof}` },
+  });
+  await page.clock.install();
+  await openPairing(page, origin);
+  const button = page.getByRole('button', { name: 'Abrir WhatsApp Web' });
+  await button.waitFor();
+  const { promise: requested, resolve: markRequested } = deferred();
+  const { promise: response, resolve: sendResponse } = deferred();
+  t.after(sendResponse);
+  await page.route('**/instance/qr', async (route) => {
+    markRequested();
+    await response;
+    await route.continue();
+  });
+  await page.clock.fastForward(31_000);
+  await requested;
+  assert.ok(await button.isEnabled());
+  sendResponse();
 });
 
 test('renders a standard QR code from the current server response', async (t) => {
