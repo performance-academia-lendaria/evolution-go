@@ -17,13 +17,107 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
 	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
+	websocket_producer "github.com/evolution-foundation/evolution-go/pkg/events/websocket"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow/types/events"
+	"gorm.io/gorm"
 )
+
+func checkLogoutWebSocketRetrySurvivesFailedWriteAndRestart(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	ctx := t.Context()
+	instanceID, storeID, generation := uuid.New(), uuid.New(), uuid.New()
+	owner := "websocket-logout-" + instanceID.String()
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	logger := logger_wrapper.NewLoggerManager(cfg)
+	instance := &instance_model.Instance{
+		Id: instanceID.String(), Name: instanceID.String(), Token: instanceID.String(), ClientName: owner,
+		Jid: historyFixtureJID, Connected: true, Events: "CONNECTION", WebSocketEnable: "enabled",
+	}
+	if err := db.Create(instance).Error; err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := strings.Repeat("a", 64)
+	if err := db.Exec("UPDATE instances SET qr_auth_store_id = ?, qr_auth_generation = ?, qr_credential_fingerprint = ? WHERE id = ?",
+		storeID, generation, fingerprint, instanceID).Error; err != nil {
+		t.Fatal(err)
+	}
+	onConnect := true
+	repo := instance_repository.NewInstanceRepository(db)
+	if _, err := repo.RecordQRHistoryRevocation(ctx, instance_model.QRHistoryRevocation{
+		InstanceID: instanceID, AuthStoreID: storeID, AuthGeneration: generation, ClientName: owner, JID: instance.Jid,
+		CredentialFingerprint: fingerprint, NotifyLogout: true, OnConnect: &onConnect,
+	}, historyRevocationReason.String()); err != nil {
+		t.Fatal(err)
+	}
+	connReady := make(chan *websocket.Conn, 1)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+		}
+		connReady <- conn
+	}))
+	t.Cleanup(server.Close)
+	connect := func() (*websocket.Conn, *websocket.Conn) {
+		t.Helper()
+		client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := <-connReady
+		if peer == nil {
+			t.Fatal("no server WebSocket")
+		}
+		t.Cleanup(func() { _ = client.Close(); _ = peer.Close() })
+		return peer, client
+	}
+	producer := websocket_producer.NewWebsocketProducer(logger)
+	producer.MarkServing()
+	broken, _ := connect()
+	producer.AddClient(instance.Id, broken)
+	_ = broken.Close()
+	worker := &whatsmeowService{config: cfg, instanceRepository: repo, websocketProducer: producer, loggerWrapper: logger}
+	expireClaim := func() {
+		t.Helper()
+		if err := db.Exec("UPDATE qr_history_revocations SET notification_due_at = statement_timestamp() WHERE instance_id = ?", instanceID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if claimed, err := worker.deliverNextQRLogout(ctx, owner); err == nil || !claimed {
+		t.Fatalf("the closed WebSocket completed the logout: %v", err)
+	}
+	restarted := websocket_producer.NewWebsocketProducer(logger)
+	restarted.MarkServing()
+	worker = &whatsmeowService{config: cfg, instanceRepository: instance_repository.NewInstanceRepository(db), websocketProducer: restarted, loggerWrapper: logger}
+	expireClaim()
+	if claimed, err := worker.deliverNextQRLogout(ctx, owner); err == nil || !claimed {
+		t.Fatalf("the empty route completed a pending WebSocket retry after restart: %v", err)
+	}
+	peer, client := connect()
+	restarted.AddClient(instance.Id, peer)
+	expireClaim()
+	if claimed, err := worker.deliverNextQRLogout(ctx, owner); err != nil || !claimed {
+		t.Fatalf("the reconnected WebSocket did not complete the logout: %v", err)
+	}
+	expireClaim()
+	if claimed, err := worker.deliverNextQRLogout(ctx, owner); err != nil || claimed {
+		t.Fatalf("the completed logout was claimed again: %v", err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var message map[string]string
+	if err := client.ReadJSON(&message); err != nil || message["queue"] != instance.Id+".loggedout" {
+		t.Fatalf("the reconnected WebSocket did not receive the logout: %v", err)
+	}
+}
 
 type fallbackLogoutService struct {
 	WhatsmeowService
@@ -681,7 +775,7 @@ func TestLogoutHonorsTrueForInstanceBrokerDestinations(t *testing.T) {
 	w := &whatsmeowService{config: &config.Config{}, rabbitmqProducer: broker("rabbitmq"), natsProducer: broker("nats")}
 	instance := &instance_model.Instance{Id: "fixture", Events: "CONNECTION", RabbitmqEnable: "true", NatsEnable: "true"}
 	for _, destination := range w.logoutDestinations(instance) {
-		if err := destination.send(t.Context(), nil, "logout", func(_ bool, publish func() error) error { return publish() }); err != nil {
+		if err := destination.send(t.Context(), nil, "logout", false, func(_ bool, publish func() error) error { return publish() }); err != nil {
 			t.Fatal(err)
 		}
 	}

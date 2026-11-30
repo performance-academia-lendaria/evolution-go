@@ -23,17 +23,22 @@ type logoutPublisher interface {
 	PublishLogout(context.Context, string, []byte, string) error
 }
 
+type fencedLogoutWebSocket interface {
+	PublishFencedLogout(context.Context, string, []byte, bool, func(bool, func() error) error) error
+}
+
 type confirmedLogoutWebhook interface {
 	HistoryDestinations(string) []string
 	DeliverLogoutWithRequestFence(context.Context, []byte, string, string, func(bool, func() error) error) error
 }
 
-type logoutSend func(context.Context, []byte, string, func(bool, func() error) error) error
+type logoutSend func(context.Context, []byte, string, bool, func(bool, func() error) error) error
 
 type logoutDestination struct {
-	key     string
-	webhook bool
-	send    logoutSend
+	key          string
+	recipientKey string
+	webhook      bool
+	send         logoutSend
 }
 
 // There are three instance transports, two webhook endpoints and two
@@ -199,7 +204,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 	}
 	var deliveryErr error
 	var progressErr error
-	saveProgress := func() error {
+	saveProgress := func(ctx context.Context) error {
 		progress, err := json.Marshal(confirmed)
 		if err != nil {
 			return err
@@ -237,7 +242,16 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 				}
 				return checkPayload(metadata)
 			}
-			return destination.send(send, attempt.body, eventID, func(requestWrite bool, dispatch func() error) error {
+			return destination.send(send, attempt.body, eventID, confirmed[destination.recipientKey], func(requestWrite bool, dispatch func() error) error {
+				if requestWrite && destination.recipientKey != "" && !confirmed[destination.recipientKey] {
+					// Commit this before any frame write. If the socket disappears or
+					// the process restarts, an empty route still owes a delivery.
+					confirmed[destination.recipientKey] = true
+					if err := saveProgress(send); err != nil {
+						delete(confirmed, destination.recipientKey)
+						return err
+					}
+				}
 				var newSnapshot bool
 				if requestWrite && destination.webhook && !dispatched.Load() {
 					select {
@@ -326,7 +340,7 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 			// Rebuild once for the current destination. Earlier timeouts must
 			// not spend the time reserved for destinations still to be tried.
 			if progressErr != nil {
-				progressErr = saveProgress()
+				progressErr = saveProgress(ctx)
 			}
 			if changed.pinnedBody != "" {
 				attempt.body = []byte(changed.pinnedBody)
@@ -351,13 +365,14 @@ func (w *whatsmeowService) deliverQRLogout(ctx context.Context, job *instance_mo
 		// An accepted send stays accepted even if closing the read fence
 		// failed. Persist it before trying a different destination.
 		confirmed[destination.key] = true
-		progressErr = saveProgress()
+		delete(confirmed, destination.recipientKey)
+		progressErr = saveProgress(ctx)
 		if errors.Is(progressErr, gorm.ErrRecordNotFound) {
 			return progressErr
 		}
 	}
 	if progressErr != nil {
-		progressErr = saveProgress()
+		progressErr = saveProgress(ctx)
 	}
 	if err := errors.Join(deliveryErr, progressErr); err != nil {
 		return err
@@ -382,10 +397,14 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 	var destinations []logoutDestination
 	add := func(kind, endpoint, address string, send logoutSend) {
 		key := fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+endpoint+"\x00"+address)))
-		destinations = append(destinations, logoutDestination{key: key, webhook: kind == "webhook", send: send})
+		destination := logoutDestination{key: key, webhook: kind == "webhook", send: send}
+		if kind == "websocket" {
+			destination.recipientKey = "websocket-recipient:" + key
+		}
+		destinations = append(destinations, destination)
 	}
 	publish := func(producer producer_interfaces.Producer, kind, endpoint, address string) {
-		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error) error {
+		add(kind, endpoint, address, func(ctx context.Context, payload []byte, eventID string, _ bool, authorize func(bool, func() error) error) error {
 			target, ok := producer.(logoutPublisher)
 			if !ok {
 				return errors.New("configured producer cannot confirm a logout")
@@ -413,17 +432,23 @@ func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance)
 			publish(w.natsProducer, "nats", w.config.NatsUrl, subject)
 		}
 		if historyDestinationEnabled(instance.WebSocketEnable) {
-			publish(w.websocketProducer, "websocket", "", instance.Id)
+			if websocket, ok := w.websocketProducer.(fencedLogoutWebSocket); ok {
+				add("websocket", "", instance.Id, func(ctx context.Context, payload []byte, _ string, requireRecipient bool, authorize func(bool, func() error) error) error {
+					return websocket.PublishFencedLogout(ctx, instance.Id, payload, requireRecipient, authorize)
+				})
+			} else {
+				publish(w.websocketProducer, "websocket", "", instance.Id)
+			}
 		}
 		if instance.Webhook != "" && instance.Webhook != "disabled" {
 			webhook, ok := w.webhookProducer.(confirmedLogoutWebhook)
 			if !ok {
-				add("webhook", instance.Webhook, "", func(context.Context, []byte, string, func(bool, func() error) error) error {
+				add("webhook", instance.Webhook, "", func(context.Context, []byte, string, bool, func(bool, func() error) error) error {
 					return errors.New("configured webhook cannot confirm a logout")
 				})
 			} else {
 				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
-					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string, authorize func(bool, func() error) error) error {
+					add("webhook", endpoint, "", func(ctx context.Context, payload []byte, eventID string, _ bool, authorize func(bool, func() error) error) error {
 						return webhook.DeliverLogoutWithRequestFence(ctx, payload, endpoint, eventID, authorize)
 					})
 				}
