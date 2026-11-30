@@ -306,7 +306,8 @@ export async function deleteInstance(instanceId: string, auth: LoginCredentials)
     const location = response.headers.location;
     if (location !== undefined && location !== path) {
       const baseUrl = `${auth.apiUrl.replace(/\/+$/, '')}/`;
-      if (location !== new URL(path.slice(1), baseUrl).href) {
+      const expected = new URL(path.slice(1), baseUrl);
+      if (new URL(location, expected.origin).href !== expected.href) {
         throw new Error('O endereço do recibo da exclusão é inválido.');
       }
     }

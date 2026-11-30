@@ -13,7 +13,7 @@ interface InstancesStore {
   error: string | null;
 
   // Actions
-  fetchInstances: () => Promise<void>;
+  fetchInstances: (options?: { background?: boolean }) => Promise<void>;
   addInstance: (instance: Instance) => void;
   updateInstance: (instanceName: string, updates: Partial<Instance>) => void;
   removeInstance: (instanceId: string) => void;
@@ -28,11 +28,11 @@ const useInstancesStore = create<InstancesStore>()((set) => ({
   error: null,
 
   // Fetch all instances from API
-  fetchInstances: async () => {
-    set({ isLoading: true, error: null });
+  fetchInstances: async ({ background = false } = {}) => {
+    if (!background) set({ isLoading: true, error: null });
     try {
       const instances = await instancesApi.fetchInstances();
-      set({ instances, isLoading: false });
+      set({ instances });
     } catch (error) {
       console.error('Failed to fetch instances:', error);
       set({
@@ -40,8 +40,9 @@ const useInstancesStore = create<InstancesStore>()((set) => ({
           error instanceof Error
             ? error.message
             : 'Erro ao buscar instâncias',
-        isLoading: false,
       });
+    } finally {
+      if (!background) set({ isLoading: false });
     }
   },
 

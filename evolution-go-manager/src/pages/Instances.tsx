@@ -89,13 +89,16 @@ export default function Instances() {
       initialFetchDone.current = true;
     }
 
-    // Polling: atualizar instâncias a cada 5 segundos
+  }, [fetchInstances]);
+
+  useEffect(() => {
+    if (!qrcodeModal.isOpen) return;
     const interval = setInterval(() => {
-      fetchInstances();
+      fetchInstances({ background: true });
     }, 5000);
 
     return () => clearInterval(interval);
-  }, [fetchInstances]);
+  }, [fetchInstances, qrcodeModal.isOpen]);
 
   const { paginatedInstances, totalCount } = useMemo(() => {
     // First filter by search query
@@ -368,10 +371,10 @@ export default function Instances() {
 
     try {
       // Fetch fresh instance data to check connection status
-      await fetchInstances();
+      await fetchInstances({ background: true });
 
       // Find updated instance
-      const updatedInstance = instances.find(
+      const updatedInstance = useInstancesStore.getState().instances.find(
         (i) => i.id === qrcodeModal.instance?.id
       );
 
@@ -411,7 +414,7 @@ export default function Instances() {
       console.error('Erro ao atualizar QR Code:', error);
       throw error;
     }
-  }, [qrcodeModal.instance, fetchInstances, instances]);
+  }, [qrcodeModal.instance, fetchInstances]);
 
   const handleConfirmDelete = async () => {
     if (!deleteModal.instance || isDeleting) return;

@@ -26,12 +26,13 @@ after(async () => {
   await browser?.close();
 });
 
-async function openManager(testContext, { initialDelete = 'pending', qrData } = {}) {
+async function openManager(testContext, { initialDelete = 'pending', apiPrefix = '', qrData, instances = [instance] } = {}) {
   const requests = [];
-  let deleted = false;
+  const deleted = new Set();
   let receiptStatus = 202;
   const server = createServer(async (request, response) => {
-    const path = new URL(request.url, 'http://fixture').pathname;
+    const urlPath = new URL(request.url, 'http://fixture').pathname;
+    const path = apiPrefix && urlPath.startsWith(`${apiPrefix}/`) ? urlPath.slice(apiPrefix.length) : urlPath;
     if (path.startsWith('/manager/') || path.startsWith('/assets/')) {
       const file = path.startsWith('/assets/') ? path : 'index.html';
       const contentType = file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'text/html';
@@ -43,23 +44,24 @@ async function openManager(testContext, { initialDelete = 'pending', qrData } = 
       }
       return;
     }
-    requests.push({ method: request.method, path });
+    requests.push({ method: request.method, path: urlPath });
     const json = (status, body, headers) => {
       response.writeHead(status, { 'Content-Type': 'application/json', ...headers });
       response.end(JSON.stringify(body));
     };
     if (path === '/license/status') return json(200, { status: 'active' });
-    if (path === '/instance/all') return json(200, { message: 'success', data: deleted ? [] : [instance] });
-    if (path === `/instance/info/${instance.id}` && !deleted) return json(200, { message: 'success', data: instance });
+    if (path === '/instance/all') return json(200, { message: 'success', data: instances.filter((item) => !deleted.has(item.id)) });
+    const selected = instances.find((item) => path === `/instance/info/${item.id}` || path === `/instance/delete/${item.id}`);
+    if (selected && path.startsWith('/instance/info/') && !deleted.has(selected.id)) return json(200, { message: 'success', data: selected });
     if (path === '/instance/connect') return json(200, { message: 'success', data: {} });
     if (path === '/instance/qr' && qrData) return json(200, { message: 'success', data: qrData });
-    if (path === `/instance/delete/${instance.id}` && request.method === 'DELETE') {
-      deleted = true;
+    if (selected && path.startsWith('/instance/delete/') && request.method === 'DELETE') {
+      deleted.add(selected.id);
       if (initialDelete === 'legacy') return json(200, { message: 'success' });
       if (initialDelete === 'malformed') return json(202, pending, { Location: 'https://unrelated.invalid/receipt' });
       if (initialDelete === 'no-location') return json(202, pending);
       if (initialDelete === 'absolute') return json(202, pending, { Location: `${origin}${location}` });
-      return json(202, pending, { Location: location });
+      return json(202, pending, { Location: `${apiPrefix}/instance/qr-delete/${selected.id}/${operationId}` });
     }
     if (path === location && request.method === 'GET') {
       if (receiptStatus === 502) return json(502, { error: 'Recibo temporariamente indisponível' });
@@ -75,26 +77,26 @@ async function openManager(testContext, { initialDelete = 'pending', qrData } = 
   const origin = `http://127.0.0.1:${server.address().port}`;
   const context = await browser.newContext();
   testContext.after(() => context.close());
-  const page = await context.newPage();
-  await page.route('**/*', (route) => {
+  await context.route('**/*', (route) => {
     if (new URL(route.request().url()).origin === origin) return route.continue();
     return route.abort();
   });
-  await page.addInitScript((apiUrl) => {
+  await context.addInitScript((apiUrl) => {
     localStorage.setItem('evolution-auth', JSON.stringify({
       state: { apiUrl, apiKey: 'manager-fixture-key', isAuthenticated: true, licenseState: 'licensed' },
       version: 0,
     }));
-  }, origin);
-  page.setDefaultTimeout(6000);
-  return { origin, page, requests, setReceiptStatus: (status) => { receiptStatus = status; } };
+  }, `${origin}${apiPrefix}`);
+  context.setDefaultTimeout(6000);
+  return { origin, context, page: await context.newPage(), requests, setReceiptStatus: (status) => { receiptStatus = status; } };
 }
 
-async function deleteFromList(page, origin) {
+async function deleteFromList(page, origin, target = instance) {
   await page.goto(`${origin}/manager/instances`);
-  await page.getByRole('heading', { name: instance.name }).waitFor();
-  await page.locator('button:has(svg.lucide-trash-2)').click();
-  await page.getByPlaceholder(instance.name).fill(instance.name);
+  const heading = page.getByRole('heading', { name: target.name, exact: true });
+  await heading.waitFor();
+  await page.locator('div.group').filter({ has: heading }).getByRole('button', { name: 'Remover instância' }).click();
+  await page.getByPlaceholder(target.name).fill(target.name);
   await page.getByRole('dialog').getByRole('button', { name: 'Remover Instância', exact: true }).click();
 }
 
@@ -154,6 +156,52 @@ test('accepts a receipt address on the configured server', async (t) => {
   await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
   await page.getByText('O aparelho ainda está sendo desvinculado.', { exact: true }).waitFor();
   assert.equal(requests.filter(({ path, method }) => path === location && method === 'GET').length, 1);
+});
+
+test('still tracks an accepted deletion after closing and reopening the Manager', async (t) => {
+  const { origin, context, page } = await openManager(t);
+  await deleteFromList(page, origin);
+  await page.getByText('Desvinculação pendente', { exact: true }).waitFor();
+  await page.close();
+  const reopened = await context.newPage();
+  await reopened.goto(`${origin}/manager/instances`);
+  await reopened.getByRole('list', { name: 'Exclusões pendentes' }).getByText(instance.name, { exact: true }).waitFor();
+});
+
+test('retains both receipts when deleting instances from separate tabs', async (t) => {
+  const other = { ...instance, id: 'b1ccfca5-b956-46db-806c-e9d0a680b7f2', name: 'outro-teste-manager' };
+  const { origin, context, page } = await openManager(t, { instances: [instance, other] });
+  const second = await context.newPage();
+  await Promise.all([deleteFromList(page, origin), deleteFromList(second, origin, other)]);
+  for (const tab of [page, second]) {
+    const receipts = tab.getByRole('list', { name: 'Exclusões pendentes' });
+    await receipts.getByText(instance.name, { exact: true }).waitFor();
+    await receipts.getByText(other.name, { exact: true }).waitFor();
+  }
+  await Promise.all([page.close(), second.close()]);
+  const reopened = await context.newPage();
+  await reopened.goto(`${origin}/manager/instances`);
+  await reopened.getByRole('list', { name: 'Exclusões pendentes' }).getByText(other.name, { exact: true }).waitFor();
+  assert.equal(await reopened.getByRole('list', { name: 'Exclusões pendentes' }).getByRole('listitem').count(), 2);
+});
+
+test('accepts an origin-relative receipt address behind an API path prefix', async (t) => {
+  const apiPrefix = '/evolution';
+  const { origin, page, requests } = await openManager(t, { apiPrefix });
+  await deleteFromList(page, origin);
+  await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
+  await page.getByText('O aparelho ainda está sendo desvinculado.', { exact: true }).waitFor();
+  assert.equal(requests.filter(({ path }) => path === `${apiPrefix}${location}`).length, 1);
+});
+
+test('keeps the instance list steady while the pairing dialog is closed', async (t) => {
+  const { origin, page } = await openManager(t);
+  await page.clock.install();
+  await page.goto(`${origin}/manager/instances`);
+  await page.getByRole('heading', { name: instance.name }).waitFor();
+  const backgroundFetch = page.waitForRequest((request) => new URL(request.url()).pathname === '/instance/all', { timeout: 900 });
+  await assert.rejects(Promise.all([backgroundFetch, page.clock.fastForward(5100)]), { name: 'TimeoutError' });
+  assert.ok(await page.getByRole('heading', { name: instance.name }).isVisible());
 });
 
 test('rejects an unexpected receipt address without reporting success', async (t) => {
