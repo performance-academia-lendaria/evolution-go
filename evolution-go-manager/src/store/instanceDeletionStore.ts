@@ -8,6 +8,7 @@ export interface PendingDeletion {
   apiUrl: string;
   instanceId: string;
   instanceName: string;
+  startedAt: number;
   operationId?: string;
   reconciliationRequired?: boolean;
 }
@@ -33,11 +34,13 @@ function completionKey(receipt: PendingDeletion) {
   return `${completionPrefix}${receiptAddress(receipt)}:${encodeURIComponent(receipt.operationId ?? '')}`;
 }
 
-function deletionConfirmed(receipt: PendingDeletion): boolean {
+function matchingCompletion(receipt: PendingDeletion): number | undefined {
+  if (!receipt.operationId) return;
   try {
-    return !!receipt.operationId && localStorage.getItem(completionKey(receipt)) !== null;
+    const completedAt = Number(localStorage.getItem(completionKey(receipt)));
+    if (Number.isFinite(completedAt) && completedAt >= receipt.startedAt) return completedAt;
   } catch {
-    return false;
+    return;
   }
 }
 
@@ -46,11 +49,13 @@ function readReceipt(key: string): PendingDeletion | undefined {
     const value = localStorage.getItem(key);
     if (value === null) return;
     const entry = JSON.parse(value) as Partial<PendingDeletion> | null;
-    if (typeof entry?.apiUrl !== 'string' || typeof entry.instanceId !== 'string' || typeof entry.instanceName !== 'string') return;
+    if (typeof entry?.apiUrl !== 'string' || typeof entry.instanceId !== 'string' || typeof entry.instanceName !== 'string' ||
+        typeof entry.startedAt !== 'number' || !Number.isFinite(entry.startedAt) || entry.startedAt <= 0) return;
     const receipt = {
       apiUrl: entry.apiUrl,
       instanceId: entry.instanceId,
       instanceName: entry.instanceName,
+      startedAt: entry.startedAt,
       operationId: typeof entry.operationId === 'string' ? entry.operationId : undefined,
       reconciliationRequired: entry.reconciliationRequired === true,
     };
@@ -66,7 +71,7 @@ function readPendingDeletions(): PendingDeletion[] {
     for (const key of Object.keys(localStorage)) {
       if (!key.startsWith(receiptPrefix)) continue;
       const receipt = readReceipt(key);
-      if (receipt && !deletionConfirmed(receipt)) receipts.push(receipt);
+      if (receipt && !matchingCompletion(receipt)) receipts.push(receipt);
     }
     return receipts;
   } catch {
@@ -75,23 +80,40 @@ function readPendingDeletions(): PendingDeletion[] {
 }
 
 const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
-  function removeCompleted(receipt: PendingDeletion) {
+  function forget(receipt: PendingDeletion, matches: (item: PendingDeletion) => boolean) {
     const key = receiptKey(receipt);
     try {
-      if (receipt.operationId) localStorage.setItem(completionKey(receipt), '1');
       const stored = readReceipt(key);
-      if (!stored?.operationId || stored.operationId === receipt.operationId) localStorage.removeItem(key);
+      if (stored && matches(stored)) localStorage.removeItem(key);
     } catch {
-      // The operation is confirmed even if the browser cannot save that fact.
+      // The matching in-memory record can still be removed.
     }
     set(({ pending }) => ({
-      pending: pending.filter((item) => receiptKey(item) !== key ||
-        (!!item.operationId && item.operationId !== receipt.operationId)),
+      pending: pending.filter((item) => receiptKey(item) !== key || !matches(item)),
     }));
   }
 
+  function forgetCompleted(receipt: PendingDeletion, completedAt: number) {
+    forget(receipt, (item) => item.startedAt <= completedAt &&
+      (!item.operationId || item.operationId === receipt.operationId));
+  }
+
+  function removeCompleted(receipt: PendingDeletion) {
+    const completedAt = Date.now();
+    try {
+      if (receipt.operationId) localStorage.setItem(completionKey(receipt), String(completedAt));
+    } catch {
+      // Clearing the receipt can succeed even if the quota prevents writing a marker.
+    }
+    forgetCompleted(receipt, completedAt);
+  }
+
   function remember(receipt: PendingDeletion, requireStorage = false): boolean {
-    if (deletionConfirmed(receipt)) return false;
+    const before = matchingCompletion(receipt);
+    if (before) {
+      forgetCompleted(receipt, before);
+      return false;
+    }
     const key = receiptKey(receipt);
     try {
       localStorage.setItem(key, JSON.stringify(receipt));
@@ -100,16 +122,27 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
       // The saved attempt can still recover the receipt if the update cannot be stored.
     }
     // A second tab may confirm this operation while its pending response is in flight.
-    if (deletionConfirmed(receipt)) {
-      removeCompleted(receipt);
+    const after = matchingCompletion(receipt);
+    if (after) {
+      forgetCompleted(receipt, after);
       return false;
     }
     set(({ pending }) => ({ pending: [...pending.filter((item) => receiptKey(item) !== key), receipt] }));
     return true;
   }
 
-  async function submit(attempt: PendingDeletion, auth: LoginCredentials): Promise<DeletionStatus> {
-    const result = await deleteInstance(attempt.instanceId, auth);
+  async function submit(attempt: PendingDeletion, auth: LoginCredentials, firstRequest = false): Promise<DeletionStatus> {
+    let result: Awaited<ReturnType<typeof deleteInstance>>;
+    try {
+      result = await deleteInstance(attempt.instanceId, auth);
+    } catch (error) {
+      const responseError = error as { status?: number; response?: { status?: number } } | null;
+      const status = responseError?.status ?? responseError?.response?.status;
+      if (firstRequest && typeof status === 'number' && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status)) {
+        forget(attempt, (item) => item.startedAt === attempt.startedAt && !item.operationId);
+      }
+      throw error;
+    }
     if (result.status === 'completed') {
       removeCompleted({ ...attempt, operationId: result.operationId ?? attempt.operationId });
       return 'completed';
@@ -123,14 +156,15 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
     pending: readPendingDeletions(),
     requestDeletion: async (instance) => {
       const auth = useAuthStore.getState();
-      const attempt = { apiUrl: auth.apiUrl, instanceId: instance.id, instanceName: instance.instanceName };
-      const key = receiptKey(attempt);
+      const fresh = { apiUrl: auth.apiUrl, instanceId: instance.id, instanceName: instance.instanceName, startedAt: Date.now() };
+      const key = receiptKey(fresh);
       const existing = readReceipt(key) ?? get().pending.find((item) => receiptKey(item) === key);
-      if (existing?.operationId && !deletionConfirmed(existing)) {
+      if (existing?.operationId && !matchingCompletion(existing)) {
         return existing.reconciliationRequired ? 'reconciliation' : 'pending';
       }
+      const attempt = existing && !existing.operationId ? existing : fresh;
       remember(attempt, true);
-      return submit(attempt, auth);
+      return submit(attempt, auth, attempt === fresh);
     },
     checkDeletion: async (receipt) => {
       const auth = useAuthStore.getState();
@@ -156,14 +190,19 @@ if (typeof window !== 'undefined') {
       return;
     }
     if (key.startsWith(completionPrefix) && event.newValue !== null) {
-      useInstanceDeletionStore.setState(({ pending }) => ({ pending: pending.filter((item) => completionKey(item) !== key) }));
+      const completedAt = Number(event.newValue);
+      useInstanceDeletionStore.setState(({ pending }) => ({
+        pending: pending.filter((item) => item.startedAt > completedAt || (item.operationId
+          ? completionKey(item) !== key
+          : !key.startsWith(`${completionPrefix}${receiptAddress(item)}:`))),
+      }));
       return;
     }
     if (!key.startsWith(receiptPrefix)) return;
     const receipt = readReceipt(key);
     useInstanceDeletionStore.setState(({ pending }) => {
       const remaining = pending.filter((item) => receiptKey(item) !== key);
-      return { pending: receipt && !deletionConfirmed(receipt) ? [...remaining, receipt] : remaining };
+      return { pending: receipt && !matchingCompletion(receipt) ? [...remaining, receipt] : remaining };
     });
   });
 }

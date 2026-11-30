@@ -22,6 +22,10 @@ interface InstancesStore {
   clearError: () => void;
 }
 
+let nextFetch = 0;
+let lastApplied = 0;
+let foregroundFetch = 0;
+
 const useInstancesStore = create<InstancesStore>()((set) => ({
   instances: [],
   isLoading: false,
@@ -29,25 +33,30 @@ const useInstancesStore = create<InstancesStore>()((set) => ({
 
   // Fetch all instances from API
   fetchInstances: async ({ background = false } = {}) => {
-    if (!background) set({ isLoading: true, error: null });
+    const fetchId = ++nextFetch;
+    if (!background) {
+      foregroundFetch = fetchId;
+      set({ isLoading: true, error: null });
+    }
     try {
       const instances = await instancesApi.fetchInstances();
-      set({ instances });
+      if (fetchId > lastApplied) {
+        lastApplied = fetchId;
+        set({ instances });
+      }
     } catch (error) {
       console.error('Failed to fetch instances:', error);
-      set({
-        error:
-          error instanceof Error
-            ? error.message
-            : 'Erro ao buscar instâncias',
-      });
+      if (fetchId > lastApplied) {
+        set({ error: error instanceof Error ? error.message : 'Erro ao buscar instâncias' });
+      }
     } finally {
-      if (!background) set({ isLoading: false });
+      if (foregroundFetch === fetchId) set({ isLoading: false });
     }
   },
 
   // Add a new instance to the store
   addInstance: (instance: Instance) => {
+    lastApplied = ++nextFetch;
     set((state) => ({
       instances: [...state.instances, instance],
     }));
@@ -55,6 +64,7 @@ const useInstancesStore = create<InstancesStore>()((set) => ({
 
   // Update an existing instance
   updateInstance: (instanceName: string, updates: Partial<Instance>) => {
+    lastApplied = ++nextFetch;
     set((state) => ({
       instances: state.instances.map((instance) =>
         instance.instanceName === instanceName
@@ -66,6 +76,7 @@ const useInstancesStore = create<InstancesStore>()((set) => ({
 
   // Remove an instance from the store
   removeInstance: (instanceId: string) => {
+    lastApplied = ++nextFetch;
     set((state) => ({
       instances: state.instances.filter(
         (instance) => instance.id !== instanceId

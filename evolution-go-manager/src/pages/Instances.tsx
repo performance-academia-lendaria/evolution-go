@@ -403,10 +403,13 @@ export default function Instances() {
           instance: instanceWithQr,
         });
       } catch {
-        // QR might be expired, just update with fetched data
+        const pairingCode = qrcodeModal.instance.qrcode?.pairingCode;
         setQrcodeModal({
           isOpen: true,
-          instance: { ...updatedInstance, qrcode: qrcodeModal.instance.qrcode },
+          instance: {
+            ...updatedInstance,
+            qrcode: pairingCode ? { ...updatedInstance.qrcode, pairingCode } : updatedInstance.qrcode,
+          },
         });
       }
     } catch (error) {

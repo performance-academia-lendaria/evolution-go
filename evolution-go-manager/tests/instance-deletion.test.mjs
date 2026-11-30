@@ -63,9 +63,11 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
     if (path === '/instance/pair') return json(200, { message: 'success', data: { PairingCode: 'ABCD-1234' } });
     if (path === '/instance/qr' && qrData) {
       const reads = requests.filter(({ path }) => path === '/instance/qr').length;
-      return json(200, { message: 'success', data: typeof qrData === 'function' ? qrData(reads) : qrData });
+      const data = typeof qrData === 'function' ? qrData(reads) : qrData;
+      return data ? json(200, { message: 'success', data }) : json(404, { error: 'QR Code expirado' });
     }
     if (selected && path.startsWith('/instance/delete/') && request.method === 'DELETE') {
+      if (initialDelete === 'rejected') return json(405, { error: 'Exclusão rejeitada' });
       deleted.add(selected.id);
       if (initialDelete === 'legacy') return json(200, { message: 'success' });
       if (initialDelete === 'needs-review') {
@@ -101,7 +103,11 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
     }));
   }, `${origin}${apiPrefix}`);
   context.setDefaultTimeout(6000);
-  return { origin, context, page: await context.newPage(), requests, setReceiptStatus: (status) => { receiptStatus = status; } };
+  return {
+    origin, context, page: await context.newPage(), requests,
+    setReceiptStatus: (status) => { receiptStatus = status; },
+    restoreInstances: () => { deleted.clear(); receiptStatus = 202; },
+  };
 }
 
 async function prepareDelete(page, target = instance) {
@@ -281,6 +287,73 @@ test('shows when the server requires reconciliation before unlinking', async (t)
   assert.equal(await page.getByText('Desvinculação pendente', { exact: true }).count(), 0);
 });
 
+test('tracks a new unlink after the same instance returns in a server restore', async (t) => {
+  const { origin, page, setReceiptStatus, restoreInstances } = await openManager(t);
+  await deleteFromList(page, origin);
+  setReceiptStatus(200);
+  await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
+  await page.getByText(`Instância ${instance.name} removida com sucesso!`, { exact: true }).waitFor();
+  restoreInstances();
+  await deleteFromList(page, origin);
+  await page.getByText('Desvinculação pendente', { exact: true }).waitFor();
+  assert.equal(await page.getByText(/removida com sucesso/).count(), 0);
+});
+
+test('does not retain an attempt that the server definitively rejected', async (t) => {
+  const { origin, page } = await openManager(t, { initialDelete: 'rejected' });
+  await deleteFromList(page, origin);
+  await page.getByText('Exclusão rejeitada', { exact: true }).waitFor();
+  await page.reload();
+  await page.getByRole('heading', { name: instance.name }).waitFor();
+  assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
+  assert.ok(await page.getByRole('button', { name: 'Remover instância' }).isEnabled());
+});
+
+test('removes a completed receipt even if browser storage rejects the completion marker', async (t) => {
+  const { origin, page, setReceiptStatus } = await openManager(t);
+  await deleteFromList(page, origin);
+  await page.getByText('Desvinculação pendente', { exact: true }).waitFor();
+  await page.evaluate(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith('evolution-instance-deletion-completed:')) {
+        throw new DOMException('Storage quota exceeded', 'QuotaExceededError');
+      }
+      return setItem.call(this, key, value);
+    };
+  });
+  setReceiptStatus(200);
+  await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
+  await page.getByText(`Instância ${instance.name} removida com sucesso!`, { exact: true }).waitFor();
+  await page.reload();
+  await page.getByText('Nenhuma instância encontrada', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
+});
+
+test('ignores a background list snapshot taken before confirmed deletion', async (t) => {
+  const { origin, page } = await openManager(t, { initialDelete: 'legacy' });
+  await page.clock.install();
+  await page.goto(`${origin}/manager/instances`);
+  const action = await prepareDelete(page);
+  const { promise: captured, resolve: capture } = deferred();
+  const { promise: release, resolve: send } = deferred();
+  t.after(send);
+  await page.route('**/instance/all', async (route) => {
+    const response = await route.fetch();
+    capture();
+    await release;
+    await route.fulfill({ response });
+  });
+  await page.clock.fastForward(5100);
+  await captured;
+  await action.click();
+  await page.getByText(`Instância ${instance.name} removida com sucesso!`, { exact: true }).waitFor();
+  const background = page.waitForResponse((response) => new URL(response.url()).pathname === '/instance/all');
+  send();
+  await (await background).finished();
+  await assert.rejects(page.getByRole('heading', { name: instance.name }).waitFor({ timeout: 900 }), { name: 'TimeoutError' });
+});
+
 test('rejects an unexpected receipt address without reporting success', async (t) => {
   const { origin, page, requests } = await openManager(t, { initialDelete: 'malformed' });
   await deleteFromList(page, origin);
@@ -326,4 +399,16 @@ test('keeps the phone pairing code while refreshing the QR image', async (t) => 
   await page.clock.fastForward(10_500);
   await dialog.locator('img[alt="QR Code"][src$="#2"]').waitFor();
   await dialog.getByText('ABCD-1234', { exact: true }).waitFor();
+});
+
+test('replaces an expired QR when the server cannot refresh it', async (t) => {
+  const qrcode = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const { origin, page } = await openManager(t, { qrData: (reads) => reads === 1 ? { qrcode } : undefined });
+  await page.clock.install();
+  await openPairing(page, origin);
+  const dialog = page.getByRole('dialog', { name: 'Conectar WhatsApp' });
+  await dialog.getByAltText('QR Code').waitFor();
+  await page.clock.fastForward(10_500);
+  await dialog.getByText('Aguardando QR Code...', { exact: true }).waitFor();
+  assert.equal(await dialog.getByAltText('QR Code').count(), 0);
 });
