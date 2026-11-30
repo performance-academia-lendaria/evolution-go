@@ -55,6 +55,9 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 	}, historyRevocationReason.String()); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := repo.PromoteQRLogoutIntent(ctx, owner, &instance_repository.QRLogoutIntentCursor{}); err != nil {
+		t.Fatal(err)
+	}
 	connReady := make(chan *websocket.Conn, 1)
 	upgrader := websocket.Upgrader{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,8 +87,11 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 	}
 	expireClaim := func() {
 		t.Helper()
-		if err := db.Exec("UPDATE qr_history_revocations SET notification_due_at = statement_timestamp() WHERE instance_id = ?", instanceID).Error; err != nil {
-			t.Fatal(err)
+		lease := db.Exec(`UPDATE qr_history_revocations SET notification_due_at = statement_timestamp()
+			WHERE instance_id = ? AND notification_completed_at IS NULL AND notification_claim_id IS NOT NULL
+			AND isfinite(notification_due_at)`, instanceID)
+		if lease.Error != nil || lease.RowsAffected != 1 {
+			t.Fatalf("the pending logout lost its retry lease: %v", lease.Error)
 		}
 	}
 	connectedProducer := websocket_producer.NewWebsocketProducer(logger)
@@ -112,9 +118,10 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 	if claimed, err := connectedWorker.deliverNextQRLogout(ctx, owner); err != nil || !claimed {
 		t.Fatalf("the worker with a subscriber did not complete the logout: %v", err)
 	}
-	expireClaim()
-	if claimed, err := connectedWorker.deliverNextQRLogout(ctx, owner); err != nil || claimed {
-		t.Fatalf("the completed logout was claimed again: %v", err)
+	var completed bool
+	if err := db.Raw(`SELECT notification_completed_at IS NOT NULL AND notification_due_at IS NULL AND notification_claim_id IS NULL
+		FROM qr_history_revocations WHERE instance_id = ?`, instanceID).Scan(&completed).Error; err != nil || !completed {
+		t.Fatalf("the successful WebSocket delivery did not complete the notice: %v", err)
 	}
 	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
