@@ -89,7 +89,7 @@ func checkLogoutWebSocketRetryAcrossWorkers(t *testing.T, db *gorm.DB) {
 		t.Helper()
 		lease := db.Exec(`UPDATE qr_history_revocations SET notification_due_at = statement_timestamp()
 			WHERE instance_id = ? AND notification_completed_at IS NULL AND notification_claim_id IS NOT NULL
-			AND isfinite(notification_due_at)`, instanceID)
+			AND isfinite(notification_due_at) AND notification_due_at > statement_timestamp()`, instanceID)
 		if lease.Error != nil || lease.RowsAffected != 1 {
 			t.Fatalf("the pending logout lost its retry lease: %v", lease.Error)
 		}
