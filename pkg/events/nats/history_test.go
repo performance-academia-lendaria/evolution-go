@@ -494,6 +494,12 @@ func checkLogoutRetainsTLS(t *testing.T, distinct bool) {
 }
 
 func TestLogoutKeepsTLSAfterOrdinaryConnectionCloses(t *testing.T) {
+	t.Run("nats scheme", func(t *testing.T) { checkLogoutKeepsTLSAfterClose(t, "nats://") })
+	t.Run("scheme-less seed", func(t *testing.T) { checkLogoutKeepsTLSAfterClose(t, "") })
+}
+
+func checkLogoutKeepsTLSAfterClose(t *testing.T, scheme string) {
+	t.Helper()
 	certificate := httptest.NewTLSServer(http.NotFoundHandler())
 	defer certificate.Close()
 	trust := x509.NewCertPool()
@@ -504,7 +510,7 @@ func TestLogoutKeepsTLSAfterOrdinaryConnectionCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	endpoint := "nats://" + listener.Addr().String()
+	endpoint := scheme + listener.Addr().String()
 	oldEncrypted := serveTLSFixture(listener, certificate.TLS, true)
 	ordinary, err := nats.Connect(endpoint, func(options *nats.Options) error {
 		options.TLSConfig = &tls.Config{RootCAs: trust}
@@ -587,26 +593,9 @@ func TestLogoutUsesVerifiedTLSNameOfDiscoveredPeerWithMultipleSeeds(t *testing.T
 
 func checkDiscoveredPeerTLSName(t *testing.T, scheme string) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certificate, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
+	serverTLS, certificate := dnsOnlyTLSFixture(t)
 	trust := x509.NewCertPool()
 	trust.AddCert(certificate)
-	serverTLS := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 
 	seed, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -633,9 +622,46 @@ func checkDiscoveredPeerTLSName(t *testing.T, scheme string) {
 	if !ordinary.IsConnected() {
 		t.Fatal("ordinary connection did not reach the first TLS seed")
 	}
+	serveTLSFixture(discovered, serverTLS, true)
+	reconnectToTLSFixture(t, ordinary, seed, discovered)
+
+	serveTLSFixture(discovered, serverTLS, true)
+	verifiedName := producer.verifiedServerName.Swap(nil)
+	ctxWithoutName, cancelWithoutName := context.WithTimeout(t.Context(), time.Second)
+	defer cancelWithoutName()
+	if err := producer.PublishLogout(ctxWithoutName, "fixture.logout", []byte("test"), "fixture"); err == nil {
+		t.Fatal("certificate without an IP SAN was accepted without the verified hostname")
+	}
+	producer.verifiedServerName.Store(verifiedName)
+	checkLogoutWithDiscoveredTLSName(t, producer, discovered, serverTLS)
+}
+
+func dnsOnlyTLSFixture(t *testing.T) (*tls.Config, *x509.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}, certificate
+}
+
+func reconnectToTLSFixture(t *testing.T, ordinary *nats.Conn, seed, discovered net.Listener) {
+	t.Helper()
 	reconnected := ordinary.StatusChanged(nats.CONNECTED)
 	_ = seed.Close()
-	serveTLSFixture(discovered, serverTLS, true)
 	if err := ordinary.ForceReconnect(); err != nil {
 		t.Fatal(err)
 	}
@@ -644,25 +670,52 @@ func checkDiscoveredPeerTLSName(t *testing.T, scheme string) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("ordinary connection did not reach the discovered TLS peer")
 	}
-	if current, err := parseNATSEndpoint(ordinary.ConnectedUrl()); err != nil || current.Host != discovered.Addr().String() {
+	if current, err := parseNATSEndpoint(ordinary.ConnectedUrl()); err != nil || current.Port() != strconv.Itoa(discovered.Addr().(*net.TCPAddr).Port) {
 		t.Fatal("ordinary connection did not fail over to the discovered peer")
 	}
+}
 
+func checkLogoutWithDiscoveredTLSName(t *testing.T, producer *natsProducer, discovered net.Listener, serverTLS *tls.Config) {
+	t.Helper()
 	serveTLSFixture(discovered, serverTLS, true)
-	verifiedName := producer.verifiedServerName.Swap(nil)
-	ctxWithoutName, cancelWithoutName := context.WithTimeout(context.Background(), time.Second)
-	defer cancelWithoutName()
-	if err := producer.PublishLogout(ctxWithoutName, "fixture.logout", []byte("test"), "fixture"); err == nil {
-		t.Fatal("certificate without an IP SAN was accepted without the verified hostname")
-	}
-	producer.verifiedServerName.Store(verifiedName)
-
-	serveTLSFixture(discovered, serverTLS, true)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	if err := producer.PublishLogout(ctx, "fixture.logout", []byte("test"), "fixture"); err != nil {
 		t.Fatalf("logout publisher did not reuse the verified hostname: %v", err)
 	}
+}
+
+func TestLogoutUsesVerifiedTLSNameOfPeerDiscoveredThroughSingleSeed(t *testing.T) {
+	ip := httptest.NewTLSServer(http.NotFoundHandler())
+	defer ip.Close()
+	dnsTLS, dnsCertificate := dnsOnlyTLSFixture(t)
+	trust := x509.NewCertPool()
+	trust.AddCert(ip.Certificate())
+	trust.AddCert(dnsCertificate)
+	var listeners []net.Listener
+	for range 3 {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+		listeners = append(listeners, listener)
+	}
+	seed, named, discovered := listeners[0], listeners[1], listeners[2]
+	serveTLSFixture(seed, ip.TLS, true, net.JoinHostPort("localhost", strconv.Itoa(named.Addr().(*net.TCPAddr).Port)))
+	producer := &natsProducer{url: "tls://" + seed.Addr().String()}
+	if err := producer.connect(nats.DontRandomize(), nats.ReconnectWait(time.Millisecond), func(options *nats.Options) error {
+		options.TLSConfig = &tls.Config{RootCAs: trust}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer producer.conn.Close()
+	serveTLSFixture(named, dnsTLS, true, discovered.Addr().String())
+	reconnectToTLSFixture(t, producer.conn, seed, named)
+	serveTLSFixture(discovered, dnsTLS, true)
+	reconnectToTLSFixture(t, producer.conn, named, discovered)
+	checkLogoutWithDiscoveredTLSName(t, producer, discovered, dnsTLS)
 }
 
 func TestMultiSeedObserverDoesNotForceTLSOnPlaintextBroker(t *testing.T) {

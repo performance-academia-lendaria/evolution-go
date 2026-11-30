@@ -136,9 +136,6 @@ func (p *natsProducer) natsTLSConfig(conn *nats.Conn) *tls.Config {
 
 func (p *natsProducer) observeTLS(options *nats.Options) error {
 	seeds := natsFallback(p.url, natsPeer{}, nil)
-	if len(seeds) <= 1 {
-		return nil
-	}
 	first, err := parseNATSEndpoint(seeds[0].url)
 	// nats.go starts TLS for a WebSocket whenever TLSConfig is present.
 	if err == nil && first.Scheme == "ws" && seeds[0].tls == nil {
@@ -522,7 +519,15 @@ func parseNATSEndpoint(endpoint string) (*url.URL, error) {
 func sameNATSDialTarget(endpoint, peer string) bool {
 	first, firstErr := parseNATSEndpoint(endpoint)
 	second, secondErr := parseNATSEndpoint(peer)
-	return firstErr == nil && secondErr == nil && first.Scheme == second.Scheme &&
+	if firstErr != nil || secondErr != nil {
+		return false
+	}
+	// A native NATS endpoint can negotiate TLS or be dialed explicitly with
+	// TLS. Callers check the connection's TLS policy separately.
+	sameTransport := first.Scheme == second.Scheme ||
+		first.Scheme == "nats" && second.Scheme == "tls" ||
+		first.Scheme == "tls" && second.Scheme == "nats"
+	return sameTransport &&
 		strings.EqualFold(first.Hostname(), second.Hostname()) && natsPort(first) == natsPort(second) &&
 		first.EscapedPath() == second.EscapedPath() && first.RawQuery == second.RawQuery
 }
