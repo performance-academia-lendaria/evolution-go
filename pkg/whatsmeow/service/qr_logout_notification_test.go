@@ -37,7 +37,7 @@ func checkLogoutWebSocketRetrySurvivesFailedWriteAndRestart(t *testing.T, db *go
 	logger := logger_wrapper.NewLoggerManager(cfg)
 	instance := &instance_model.Instance{
 		Id: instanceID.String(), Name: instanceID.String(), Token: instanceID.String(), ClientName: owner,
-		Jid: historyFixtureJID, Connected: true, Events: "CONNECTION", WebSocketEnable: "enabled",
+		Jid: "15555550101:42@s.whatsapp.net", Connected: true, Events: "CONNECTION", WebSocketEnable: "enabled",
 	}
 	if err := db.Create(instance).Error; err != nil {
 		t.Fatal(err)
