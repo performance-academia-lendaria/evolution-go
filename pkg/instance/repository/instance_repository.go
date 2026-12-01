@@ -299,7 +299,8 @@ func (i *instanceRepository) UpdateConnectionSettings(ctx context.Context, insta
 
 func (i *instanceRepository) RenewWebhookAuthorization(ctx context.Context, instanceID, owner, previous, next string) error {
 	result := i.db.WithContext(ctx).Model(&instance_model.Instance{}).
-		Where("id = ? AND client_name = ? AND webhook = ?", instanceID, owner, previous).
+		Where("id = ? AND client_name = ? AND webhook = ? AND connected = true AND jid <> ''",
+			instanceID, owner, previous).
 		Update("webhook", next)
 	if result.Error != nil {
 		return result.Error

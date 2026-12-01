@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -72,6 +73,24 @@ func webhookAuthority(target *url.URL) (string, uint16, bool) {
 	return hostname, uint16(port), hostname != "" && port > 0 && err == nil
 }
 
+// CallbackSigningFingerprint identifies the configured HTTPS receiver and key
+// to host administrators without returning the shared signing key.
+func CallbackSigningFingerprint(origin, key string) string {
+	signer, err := newWebhookSigner(origin, key)
+	if err != nil || signer == nil {
+		return ""
+	}
+	host := signer.hostname
+	if signer.port != 443 {
+		host = net.JoinHostPort(host, strconv.Itoa(int(signer.port)))
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	mac := hmac.New(sha256.New, signer.key)
+	mac.Write([]byte("evolution-go-callback-readiness-v1\nhttps://" + host + signer.path))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func stripWebhookAuthorization(target *url.URL) {
 	parts := strings.Split(target.RawQuery, "&")
 	remaining := parts[:0]
@@ -92,6 +111,22 @@ func webhookLogURL(raw string) string {
 	}
 	stripWebhookAuthorization(target)
 	return target.Redacted()
+}
+
+// DestinationIdentity is the stored delivery address without its renewable
+// callback authorization. Other URL components keep their original identity.
+func DestinationIdentity(raw string) string {
+	if split := strings.IndexByte(raw, '?'); split >= 0 {
+		target, err := url.Parse(raw)
+		if err == nil {
+			before := target.RawQuery
+			stripWebhookAuthorization(target)
+			if target.RawQuery != before {
+				return target.String()
+			}
+		}
+	}
+	return raw
 }
 
 func (s *webhookSigner) sign(req *http.Request, body []byte, sourceInstanceID string, now time.Time) {

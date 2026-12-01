@@ -13,6 +13,7 @@ import (
 	"gorm.io/gorm"
 
 	config "github.com/evolution-foundation/evolution-go/pkg/config"
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_service "github.com/evolution-foundation/evolution-go/pkg/instance/service"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
@@ -205,11 +206,17 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 // @Failure 401 {object} gin.H
 // @Router /instance/qr-provisioning [get]
 func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
+	signingFingerprint := webhook_producer.CallbackSigningFingerprint(
+		i.config.WebhookSigningOrigin, i.config.WebhookSigningSecret,
+	)
 	data := gin.H{
 		"exactConnect":                 true,
 		"qrCommands":                   3,
 		"ready":                        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
-		"webhookCallbackAuthorization": i.config.WebhookSigningOrigin != "" && i.config.WebhookSigningSecret != "",
+		"webhookCallbackAuthorization": signingFingerprint != "",
+	}
+	if signingFingerprint != "" {
+		data["webhookCallbackFingerprint"] = signingFingerprint
 	}
 	if fingerprint := i.defaultProxyFingerprint(); fingerprint != "" {
 		data["proxyFingerprint"] = fingerprint

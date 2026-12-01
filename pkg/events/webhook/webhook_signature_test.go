@@ -20,6 +20,10 @@ const (
 )
 
 func TestWebhookSignerMatchesReceiverContract(t *testing.T) {
+	const advertised = "bcf527cdc6aa8eab9171281f6fc7914c0c2ef8aff4b8f8560ea73b63bb8448d4"
+	if got := CallbackSigningFingerprint("https://api.example.test:0443/", signingKeyFixture); got != advertised {
+		t.Fatal("the advertised receiver and key do not match the consumer contract")
+	}
 	signer, err := newWebhookSigner("https://api.example.test/ingress/", signingKeyFixture)
 	if err != nil {
 		t.Fatal(err)
@@ -160,6 +164,18 @@ func TestWebhookRenewalPreservesReceiverAndProvider(t *testing.T) {
 				t.Errorf("allowed = %t, want %t", got, item.allowed)
 			}
 		})
+	}
+}
+
+func TestWebhookDestinationIdentityIgnoresOnlyAuthorization(t *testing.T) {
+	const endpoint = "https://api.example.test/whatsapp/webhook?service_provider_id=provider-test"
+	if got := DestinationIdentity(endpoint + "&" + webhookAuthorization + "=" + signingAuthorizationFixture); got != endpoint {
+		t.Fatal("the callback authorization changed the delivery identity")
+	}
+	producer := &webhookProducer{url: endpoint}
+	authorized := endpoint + "&" + webhookAuthorization + "=" + signingAuthorizationFixture
+	if endpoints := producer.HistoryDestinations(authorized); len(endpoints) != 1 || endpoints[0] != authorized {
+		t.Fatal("a matching global address replaced or duplicated the authorized callback")
 	}
 }
 

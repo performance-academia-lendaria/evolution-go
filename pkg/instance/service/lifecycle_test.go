@@ -345,6 +345,10 @@ func TestAdminRenewsWebhookAuthorizationWithoutRestartingPairing(t *testing.T) {
 			t.Fatalf("failed to refresh the webhook configuration while preserving the session: %v", err)
 		}
 	}
+	repo.stored.Connected = false
+	if _, _, _, err := svc.ConnectByID(request, id); !errors.Is(err, ErrInstanceWebhookConflict) {
+		t.Fatalf("renewal accepted an unfinished pairing: %v", err)
+	}
 }
 
 type legacyConnectRepository struct {

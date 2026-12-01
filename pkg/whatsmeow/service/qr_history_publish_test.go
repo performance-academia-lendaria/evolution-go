@@ -78,6 +78,7 @@ func TestQRHistoryPublisherDoesNotSkipHealthyRoutes(t *testing.T) {
 	if err := json.Unmarshal(saved, progress); err != nil {
 		t.Fatal(err)
 	}
+	instance.Webhook += "?evolution_go_authorization=renewed"
 	err = w.publishReceiptHistory(t.Context(), instance, "fixture-message", progress, send, save)
 	if !errors.Is(err, rabbitErr) || webhookCalls.Load() != 1 || globalCalls != 1 {
 		t.Fatalf("the retry redelivered to a destination that already confirmed: %v", err)

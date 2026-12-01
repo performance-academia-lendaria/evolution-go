@@ -246,7 +246,7 @@ func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instanc
 		return nil, "", "", gorm.ErrRecordNotFound
 	}
 	if data.RenewWebhookAuthorization {
-		if !webhook_producer.CanRenewWebhookAuthorization(i.config.WebhookSigningOrigin,
+		if !instance.Connected || instance.Jid == "" || !webhook_producer.CanRenewWebhookAuthorization(i.config.WebhookSigningOrigin,
 			i.config.WebhookSigningSecret, instance.Id, instance.Webhook, data.WebhookUrl) {
 			return nil, "", "", ErrInstanceWebhookConflict
 		}
@@ -257,10 +257,8 @@ func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instanc
 		); err != nil {
 			return nil, "", "", err
 		}
-		if instance.Connected {
-			if err := i.whatsmeowService.UpdateInstanceSettings(instance.Id); err != nil {
-				return nil, "", "", err
-			}
+		if err := i.whatsmeowService.UpdateInstanceSettings(instance.Id); err != nil {
+			return nil, "", "", err
 		}
 		instance.Webhook = data.WebhookUrl
 		return instance, instance.Jid, instance.Events, nil

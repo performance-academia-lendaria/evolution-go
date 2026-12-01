@@ -75,7 +75,7 @@ func (p *webhookProducer) Produce(
 }
 
 func (p *webhookProducer) HistoryDestinations(instanceURL string) []string {
-	if p.url == "" || p.url == instanceURL {
+	if p.url == "" || DestinationIdentity(p.url) == DestinationIdentity(instanceURL) {
 		return []string{instanceURL}
 	}
 	return []string{p.url, instanceURL}

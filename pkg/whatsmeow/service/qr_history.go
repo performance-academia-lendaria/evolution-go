@@ -9,6 +9,7 @@ import (
 	"time"
 
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
@@ -413,7 +414,7 @@ func (w *whatsmeowService) publishReceiptHistory(ctx context.Context, instance *
 				deliveryErr = errors.Join(deliveryErr, errors.New("history webhook cannot confirm delivery"))
 			} else {
 				for _, endpoint := range webhook.HistoryDestinations(instance.Webhook) {
-					attempt("webhook", endpoint, "", func(ctx context.Context) error {
+					attempt("webhook", webhook_producer.DestinationIdentity(endpoint), "", func(ctx context.Context) error {
 						return webhook.DeliverHistory(ctx, payload, endpoint, eventID)
 					})
 				}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
@@ -421,6 +422,9 @@ func logoutPayload(instance *instance_model.Instance, onConnect *bool) ([]byte, 
 func (w *whatsmeowService) logoutDestinations(instance *instance_model.Instance) []logoutDestination {
 	var destinations []logoutDestination
 	add := func(kind, endpoint, address string, send logoutSend) {
+		if kind == "webhook" {
+			endpoint = webhook_producer.DestinationIdentity(endpoint)
+		}
 		key := fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+endpoint+"\x00"+address)))
 		destinations = append(destinations, logoutDestination{key: key, webhook: kind == "webhook", send: send})
 	}
