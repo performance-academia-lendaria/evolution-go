@@ -27,10 +27,11 @@ const (
 var webhookProviderID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 type webhookSigner struct {
-	hostname string
-	port     uint16
-	path     string
-	key      []byte
+	hostname    string
+	port        uint16
+	path        string
+	key         []byte
+	previousKey []byte
 }
 
 func newWebhookSigner(origin, secret string) (*webhookSigner, error) {
@@ -72,11 +73,16 @@ func webhookAuthority(target *url.URL) (string, uint16, bool) {
 }
 
 func stripWebhookAuthorization(target *url.URL) {
-	query := target.Query()
-	if query.Has(webhookAuthorization) {
-		query.Del(webhookAuthorization)
-		target.RawQuery = query.Encode()
+	parts := strings.Split(target.RawQuery, "&")
+	remaining := parts[:0]
+	for _, part := range parts {
+		key, _, _ := strings.Cut(part, "=")
+		decoded, err := url.QueryUnescape(key)
+		if err != nil || decoded != webhookAuthorization {
+			remaining = append(remaining, part)
+		}
 	}
+	target.RawQuery = strings.Join(remaining, "&")
 }
 
 func webhookLogURL(raw string) string {
@@ -89,46 +95,77 @@ func webhookLogURL(raw string) string {
 }
 
 func (s *webhookSigner) sign(req *http.Request, body []byte, sourceInstanceID string, now time.Time) {
-	query, err := url.ParseQuery(req.URL.RawQuery)
-	authorizations := query[webhookAuthorization]
-	if len(authorizations) != 0 {
-		stripWebhookAuthorization(req.URL)
-	}
-	if s == nil || req.Method != http.MethodPost || req.URL.Scheme != "https" ||
-		req.URL.User != nil || req.URL.EscapedPath() != s.path {
+	defer stripWebhookAuthorization(req.URL)
+	if s == nil || req.Method != http.MethodPost || !req.URL.Query().Has(webhookAuthorization) {
 		return
 	}
-	hostname, port, valid := webhookAuthority(req.URL)
-	providers := query["service_provider_id"]
-	if !valid || hostname != s.hostname || port != s.port || err != nil || len(query) != 2 ||
-		len(authorizations) != 1 || len(providers) != 1 || !webhookProviderID.MatchString(providers[0]) {
-		return
-	}
-
 	var event struct {
 		InstanceID string `json:"instanceId"`
 	}
 	if json.Unmarshal(body, &event) != nil || (sourceInstanceID != "" && sourceInstanceID != event.InstanceID) {
 		return
 	}
-	instance, err := uuid.Parse(event.InstanceID)
-	if err != nil || instance.String() != event.InstanceID {
-		return
-	}
-	authorization, err := hex.DecodeString(authorizations[0])
-	if err != nil || len(authorization) != sha256.Size {
-		return
-	}
-	binding := hmac.New(sha256.New, s.key)
-	binding.Write([]byte("evolution-go-callback-v1\n" + providers[0] + "\n" + event.InstanceID))
-	if !hmac.Equal(authorization, binding.Sum(nil)) {
+	providerID := s.authorizedProvider(req.URL, event.InstanceID)
+	if providerID == "" {
 		return
 	}
 
 	timestamp := strconv.FormatInt(now.Unix(), 10)
 	mac := hmac.New(sha256.New, s.key)
-	mac.Write([]byte("evolution-go-webhook-v1\n" + timestamp + "\n" + providers[0] + "\n"))
+	mac.Write([]byte("evolution-go-webhook-v1\n" + timestamp + "\n" + providerID + "\n"))
 	mac.Write(body)
 	req.Header.Set(webhookTimestamp, timestamp)
 	req.Header.Set(webhookSignature, "v1="+hex.EncodeToString(mac.Sum(nil)))
+}
+
+func (s *webhookSigner) authorizedProvider(target *url.URL, instanceID string) string {
+	if target.Scheme != "https" || target.User != nil || target.EscapedPath() != s.path {
+		return ""
+	}
+	hostname, port, valid := webhookAuthority(target)
+	query, err := url.ParseQuery(target.RawQuery)
+	providers, authorizations := query["service_provider_id"], query[webhookAuthorization]
+	if !valid || hostname != s.hostname || port != s.port || err != nil || len(query) != 2 ||
+		len(authorizations) != 1 || len(providers) != 1 || !webhookProviderID.MatchString(providers[0]) {
+		return ""
+	}
+	instance, err := uuid.Parse(instanceID)
+	if err != nil || instance.String() != instanceID {
+		return ""
+	}
+	authorization, err := hex.DecodeString(authorizations[0])
+	if err != nil || len(authorization) != sha256.Size {
+		return ""
+	}
+	if matchesCallbackAuthorization(s.key, providers[0], instanceID, authorization) ||
+		matchesCallbackAuthorization(s.previousKey, providers[0], instanceID, authorization) {
+		return providers[0]
+	}
+	return ""
+}
+
+// CanRenewWebhookAuthorization permits changing only the authorization of an
+// existing callback. Replacement credentials must use the current key.
+func CanRenewWebhookAuthorization(origin, key, instanceID, previousURL, nextURL string) bool {
+	signer, err := newWebhookSigner(origin, key)
+	if err != nil || signer == nil {
+		return false
+	}
+	previous, previousErr := url.Parse(previousURL)
+	next, nextErr := url.Parse(nextURL)
+	if previousErr != nil || nextErr != nil || signer.authorizedProvider(next, instanceID) == "" {
+		return false
+	}
+	stripWebhookAuthorization(previous)
+	stripWebhookAuthorization(next)
+	return previous.String() == next.String()
+}
+
+func matchesCallbackAuthorization(key []byte, providerID, instanceID string, authorization []byte) bool {
+	if len(key) == 0 {
+		return false
+	}
+	binding := hmac.New(sha256.New, key)
+	binding.Write([]byte("evolution-go-callback-v1\n" + providerID + "\n" + instanceID))
+	return hmac.Equal(authorization, binding.Sum(nil))
 }

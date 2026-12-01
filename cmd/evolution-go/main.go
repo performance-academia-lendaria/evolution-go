@@ -160,8 +160,8 @@ func newEventProducers(config *config.Config, conn *amqp.Connection, recovering 
 
 	webhookProducer, err := webhook_producer.NewWebhookProducerWithSigning(
 		config.WebhookUrl, loggerWrapper,
-		os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_ORIGIN),
-		os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_SECRET),
+		config.WebhookSigningOrigin, config.WebhookSigningSecret,
+		config.WebhookSigningPreviousSecret,
 	)
 	if err != nil {
 		logger.LogFatal("Webhook signing configuration: %v", err)

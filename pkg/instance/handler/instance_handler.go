@@ -206,9 +206,10 @@ func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
 // @Router /instance/qr-provisioning [get]
 func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 	data := gin.H{
-		"exactConnect": true,
-		"qrCommands":   3,
-		"ready":        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
+		"exactConnect":                 true,
+		"qrCommands":                   3,
+		"ready":                        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
+		"webhookCallbackAuthorization": i.config.WebhookSigningOrigin != "" && i.config.WebhookSigningSecret != "",
 	}
 	if fingerprint := i.defaultProxyFingerprint(); fingerprint != "" {
 		data["proxyFingerprint"] = fingerprint

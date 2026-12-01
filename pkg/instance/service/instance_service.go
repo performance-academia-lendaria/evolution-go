@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	event_types "github.com/evolution-foundation/evolution-go/pkg/internal/event_types"
@@ -86,13 +87,14 @@ type CreateStruct struct {
 }
 
 type ConnectStruct struct {
-	WebhookUrl      string   `json:"webhookUrl"`
-	Subscribe       []string `json:"subscribe"`
-	Immediate       bool     `json:"immediate"`
-	Phone           string   `json:"phone"`
-	RabbitmqEnable  string   `json:"rabbitmqEnable"`
-	WebSocketEnable string   `json:"websocketEnable"`
-	NatsEnable      string   `json:"natsEnable"`
+	WebhookUrl                string   `json:"webhookUrl"`
+	Subscribe                 []string `json:"subscribe"`
+	Immediate                 bool     `json:"immediate"`
+	Phone                     string   `json:"phone"`
+	RabbitmqEnable            string   `json:"rabbitmqEnable"`
+	WebSocketEnable           string   `json:"websocketEnable"`
+	NatsEnable                string   `json:"natsEnable"`
+	RenewWebhookAuthorization bool     `json:"renewWebhookAuthorization"`
 }
 
 type StatusStruct struct {
@@ -243,6 +245,26 @@ func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instanc
 	if instance.ClientName != i.config.ClientName {
 		return nil, "", "", gorm.ErrRecordNotFound
 	}
+	if data.RenewWebhookAuthorization {
+		if !webhook_producer.CanRenewWebhookAuthorization(i.config.WebhookSigningOrigin,
+			i.config.WebhookSigningSecret, instance.Id, instance.Webhook, data.WebhookUrl) {
+			return nil, "", "", ErrInstanceWebhookConflict
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := i.instanceRepository.RenewWebhookAuthorization(
+			ctx, instance.Id, instance.ClientName, instance.Webhook, data.WebhookUrl,
+		); err != nil {
+			return nil, "", "", err
+		}
+		if instance.Connected {
+			if err := i.whatsmeowService.UpdateInstanceSettings(instance.Id); err != nil {
+				return nil, "", "", err
+			}
+		}
+		instance.Webhook = data.WebhookUrl
+		return instance, instance.Jid, instance.Events, nil
+	}
 	if instance.Webhook != "" && instance.Webhook != "disabled" && instance.Webhook != data.WebhookUrl {
 		return nil, "", "", ErrInstanceWebhookConflict
 	}
@@ -250,6 +272,9 @@ func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instanc
 }
 
 func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error) {
+	if data.RenewWebhookAuthorization {
+		return nil, "", "", ErrInstanceWebhookConflict
+	}
 	return i.connect(data, instance, false)
 }
 

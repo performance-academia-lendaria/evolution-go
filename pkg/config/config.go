@@ -3,6 +3,7 @@ package config
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"strconv"
@@ -12,11 +13,16 @@ import (
 	"github.com/gomessguii/logger"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	gormLogger "gorm.io/gorm/logger"
 
 	config_env "github.com/evolution-foundation/evolution-go/pkg/config/env"
 )
 
 type Config struct {
+	WebhookSigningOrigin         string
+	WebhookSigningSecret         string
+	WebhookSigningPreviousSecret string
+
 	PostgresAuthDB       string
 	postgresUsersDB      string
 	PostgresHost         string
@@ -167,7 +173,12 @@ func (c *Config) CreateUsersDB() (*gorm.DB, error) {
 
 	db, err := gorm.Open(
 		postgres.Open(dbDSN),
-		&gorm.Config{},
+		&gorm.Config{Logger: gormLogger.New(log.New(os.Stdout, "\r\n", log.LstdFlags), gormLogger.Config{
+			SlowThreshold:        200 * time.Millisecond,
+			LogLevel:             gormLogger.Warn,
+			ParameterizedQueries: true,
+			Colorful:             true,
+		})},
 	)
 	if err != nil {
 		return nil, err
@@ -372,6 +383,10 @@ func Load() *Config {
 	}
 
 	config := &Config{
+		WebhookSigningOrigin:         os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_ORIGIN),
+		WebhookSigningSecret:         os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_SECRET),
+		WebhookSigningPreviousSecret: os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_PREVIOUS_SECRET),
+
 		PostgresAuthDB:       database.PostgresAuthDB,
 		postgresUsersDB:      database.postgresUsersDB,
 		DatabaseSaveMessages: databaseSaveMessages == "true",

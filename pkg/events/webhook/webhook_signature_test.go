@@ -109,6 +109,60 @@ func TestWebhookSignerNormalizesHostAndPort(t *testing.T) {
 	}
 }
 
+func TestWebhookSignerUsesTheCurrentKeyWithPreviousAuthorization(t *testing.T) {
+	const currentKey = "synthetic-replacement-delivery-key"
+	producer, err := NewWebhookProducerWithSigning("", nil, "https://api.example.test", currentKey, signingKeyFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := producer.(*webhookProducer).signer
+	req, err := http.NewRequest(http.MethodPost, "https://api.example.test/whatsapp/webhook"+signingQueryFixture, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer.sign(req, []byte(signingMessageFixture), signingInstanceFixture, time.Unix(1795000000, 0))
+	if req.Header.Get(webhookSignature) == "" || req.Header.Get(webhookSignature) ==
+		"v1=a72a768e871dfa6d8096d9a3bfc1ecd7e643f51e07e22a5afe93e8e0437ef69d" {
+		t.Fatal("the previous authorization did not produce a current transport signature")
+	}
+}
+
+func TestMalformedCallbackQueryDoesNotExposeAuthorization(t *testing.T) {
+	const destination = "https://api.example.test/whatsapp/webhook" + signingQueryFixture + "%zz"
+	req, err := http.NewRequest(http.MethodPost, destination, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signer *webhookSigner
+	signer.sign(req, []byte(signingMessageFixture), signingInstanceFixture, time.Unix(1795000000, 0))
+	if req.URL.RawQuery != "service_provider_id=provider-test" ||
+		webhookLogURL(destination) != "https://api.example.test/whatsapp/webhook?service_provider_id=provider-test" {
+		t.Fatal("malformed callback exposed the authorization")
+	}
+}
+
+func TestWebhookRenewalPreservesReceiverAndProvider(t *testing.T) {
+	const origin = "https://api.example.test"
+	const endpoint = origin + "/whatsapp/webhook"
+	authorized := endpoint + signingQueryFixture
+	for _, item := range []struct {
+		name, instanceID, before, after string
+		allowed                         bool
+	}{
+		{"add authorization", signingInstanceFixture, endpoint + "?service_provider_id=provider-test", authorized, true},
+		{"repeat authorized update", signingInstanceFixture, authorized, authorized, true},
+		{"change provider", signingInstanceFixture, endpoint + "?service_provider_id=other", authorized, false},
+		{"change receiver", signingInstanceFixture, "https://other.example.test/whatsapp/webhook" + signingQueryFixture, authorized, false},
+		{"wrong instance", "10000000-0000-4000-8000-000000000002", authorized, authorized, false},
+	} {
+		t.Run(item.name, func(t *testing.T) {
+			if got := CanRenewWebhookAuthorization(origin, signingKeyFixture, item.instanceID, item.before, item.after); got != item.allowed {
+				t.Errorf("allowed = %t, want %t", got, item.allowed)
+			}
+		})
+	}
+}
+
 func TestSignedWebhookRetryPreservesTheBodyAndIdempotencyKey(t *testing.T) {
 	const body = `{"event":"LoggedOut","instanceId":"` + signingInstanceFixture + `"}`
 	const key = "fixture-event"

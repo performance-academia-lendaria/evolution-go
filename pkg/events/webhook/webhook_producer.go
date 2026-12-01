@@ -37,11 +37,17 @@ func NewWebhookProducer(
 func NewWebhookProducerWithSigning(
 	url string,
 	loggerWrapper *logger_wrapper.LoggerManager,
-	signingOrigin, signingSecret string,
+	signingOrigin, signingSecret, previousSigningSecret string,
 ) (producer_interfaces.Producer, error) {
 	signer, err := newWebhookSigner(signingOrigin, signingSecret)
 	if err != nil {
 		return nil, err
+	}
+	if previousSigningSecret != "" {
+		if signer == nil || len(previousSigningSecret) < 32 {
+			return nil, errors.New("webhook signature overlap requires a current and previous key")
+		}
+		signer.previousKey = []byte(previousSigningSecret)
 	}
 	return &webhookProducer{url: url, loggerWrapper: loggerWrapper, signer: signer}, nil
 }

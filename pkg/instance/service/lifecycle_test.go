@@ -292,6 +292,61 @@ func TestExactConnectRequiresAnOwningHost(t *testing.T) {
 	}
 }
 
+type webhookRenewalRepository struct {
+	lifecycleRepository
+	stored instance_model.Instance
+}
+
+func (r *webhookRenewalRepository) GetInstanceByID(string) (*instance_model.Instance, error) {
+	current := r.stored
+	return &current, nil
+}
+
+func (r *webhookRenewalRepository) RenewWebhookAuthorization(_ context.Context, id, owner, previous, next string) error {
+	if id != r.stored.Id || owner != r.stored.ClientName || previous != r.stored.Webhook {
+		return instance_repository.ErrInstanceWebhookConflict
+	}
+	r.stored.Webhook = next
+	return nil
+}
+
+type webhookRenewalRuntime struct {
+	whatsmeow_service.WhatsmeowService
+	refreshed string
+}
+
+func (r *webhookRenewalRuntime) UpdateInstanceSettings(id string) error {
+	r.refreshed = id
+	return nil
+}
+
+func TestAdminRenewsWebhookAuthorizationWithoutRestartingPairing(t *testing.T) {
+	const origin = "https://api.example.test"
+	const id = "10000000-0000-4000-8000-000000000001"
+	const previous = origin + "/whatsapp/webhook?service_provider_id=provider-test"
+	const next = previous + "&evolution_go_authorization=62128dce11dee90e7ffdf03b5768c00e59086d81798dcd6e70ac814b5b295974"
+	repo := &webhookRenewalRepository{stored: instance_model.Instance{
+		Id: id, ClientName: "host", Connected: true, Webhook: previous,
+		Jid: "fixture-device", Events: "MESSAGE",
+	}}
+	runtime := &webhookRenewalRuntime{}
+	svc := instances{config: &config.Config{
+		ClientName: "host", WebhookSigningOrigin: origin,
+		WebhookSigningSecret: "synthetic-evolution-delivery-secret",
+	}, instanceRepository: repo, whatsmeowService: runtime}
+	request := &ConnectStruct{WebhookUrl: next, RenewWebhookAuthorization: true}
+	if _, _, _, err := svc.Connect(request, &repo.stored); !errors.Is(err, ErrInstanceWebhookConflict) {
+		t.Fatalf("instance-token route accepted administrative renewal: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		updated, jid, events, err := svc.ConnectByID(request, id)
+		if err != nil || updated.Webhook != next || jid != "fixture-device" || events != "MESSAGE" ||
+			runtime.refreshed != id || !repo.stored.Connected {
+			t.Fatalf("failed to refresh the webhook configuration while preserving the session: %v", err)
+		}
+	}
+}
+
 type legacyConnectRepository struct {
 	lifecycleRepository
 	configured instance_model.Instance
