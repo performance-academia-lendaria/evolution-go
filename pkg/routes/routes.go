@@ -44,7 +44,7 @@ func CORS(c *gin.Context) {
 	c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
 	c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
 	c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-	c.Writer.Header().Set("Access-Control-Allow-Headers", "Origin, Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, Accept, Cache-Control, X-Requested-With, apikey, ApiKey, "+instance_handler.QRProxyHeader)
+	c.Writer.Header().Set("Access-Control-Allow-Headers", "Origin, Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, Accept, Cache-Control, X-Requested-With, apikey, ApiKey, "+instance_handler.QRProxyHeader+", "+auth_middleware.ExpectedInstanceIDHeader)
 	c.Writer.Header().Set("Access-Control-Expose-Headers", "Content-Length, Location")
 	if c.Request.Method == http.MethodOptions {
 		c.AbortWithStatus(http.StatusOK)

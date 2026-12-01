@@ -26,3 +26,18 @@ func TestCORSExposesTheDeletionReceiptLocation(t *testing.T) {
 		t.Fatal("the cross-origin response did not expose the receipt location")
 	}
 }
+
+func TestCORSAllowsTheExpectedInstanceIDHeader(t *testing.T) {
+	router := gin.New()
+	router.Use(CORS)
+	request := httptest.NewRequest(http.MethodOptions, "/send/text", nil)
+	request.Header.Set("Origin", "https://fixture.test")
+	request.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	request.Header.Set("Access-Control-Request-Headers", "apikey,x-evolution-instance-id")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	headers := strings.ToLower(response.Header().Get("Access-Control-Allow-Headers"))
+	if !strings.Contains(headers, "x-evolution-instance-id") {
+		t.Fatal("the cross-origin preflight did not allow the expected instance ID")
+	}
+}

@@ -3,6 +3,7 @@ package auth_middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -30,18 +31,21 @@ func TestAuthRejectsExpectedInstanceAfterTokenMoves(t *testing.T) {
 	})
 
 	for name, c := range map[string]struct {
-		expected string
+		expected []string
 		status   int
 	}{
-		"token moved":        {"58053d2c-c977-49b2-8d3f-9df5706ac667", http.StatusConflict},
-		"unchanged instance": {currentID, http.StatusNoContent},
-		"legacy caller":      {"", http.StatusNoContent},
+		"token moved":        {[]string{"58053d2c-c977-49b2-8d3f-9df5706ac667"}, http.StatusConflict},
+		"unchanged instance": {[]string{currentID}, http.StatusNoContent},
+		"uppercase UUID":     {[]string{strings.ToUpper(currentID)}, http.StatusNoContent},
+		"missing UUID":       {[]string{""}, http.StatusBadRequest},
+		"repeated header":    {[]string{currentID, currentID}, http.StatusBadRequest},
+		"legacy caller":      {nil, http.StatusNoContent},
 	} {
 		t.Run(name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/send/text", nil)
 			req.Header.Set("apikey", "synthetic-instance-token")
-			if c.expected != "" {
-				req.Header.Set("X-Evolution-Instance-ID", c.expected)
+			for _, value := range c.expected {
+				req.Header.Add("X-Evolution-Instance-ID", value)
 			}
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
