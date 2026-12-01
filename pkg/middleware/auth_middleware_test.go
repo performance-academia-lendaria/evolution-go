@@ -38,6 +38,7 @@ func TestAuthRejectsExpectedInstanceAfterTokenMoves(t *testing.T) {
 		"unchanged instance": {[]string{currentID}, http.StatusNoContent},
 		"uppercase UUID":     {[]string{strings.ToUpper(currentID)}, http.StatusNoContent},
 		"missing UUID":       {[]string{""}, http.StatusBadRequest},
+		"invalid delimiters": {[]string{"[" + currentID + "]"}, http.StatusBadRequest},
 		"repeated header":    {[]string{currentID, currentID}, http.StatusBadRequest},
 		"legacy caller":      {nil, http.StatusNoContent},
 	} {

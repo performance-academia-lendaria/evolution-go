@@ -35,7 +35,7 @@ func (m middleware) Auth(ctx *gin.Context) {
 	}
 	if values := ctx.Request.Header.Values(ExpectedInstanceIDHeader); len(values) != 0 {
 		expected, err := uuid.Parse(values[0])
-		if len(values) != 1 || err != nil {
+		if len(values) != 1 || len(values[0]) != 36 || err != nil {
 			ctx.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid expected instance id"})
 			return
 		}
