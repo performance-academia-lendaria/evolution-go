@@ -109,6 +109,7 @@ func (p *webhookProducer) DeliverLogoutWithRequestFence(ctx context.Context, pay
 
 func (p *webhookProducer) deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper) error {
 	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		stripWebhookAuthorization(req.URL)
 		if via[0].Header.Get(webhookSignature) != "" ||
 			len(via) >= 5 || req.Method != http.MethodPost || req.Response == nil ||
 			(req.Response.StatusCode != http.StatusTemporaryRedirect && req.Response.StatusCode != http.StatusPermanentRedirect) {
@@ -130,7 +131,7 @@ func (p *webhookProducer) deliverConfirmedWebhook(ctx context.Context, payload [
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", key)
-	p.signer.sign(req, payload, time.Now())
+	p.signer.sign(req, payload, "", time.Now())
 	resp, err := client.Do(req)
 	if err != nil {
 		var fence *webhookFenceError
@@ -166,39 +167,39 @@ func effectivePort(target *url.URL) string {
 }
 
 func (p *webhookProducer) sendWebhookWithRetry(url string, body []byte, maxRetries int, retryInterval time.Duration, userID string) {
+	logURL := webhookLogURL(url)
 	for i := 0; i < maxRetries; i++ {
 		err, responseBody, statusCode := p.sendWebhook(url, body, userID)
 		if err == nil {
-			p.loggerWrapper.GetLogger(userID).LogInfo("[%s] webhook sent successfully - url: %s, status: %d, response: %s", userID, url, statusCode, string(responseBody))
+			p.loggerWrapper.GetLogger(userID).LogInfo("[%s] webhook sent successfully - url: %s, status: %d, response: %s", userID, logURL, statusCode, string(responseBody))
 			return
 		}
-		p.loggerWrapper.GetLogger(userID).LogWarn("[%s] webhook failed - url: %s, attempt: %d, error: %v", userID, url, i+1, err)
+		p.loggerWrapper.GetLogger(userID).LogWarn("[%s] webhook failed - url: %s, attempt: %d, error: %v", userID, logURL, i+1, err)
 
 		time.Sleep(retryInterval)
 	}
-	p.loggerWrapper.GetLogger(userID).LogError("[%s] webhook failed after maximum retries - url: %s", userID, url)
+	p.loggerWrapper.GetLogger(userID).LogError("[%s] webhook failed after maximum retries - url: %s", userID, logURL)
 }
 
 func (p *webhookProducer) sendWebhook(url string, body []byte, userID string) (error, []byte, int) {
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(body))
 	if err != nil {
-		return err, nil, 0
+		return errors.New("invalid webhook destination"), nil, 0
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	p.signer.sign(req, body, time.Now())
+	p.signer.sign(req, body, userID, time.Now())
 
 	client := &http.Client{}
-	if p.signer != nil {
-		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			if via[0].Header.Get(webhookSignature) != "" {
-				return http.ErrUseLastResponse
-			}
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			return nil
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		stripWebhookAuthorization(req.URL)
+		if via[0].Header.Get(webhookSignature) != "" {
+			return http.ErrUseLastResponse
 		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
 	}
 	resp, err := client.Do(req)
 	if err != nil {

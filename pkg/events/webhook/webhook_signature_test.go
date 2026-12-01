@@ -11,23 +11,32 @@ import (
 	"time"
 )
 
-const signingKeyFixture = "synthetic-evolution-delivery-secret"
+const (
+	signingKeyFixture           = "synthetic-evolution-delivery-secret"
+	signingInstanceFixture      = "10000000-0000-4000-8000-000000000001"
+	signingAuthorizationFixture = "62128dce11dee90e7ffdf03b5768c00e59086d81798dcd6e70ac814b5b295974"
+	signingQueryFixture         = "?service_provider_id=provider-test&" + webhookAuthorization + "=" + signingAuthorizationFixture
+	signingMessageFixture       = `{"event": "Message", "instanceId": "` + signingInstanceFixture + `"}`
+)
 
 func TestWebhookSignerMatchesReceiverContract(t *testing.T) {
 	signer, err := newWebhookSigner("https://api.example.test/ingress/", signingKeyFixture)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := []byte(`{"event": "Message", "instanceId": "fixture"}`)
-	destination := "https://api.example.test/ingress/whatsapp/webhook?service_provider_id=provider-test"
+	body := []byte(signingMessageFixture)
+	destination := "https://api.example.test/ingress/whatsapp/webhook" + signingQueryFixture
 	req, err := http.NewRequest(http.MethodPost, destination, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer.sign(req, body, time.Unix(1795000000, 0))
-	const signature = "v1=c31b102796c8a6c0fde350e03f7e65d1a898aa62c84421c6ae8eb04f185b1d68"
+	signer.sign(req, body, signingInstanceFixture, time.Unix(1795000000, 0))
+	const signature = "v1=a72a768e871dfa6d8096d9a3bfc1ecd7e643f51e07e22a5afe93e8e0437ef69d"
 	if req.Header.Get(webhookTimestamp) != "1795000000" || req.Header.Get(webhookSignature) != signature {
 		t.Fatal("webhook signature does not match the documented receiver contract")
+	}
+	if req.URL.RawQuery != "service_provider_id=provider-test" {
+		t.Fatal("the receiver should not receive the callback authorization")
 	}
 }
 
@@ -37,26 +46,71 @@ func TestWebhookSignerLimitsTheDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, destination := range []string{
-		"http://api.example.test/whatsapp/webhook?service_provider_id=fixture",
-		"https://other.example.test/whatsapp/webhook?service_provider_id=fixture",
-		"https://api.example.test:8443/whatsapp/webhook?service_provider_id=fixture",
-		"https://api.example.test/other?service_provider_id=fixture",
+		"http://api.example.test/whatsapp/webhook" + signingQueryFixture,
+		"https://other.example.test/whatsapp/webhook" + signingQueryFixture,
+		"https://api.example.test:8443/whatsapp/webhook" + signingQueryFixture,
+		"https://api.example.test/other" + signingQueryFixture,
 		"https://api.example.test/whatsapp/webhook",
-		"https://api.example.test/whatsapp/webhook?service_provider_id=first&service_provider_id=second",
+		"https://api.example.test/whatsapp/webhook" + signingQueryFixture + "&service_provider_id=second",
 	} {
 		req, err := http.NewRequest(http.MethodPost, destination, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		signer.sign(req, []byte("fixture"), time.Unix(1795000000, 0))
+		signer.sign(req, []byte(signingMessageFixture), signingInstanceFixture, time.Unix(1795000000, 0))
 		if req.Header.Get(webhookSignature) != "" || req.Header.Get(webhookTimestamp) != "" {
 			t.Errorf("signed an unauthorized target %s", destination)
 		}
 	}
 }
 
+func TestWebhookSignerRequiresProviderAndInstanceAuthorization(t *testing.T) {
+	signer, err := newWebhookSigner("https://api.example.test", signingKeyFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const endpoint = "https://api.example.test/whatsapp/webhook"
+	const other = "10000000-0000-4000-8000-000000000002"
+	for _, item := range []struct{ name, query, body, source string }{
+		{"missing authorization", "?service_provider_id=provider-test", signingMessageFixture, signingInstanceFixture},
+		{"wrong provider", "?service_provider_id=other&" + webhookAuthorization + "=" + signingAuthorizationFixture, signingMessageFixture, signingInstanceFixture},
+		{"wrong instance in body", signingQueryFixture, `{"instanceId":"` + other + `"}`, other},
+		{"wrong producer instance", signingQueryFixture, signingMessageFixture, other},
+	} {
+		t.Run(item.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, endpoint+item.query, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signer.sign(req, []byte(item.body), item.source, time.Unix(1795000000, 0))
+			if req.Header.Get(webhookSignature) != "" || req.URL.Query().Has(webhookAuthorization) {
+				t.Fatal("unauthorized callback was signed or leaked the authorization")
+			}
+		})
+	}
+}
+
+func TestWebhookSignerNormalizesHostAndPort(t *testing.T) {
+	signer, err := newWebhookSigner("https://bücher.example.test:0443", signingKeyFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost,
+		"https://xn--bcher-kva.example.test/whatsapp/webhook"+signingQueryFixture, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer.sign(req, []byte(signingMessageFixture), signingInstanceFixture, time.Unix(1795000000, 0))
+	if req.Header.Get(webhookSignature) == "" {
+		t.Fatal("the canonical TLS authority did not match")
+	}
+	if _, err := newWebhookSigner("https://api.example.test:65536", signingKeyFixture); err == nil {
+		t.Fatal("accepted an out-of-range port")
+	}
+}
+
 func TestSignedWebhookRetryPreservesTheBodyAndIdempotencyKey(t *testing.T) {
-	const body = `{"event":"LoggedOut"}`
+	const body = `{"event":"LoggedOut","instanceId":"` + signingInstanceFixture + `"}`
 	const key = "fixture-event"
 	var attempts atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -67,6 +121,9 @@ func TestSignedWebhookRetryPreservesTheBodyAndIdempotencyKey(t *testing.T) {
 		attempt := attempts.Add(1)
 		if r.Header.Get(webhookSignature) == "" || r.Header.Get(webhookTimestamp) == "" {
 			t.Error("webhook request did not include signature headers")
+		}
+		if r.URL.RawQuery != "service_provider_id=provider-test" {
+			t.Error("webhook request included the authorization")
 		}
 		if attempt == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -80,7 +137,7 @@ func TestSignedWebhookRetryPreservesTheBodyAndIdempotencyKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	producer := &webhookProducer{signer: signer}
-	endpoint := server.URL + "/whatsapp/webhook?service_provider_id=fixture"
+	endpoint := server.URL + "/whatsapp/webhook" + signingQueryFixture
 	transport := server.Client().Transport
 	if err := producer.deliverConfirmedWebhook(context.Background(), []byte(body), endpoint, key, transport); err == nil {
 		t.Fatal("a temporary failure was confirmed")
@@ -108,8 +165,8 @@ func TestSignedWebhookDoesNotFollowRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	producer := &webhookProducer{signer: signer}
-	endpoint := server.URL + "/whatsapp/webhook?service_provider_id=fixture"
-	if err := producer.deliverConfirmedWebhook(context.Background(), []byte("fixture"),
+	endpoint := server.URL + "/whatsapp/webhook" + signingQueryFixture
+	if err := producer.deliverConfirmedWebhook(context.Background(), []byte(signingMessageFixture),
 		endpoint, "event", server.Client().Transport); err == nil {
 		t.Fatal("a redirect was acknowledged as a signed delivery")
 	}
