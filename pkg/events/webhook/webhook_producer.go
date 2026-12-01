@@ -21,6 +21,7 @@ import (
 type webhookProducer struct {
 	url           string
 	loggerWrapper *logger_wrapper.LoggerManager
+	signer        *webhookSigner
 }
 
 func NewWebhookProducer(
@@ -31,6 +32,18 @@ func NewWebhookProducer(
 		url:           url,
 		loggerWrapper: loggerWrapper,
 	}
+}
+
+func NewWebhookProducerWithSigning(
+	url string,
+	loggerWrapper *logger_wrapper.LoggerManager,
+	signingOrigin, signingSecret string,
+) (producer_interfaces.Producer, error) {
+	signer, err := newWebhookSigner(signingOrigin, signingSecret)
+	if err != nil {
+		return nil, err
+	}
+	return &webhookProducer{url: url, loggerWrapper: loggerWrapper, signer: signer}, nil
 }
 
 func (p *webhookProducer) Produce(
@@ -65,7 +78,7 @@ func (p *webhookProducer) HistoryDestinations(instanceURL string) []string {
 // DeliverHistory reports the HTTP result so the history queue can retain a
 // failed destination and record confirmed ones independently.
 func (p *webhookProducer) DeliverHistory(ctx context.Context, payload []byte, endpoint string, key string) error {
-	return deliverConfirmedWebhook(ctx, payload, endpoint, key, nil)
+	return p.deliverConfirmedWebhook(ctx, payload, endpoint, key, nil)
 }
 
 func (p *webhookProducer) DeliverLogout(ctx context.Context, payload []byte, endpoint, key string, authorize func(func() error) error) error {
@@ -91,12 +104,13 @@ func (p *webhookProducer) DeliverLogoutWithRequestFence(ctx context.Context, pay
 		return authorize(requestReady.Load(), send)
 	})
 	defer transport.CloseIdleConnections()
-	return deliverConfirmedWebhook(ctx, payload, endpoint, key, transport)
+	return p.deliverConfirmedWebhook(ctx, payload, endpoint, key, transport)
 }
 
-func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper) error {
+func (p *webhookProducer) deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key string, transport http.RoundTripper) error {
 	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 || req.Method != http.MethodPost || req.Response == nil ||
+		if via[0].Header.Get(webhookSignature) != "" ||
+			len(via) >= 5 || req.Method != http.MethodPost || req.Response == nil ||
 			(req.Response.StatusCode != http.StatusTemporaryRedirect && req.Response.StatusCode != http.StatusPermanentRedirect) {
 			return http.ErrUseLastResponse
 		}
@@ -116,6 +130,7 @@ func deliverConfirmedWebhook(ctx context.Context, payload []byte, endpoint, key 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", key)
+	p.signer.sign(req, payload, time.Now())
 	resp, err := client.Do(req)
 	if err != nil {
 		var fence *webhookFenceError
@@ -171,8 +186,20 @@ func (p *webhookProducer) sendWebhook(url string, body []byte, userID string) (e
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	p.signer.sign(req, body, time.Now())
 
 	client := &http.Client{}
+	if p.signer != nil {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if via[0].Header.Get(webhookSignature) != "" {
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err, nil, 0

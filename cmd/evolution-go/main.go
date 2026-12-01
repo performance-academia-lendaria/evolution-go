@@ -158,7 +158,14 @@ func newEventProducers(config *config.Config, conn *amqp.Connection, recovering 
 		)
 	}
 
-	webhookProducer := webhook_producer.NewWebhookProducer(config.WebhookUrl, loggerWrapper)
+	webhookProducer, err := webhook_producer.NewWebhookProducerWithSigning(
+		config.WebhookUrl, loggerWrapper,
+		os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_ORIGIN),
+		os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_SECRET),
+	)
+	if err != nil {
+		logger.LogFatal("Webhook signing configuration: %v", err)
+	}
 	websocketProducer := websocket_producer.NewWebsocketProducer(loggerWrapper)
 
 	// Cria filas globais se o RabbitMQ global estiver habilitado

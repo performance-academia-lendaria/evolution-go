@@ -60,7 +60,7 @@ func TestLogoutFenceCoversEverySocketWrite(t *testing.T) {
 	result := make(chan error, 1)
 	go func() {
 		endpoint := "http://fixture.test/" + strings.Repeat("p", 4500)
-		result <- deliverConfirmedWebhook(ctx, []byte("fixture"), endpoint, "event-id", transport)
+		result <- (&webhookProducer{}).deliverConfirmedWebhook(ctx, []byte("fixture"), endpoint, "event-id", transport)
 	}()
 	select {
 	case <-started:
@@ -101,7 +101,7 @@ func TestLogoutFenceReleasesBeforeHTTP2Response(t *testing.T) {
 		return send()
 	})
 	defer transport.CloseIdleConnections()
-	if err := deliverConfirmedWebhook(ctx, []byte("fixture"), server.URL, "event-id", transport); err != nil {
+	if err := (&webhookProducer{}).deliverConfirmedWebhook(ctx, []byte("fixture"), server.URL, "event-id", transport); err != nil {
 		t.Fatal(err)
 	}
 }
