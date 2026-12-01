@@ -26,8 +26,12 @@ func (m middleware) Auth(ctx *gin.Context) {
 	}
 
 	instance, err := m.instanceService.GetInstanceByToken(token)
-	if err != nil {
+	if err != nil || instance == nil {
 		ctx.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "not authorized"})
+		return
+	}
+	if expected := ctx.GetHeader("X-Evolution-Instance-ID"); expected != "" && expected != instance.Id {
+		ctx.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "instance does not match expected id"})
 		return
 	}
 
