@@ -85,9 +85,11 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
       }
       if (initialDelete === 'malformed') return json(202, pending, { Location: 'https://unrelated.invalid/receipt' });
       if (initialDelete === 'no-location') return json(202, pending);
-      if (initialDelete === 'relative') return json(202, pending, {
-        Location: `../qr-delete/${selected.id}/${operationId}`,
-      });
+      if (initialDelete === 'relative') {
+        if (new URL(request.url, 'http://fixture').searchParams.get('receiptLocation') !== 'relative')
+          return json(400, { error: 'Preferência de recibo ausente' });
+        return json(202, pending, { Location: `../qr-delete/${selected.id}/${operationId}` });
+      }
       if (initialDelete === 'absolute') return json(202, pending, { Location: `${origin}${location}` });
       return json(202, pending, { Location: `${apiPrefix}/instance/qr-delete/${selected.id}/${operationId}` });
     }
@@ -234,7 +236,10 @@ test('follows a request-relative receipt under an API path prefix', async (t) =>
   const { origin, page, requests } = await openManager(t, { initialDelete: 'relative', apiPrefix: '/evo' });
   await page.goto(`${origin}/manager/instances`);
   await (await prepareDelete(page)).click();
-  await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
+  await Promise.all([
+    page.waitForResponse((response) => new URL(response.url()).pathname === `/evo${location}`),
+    page.getByRole('button', { name: 'Verificar desvinculação' }).click(),
+  ]);
   assert.ok(requests.some(({ path }) => path === `/evo${location}`));
 });
 
@@ -430,8 +435,8 @@ test('clears the pending entry when both tabs receive definitive rejections', as
   assert.equal(await second.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
 });
 
-test('checks an in-memory receipt if storage cannot save the larger record', async (t) => {
-  const { origin, page, requests, setReceiptStatus } = await openManager(t);
+test('checks an in-memory receipt if another tab removes the attempt during a quota error', async (t) => {
+  const { origin, context, page, requests, setReceiptStatus } = await openManager(t);
   await page.addInitScript(() => {
     const setItem = Storage.prototype.setItem;
     Storage.prototype.setItem = function (key, value) {
@@ -442,8 +447,25 @@ test('checks an in-memory receipt if storage cannot save the larger record', asy
     };
   });
   await deleteFromList(page, origin);
+  const verify = page.getByRole('button', { name: 'Verificar desvinculação' });
+  await verify.waitFor();
+  const second = await context.newPage();
+  await second.goto(`${origin}/manager/instances`);
+  const storageRemoved = page.evaluate(() => new Promise((resolve) => {
+    const observeRemoval = (event) => {
+      if (event.key?.startsWith('evolution-instance-deletion:') && event.newValue === null) {
+        window.removeEventListener('storage', observeRemoval);
+        resolve();
+      }
+    };
+    window.addEventListener('storage', observeRemoval);
+  }));
+  second.once('dialog', (dialog) => dialog.accept());
+  await second.getByRole('button', { name: 'Limpar acompanhamento' }).click();
+  await storageRemoved;
+  await second.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
   setReceiptStatus(200);
-  await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
+  await verify.click();
   await page.getByText(`Instância ${instance.name} removida com sucesso!`, { exact: true }).waitFor();
   assert.equal(requests.filter(({ method }) => method === 'DELETE').length, 1);
   assert.equal(requests.filter(({ method, path }) => method === 'GET' && path === location).length, 1);

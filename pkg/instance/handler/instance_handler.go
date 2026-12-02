@@ -505,6 +505,7 @@ func (i *instanceHandler) Info(ctx *gin.Context) {
 // @Produce json
 // @Param instanceId path string true "Instance Id"
 // @Success 200 {object} gin.H "Instance deleted successfully"
+// @Param receiptLocation query string false "Use relative for a receipt URL relative to this request"
 // @Success 202 {object} gin.H "WhatsApp unlink pending"
 // @Failure 400 {object} gin.H "Error on validation"
 // @Failure 500 {object} gin.H "Internal server error"
@@ -524,7 +525,12 @@ func (i *instanceHandler) Delete(ctx *gin.Context) {
 	}
 
 	if receipt.UnlinkPending {
-		ctx.Header("Location", "../qr-delete/"+url.PathEscape(instanceId)+"/"+receipt.OperationID)
+		path := "qr-delete/" + url.PathEscape(instanceId) + "/" + receipt.OperationID
+		location := "/instance/" + path
+		if ctx.Query("receiptLocation") == "relative" {
+			location = "../" + path
+		}
+		ctx.Header("Location", location)
 		respondQRDelete(ctx, receipt, nil)
 		return
 	}

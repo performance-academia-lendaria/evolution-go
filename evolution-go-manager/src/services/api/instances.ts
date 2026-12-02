@@ -313,7 +313,7 @@ export async function deleteInstance(instanceId: string, auth: LoginCredentials)
   const deletePath = `/instance/delete/${encodeURIComponent(instanceId)}`;
   const response = await apiClient.delete<{ message?: string; data?: DeleteReceipt }>(
     deletePath,
-    { baseURL: auth.apiUrl, headers: { apikey: auth.apiKey } },
+    { baseURL: auth.apiUrl, headers: { apikey: auth.apiKey }, params: { receiptLocation: 'relative' } },
   );
   if (response.status === 200 && response.data?.message === 'success') {
     const operationId = response.data.data?.operationId;

@@ -83,13 +83,17 @@ func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {
 	engine.DELETE("/instance/delete/:instanceId", handler.Delete)
 	engine.GET("/instance/qr-delete/:instanceId/:operationId", handler.ReadQRDelete)
 	engine.POST("/instance/qr-delete/:instanceId/:operationId", handler.DeleteQR)
-	call := func() *httptest.ResponseRecorder {
+	call := func(suffix string) *httptest.ResponseRecorder {
 		response := httptest.NewRecorder()
-		engine.ServeHTTP(response, httptest.NewRequest(http.MethodDelete, "/instance/delete/"+id, nil))
+		engine.ServeHTTP(response, httptest.NewRequest(http.MethodDelete, "/instance/delete/"+id+suffix, nil))
 		return response
 	}
-	response := call()
 	location := "/instance/qr-delete/" + id + "/" + instance_repository.LegacyQRDeleteOperationID(id)
+	legacy := call("")
+	if legacy.Code != http.StatusAccepted || legacy.Header().Get("Location") != location {
+		t.Fatalf("older Managers must receive the origin-relative receipt: %d %s", legacy.Code, legacy.Header().Get("Location"))
+	}
+	response := call("?receiptLocation=relative")
 	publicRequest := httptest.NewRequest(http.MethodDelete, "https://example.test/proxy/instance/delete/"+id, nil)
 	publicReceipt, err := publicRequest.URL.Parse(response.Header().Get("Location"))
 	if err != nil || response.Code != http.StatusAccepted || publicReceipt.Path != "/proxy"+location ||
@@ -110,7 +114,7 @@ func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {
 	}
 	service.unlinkPending = false
 	service.reconciliationRequired = false
-	if response := call(); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"message":"success"`) ||
+	if response := call(""); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"message":"success"`) ||
 		!strings.Contains(response.Body.String(), `"operationId":"`+instance_repository.LegacyQRDeleteOperationID(id)+`"`) {
 		t.Fatalf("completed deletion lost its legacy response: %d %s", response.Code, response.Body)
 	}

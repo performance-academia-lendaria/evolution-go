@@ -249,6 +249,10 @@ if (typeof window !== 'undefined') {
     if (!key.startsWith(receiptPrefix)) return;
     const receipt = readReceipt(key);
     useInstanceDeletionStore.setState(({ pending }) => {
+      const inMemory = pending.find((item) => receiptKey(item) === key);
+      if (!receipt && inMemory?.operationId && !matchingCompletion(inMemory)) {
+        return { pending };
+      }
       const remaining = pending.filter((item) => receiptKey(item) !== key);
       return { pending: receipt && !matchingCompletion(receipt) ? [...remaining, receipt] : remaining };
     });
