@@ -524,7 +524,7 @@ func (i *instanceHandler) Delete(ctx *gin.Context) {
 	}
 
 	if receipt.UnlinkPending {
-		ctx.Header("Location", "/instance/qr-delete/"+url.PathEscape(instanceId)+"/"+receipt.OperationID)
+		ctx.Header("Location", "../qr-delete/"+url.PathEscape(instanceId)+"/"+receipt.OperationID)
 		respondQRDelete(ctx, receipt, nil)
 		return
 	}

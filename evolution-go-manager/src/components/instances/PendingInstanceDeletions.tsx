@@ -8,6 +8,7 @@ export default function PendingInstanceDeletions({ receipts, onCompleted }: {
   onCompleted: (instanceId: string) => void;
 }) {
   const checkDeletion = useInstanceDeletionStore((state) => state.checkDeletion);
+  const dismissUnconfirmedDeletion = useInstanceDeletionStore((state) => state.dismissUnconfirmedDeletion);
   const [checking, setChecking] = useState<string>();
 
   const check = async (receipt: PendingDeletion) => {
@@ -48,11 +49,22 @@ export default function PendingInstanceDeletions({ receipts, onCompleted }: {
               <p className="text-sm text-muted-foreground">Peça ao responsável pelo servidor para revisar o recibo.</p>
             )}
           </div>
-          <Button variant="outline" size="sm" disabled={checking !== undefined} onClick={() => check(receipt)}>
-            {checking === receipt.instanceId ? 'Verificando...' :
-              !receipt.operationId ? 'Retomar exclusão' :
-                receipt.reconciliationRequired ? 'Consultar recibo' : 'Verificar desvinculação'}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            {!receipt.operationId && (
+              <Button variant="outline" size="sm" disabled={checking !== undefined} onClick={() => {
+                if (window.confirm('Limpar o acompanhamento neste navegador? Se o servidor aceitou o pedido, a exclusão pode continuar.')) {
+                  dismissUnconfirmedDeletion(receipt);
+                }
+              }}>
+                Limpar acompanhamento
+              </Button>
+            )}
+            <Button variant="outline" size="sm" disabled={checking !== undefined} onClick={() => check(receipt)}>
+              {checking === receipt.instanceId ? 'Verificando...' :
+                !receipt.operationId ? 'Retomar exclusão' :
+                  receipt.reconciliationRequired ? 'Consultar recibo' : 'Verificar desvinculação'}
+            </Button>
+          </div>
         </li>
       ))}
     </ul>

@@ -3262,16 +3262,21 @@ func (w *whatsmeowService) UpdateInstanceSettings(instanceId string) error {
 		}
 	}
 
-	settings := &ClientData{Instance: instance, Subscriptions: subscribedEvents}
+	settings := ClientData{}
 	if run != nil && run.ctx.Err() == nil {
-		run.data = settings
+		if run.data != nil {
+			settings = *run.data
+		}
+		run.data = &settings
 	}
+	settings.Instance = instance
+	settings.Subscriptions = subscribedEvents
 	myClient := w.myClientPointer.Get(instanceId)
 	if myClient == nil || (myClient.ctx != nil && myClient.ctx.Err() != nil) {
 		w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] MyClient not found in runtime, instance may not be connected", instanceId)
 		return fmt.Errorf("%s: %w", instanceId, ErrInstanceRuntimeUnavailable)
 	}
-	w.applyClientSettings(myClient, settings)
+	w.applyClientSettings(myClient, &settings)
 
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Instance settings and cache updated in runtime successfully", instanceId)
 	return nil

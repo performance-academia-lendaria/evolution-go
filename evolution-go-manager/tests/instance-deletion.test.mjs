@@ -85,6 +85,9 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
       }
       if (initialDelete === 'malformed') return json(202, pending, { Location: 'https://unrelated.invalid/receipt' });
       if (initialDelete === 'no-location') return json(202, pending);
+      if (initialDelete === 'relative') return json(202, pending, {
+        Location: `../qr-delete/${selected.id}/${operationId}`,
+      });
       if (initialDelete === 'absolute') return json(202, pending, { Location: `${origin}${location}` });
       return json(202, pending, { Location: `${apiPrefix}/instance/qr-delete/${selected.id}/${operationId}` });
     }
@@ -227,6 +230,14 @@ test('accepts an origin-relative receipt address behind an API path prefix', asy
   assert.equal(requests.filter(({ path }) => path === `${apiPrefix}${location}`).length, 1);
 });
 
+test('follows a request-relative receipt under an API path prefix', async (t) => {
+  const { origin, page, requests } = await openManager(t, { initialDelete: 'relative', apiPrefix: '/evo' });
+  await page.goto(`${origin}/manager/instances`);
+  await (await prepareDelete(page)).click();
+  await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
+  assert.ok(requests.some(({ path }) => path === `/evo${location}`));
+});
+
 test('keeps the instance list steady during a background fetch', async (t) => {
   const { origin, page } = await openManager(t);
   await page.clock.install();
@@ -288,6 +299,23 @@ test('recovers a committed deletion after losing the response and reopening the 
   await reopened.getByRole('button', { name: 'Retomar exclusão' }).click();
   await reopened.getByText('Desvinculação pendente', { exact: true }).waitFor();
   assert.equal(requests.filter(({ method }) => method === 'DELETE').length, 2);
+});
+
+test('dismisses a stranded unconfirmed attempt without sending a delete', async (t) => {
+  const { origin, context, page, requests } = await openManager(t);
+  await context.addInitScript(({ apiUrl, instanceId, instanceName }) => {
+    const submissionId = 'fixture-stranded';
+    const address = `${encodeURIComponent(apiUrl)}:${encodeURIComponent(instanceId)}`;
+    localStorage.setItem(`evolution-instance-deletion:${address}:${submissionId}`, JSON.stringify({
+      apiUrl, instanceId, instanceName, submissionId, startedAt: Date.now(),
+    }));
+  }, { apiUrl: origin, instanceId: instance.id, instanceName: instance.name });
+  await page.goto(`${origin}/manager/instances`);
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'Limpar acompanhamento' }).click();
+  await page.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
+  assert.equal(requests.some(({ method, path }) => method === 'DELETE' && path.includes('/instance/delete/')), false);
+  await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
 });
 
 test('reuses the durable recovery entry after multiple lost replies', async (t) => {

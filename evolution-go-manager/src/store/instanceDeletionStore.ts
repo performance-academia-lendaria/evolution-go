@@ -19,6 +19,7 @@ interface InstanceDeletionStore {
   pending: PendingDeletion[];
   requestDeletion: (instance: Pick<Instance, 'id' | 'instanceName'>) => Promise<DeletionStatus>;
   checkDeletion: (receipt: PendingDeletion) => Promise<DeletionStatus>;
+  dismissUnconfirmedDeletion: (receipt: PendingDeletion) => void;
 }
 
 const receiptPrefix = 'evolution-instance-deletion:';
@@ -191,6 +192,11 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
 
   return {
     pending: readStoredDeletions().filter((item) => !matchingCompletion(item)),
+    dismissUnconfirmedDeletion: (receipt) => {
+      if (receipt.apiUrl !== useAuthStore.getState().apiUrl || receipt.operationId) return;
+      forget((item) => receiptAddress(item) === receiptAddress(receipt) &&
+        !item.operationId && item.startedAt <= receipt.startedAt);
+    },
     requestDeletion: async (instance) => {
       const auth = useAuthStore.getState();
       const fresh = { apiUrl: auth.apiUrl, instanceId: instance.id, instanceName: instance.instanceName, ...newSubmission() };

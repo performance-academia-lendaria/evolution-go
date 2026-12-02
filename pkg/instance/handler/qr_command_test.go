@@ -90,13 +90,15 @@ func TestLegacyDeleteReturnsThePendingUnlinkReceipt(t *testing.T) {
 	}
 	response := call()
 	location := "/instance/qr-delete/" + id + "/" + instance_repository.LegacyQRDeleteOperationID(id)
-	if response.Code != http.StatusAccepted || response.Header().Get("Location") != location ||
+	publicRequest := httptest.NewRequest(http.MethodDelete, "https://example.test/proxy/instance/delete/"+id, nil)
+	publicReceipt, err := publicRequest.URL.Parse(response.Header().Get("Location"))
+	if err != nil || response.Code != http.StatusAccepted || publicReceipt.Path != "/proxy"+location ||
 		!strings.Contains(response.Body.String(), `"unlinkPending":true`) ||
 		!strings.Contains(response.Body.String(), `"unlinkReconciliationRequired":true`) {
 		t.Fatalf("legacy deletion hid its pending unlink: %d %s", response.Code, response.Body)
 	}
 	poll := httptest.NewRecorder()
-	engine.ServeHTTP(poll, httptest.NewRequest(http.MethodGet, response.Header().Get("Location"), nil))
+	engine.ServeHTTP(poll, httptest.NewRequest(http.MethodGet, strings.TrimPrefix(publicReceipt.Path, "/proxy"), nil))
 	if poll.Code != http.StatusAccepted || !strings.Contains(poll.Body.String(), `"unlinkPending":true`) ||
 		!strings.Contains(poll.Body.String(), `"unlinkReconciliationRequired":true`) {
 		t.Fatalf("the advertised receipt could not be read: %d %s", poll.Code, poll.Body)

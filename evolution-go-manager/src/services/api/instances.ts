@@ -310,8 +310,9 @@ function deleteReceiptPath(instanceId: string, operationId: string): string {
 }
 
 export async function deleteInstance(instanceId: string, auth: LoginCredentials): Promise<DeletionResult> {
+  const deletePath = `/instance/delete/${encodeURIComponent(instanceId)}`;
   const response = await apiClient.delete<{ message?: string; data?: DeleteReceipt }>(
-    `/instance/delete/${encodeURIComponent(instanceId)}`,
+    deletePath,
     { baseURL: auth.apiUrl, headers: { apikey: auth.apiKey } },
   );
   if (response.status === 200 && response.data?.message === 'success') {
@@ -325,7 +326,7 @@ export async function deleteInstance(instanceId: string, auth: LoginCredentials)
     if (location !== undefined && location !== path) {
       const baseUrl = `${auth.apiUrl.replace(/\/+$/, '')}/`;
       const expected = new URL(path.slice(1), baseUrl);
-      if (new URL(location, expected.origin).href !== expected.href) {
+      if (new URL(location, new URL(deletePath.slice(1), baseUrl)).href !== expected.href) {
         throw new Error('O endereço do recibo da exclusão é inválido.');
       }
     }

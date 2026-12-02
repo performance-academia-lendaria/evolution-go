@@ -1031,10 +1031,13 @@ func TestLegacyConnectRefreshesWorkerDuringStoreInitialization(t *testing.T) {
 		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) { return latest, nil }},
 		userInfoCache:      cache.New(time.Minute, time.Minute),
 	}
-	run := &clientRun{ctx: context.Background(), data: &ClientData{Instance: old}}
+	run := &clientRun{ctx: context.Background(), data: &ClientData{Instance: old, IsProxy: true, Phone: "5511000000000"}}
 	w.starts.Store(id, run)
 	if err := w.UpdateInstanceSettings(id); err == nil {
 		t.Fatal("fixture unexpectedly has a published client")
+	}
+	if run.data.Instance.Webhook != latest.Webhook || !run.data.IsProxy || run.data.Phone != "5511000000000" {
+		t.Fatal("settings refresh discarded startup transport or pairing options")
 	}
 	if err := w.StartInstance(id); err != nil {
 		t.Fatal(err)
