@@ -64,6 +64,12 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
     const selected = instances.find((item) => path === `/instance/info/${item.id}` || path === `/instance/delete/${item.id}`);
     if (selected && path.startsWith('/instance/info/') && !deleted.has(selected.id)) return json(200, { message: 'success', data: selected });
     if (path === '/instance/connect') return json(200, { message: 'success', data: {} });
+    if (path === '/instance/logout' && request.method === 'DELETE') {
+      if (new URL(request.url, 'http://fixture').searchParams.get('resetRejectedPairing') !== 'true') {
+        return json(409, { error: 'É preciso confirmar o novo pareamento' });
+      }
+      return json(200, { message: 'success' });
+    }
     if (path === '/instance/pair') return json(200, { message: 'success', data: { PairingCode: 'ABCD-1234' } });
     if (path === '/instance/qr' && qrData) {
       const reads = requests.filter(({ path }) => path === '/instance/qr').length;
@@ -517,6 +523,45 @@ async function openPairing(page, origin, phone) {
   if (phone) await page.getByLabel('Telefone para Pairing Code (opcional)').fill(phone);
   await page.locator('form').getByRole('button', { name: 'Conectar', exact: true }).click();
 }
+
+test('resets a rejected pairing only after confirmation and preserves the instance', async (t) => {
+  const { origin, page, requests } = await openManager(t, {
+    instances: [{ ...instance, disconnect_reason: '403: primary device was logged out' }],
+    qrData: { qrcode: 'data:image/png;base64,YQ==' },
+  });
+  await page.goto(`${origin}/manager/instances`);
+  await page.getByRole('button', { name: 'Conectar', exact: true }).click();
+  const reset = page.getByRole('button', { name: 'Refazer pareamento' });
+  page.once('dialog', (dialog) => dialog.dismiss());
+  await reset.click();
+  assert.equal(requests.some(({ path }) => path === '/instance/logout'), false);
+  page.once('dialog', (dialog) => dialog.accept());
+  await reset.click();
+  await page.getByRole('button', { name: 'Atualizar QR Code' }).waitFor();
+  assert.deepEqual(requests.filter(({ path }) => ['/instance/logout', '/instance/connect', '/instance/qr'].includes(path)), [
+    { method: 'DELETE', path: '/instance/logout' },
+    { method: 'GET', path: '/instance/qr' },
+  ]);
+});
+
+test('does not offer a passkey after a response takes longer than the remaining lifetime', async (t) => {
+  const proof = Buffer.from(JSON.stringify({ t: 'fixture-only', b: 'https://pairing.example.test' })).toString('base64url');
+  const { origin, page, context } = await openManager(t, {
+    qrData: {
+      passkeyStage: 'challenge', passkeyOpenUrl: `https://web.whatsapp.com/#wapk=${proof}`,
+      passkeyExpiresInMs: 60_000,
+    },
+  });
+  await page.clock.install();
+  await context.route('**/instance/qr', async (route) => {
+    const reply = await route.fetch();
+    await page.clock.fastForward(61_000);
+    await route.fulfill({ response: reply });
+  }, { times: 1 });
+  await openPairing(page, origin);
+  await page.getByText('A chave de acesso expirou. Atualize para tentar novamente.', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Abrir WhatsApp Web' }).count(), 0);
+});
 
 test('retains passkey pairing in the source build', async (t) => {
   const proof = Buffer.from(JSON.stringify({ t: 'fixture-only', b: 'https://pairing.example.test' })).toString('base64url');

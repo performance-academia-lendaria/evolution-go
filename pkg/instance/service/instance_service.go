@@ -257,7 +257,8 @@ func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instanc
 		); err != nil {
 			return nil, "", "", err
 		}
-		if err := i.whatsmeowService.UpdateInstanceSettings(instance.Id); err != nil {
+		if err := i.whatsmeowService.UpdateInstanceSettings(instance.Id); err != nil &&
+			!errors.Is(err, whatsmeow_service.ErrInstanceRuntimeUnavailable) {
 			return nil, "", "", err
 		}
 		instance.Webhook = data.WebhookUrl

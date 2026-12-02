@@ -363,6 +363,8 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 
 var ErrQRPairingPending = errors.New("device pairing still being persisted")
 
+var ErrInstanceRuntimeUnavailable = errors.New("instance worker is unavailable")
+
 func (w *whatsmeowService) retireClientForRestart(instanceID string) error {
 	if value, found := w.starts.Load(instanceID); found {
 		run := value.(*clientRun)
@@ -574,9 +576,11 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 		old := previous.(*clientRun)
 		if old.live() {
 			old.dataMu.Lock()
-			old.data = cd
-			if current := w.myClientPointer.Get(cd.Instance.Id); current != nil && refreshPublished &&
-				(current.ctx == nil || current.ctx.Err() == nil) {
+			current := w.myClientPointer.Get(cd.Instance.Id)
+			if current == nil {
+				old.data = cd
+			} else if refreshPublished && (current.ctx == nil || current.ctx.Err() == nil) {
+				old.data = cd
 				w.applyClientSettings(current, cd)
 			}
 			old.dataMu.Unlock()
@@ -1039,6 +1043,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			client.RemoveEventHandlers()
 
 			run.dataMu.Lock()
+			settings := *run.data.Instance
 			w.clientPointer.Delete(cd.Instance.Id)
 			w.myClientPointer.Delete(cd.Instance.Id)
 			run.dataMu.Unlock()
@@ -1082,7 +1087,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 				return
 			}
 
-			go w.CallWebhook(cd.Instance, queueName, values)
+			go w.CallWebhook(&settings, queueName, values)
 
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 				go mycli.sendQRGuardedGlobal(postMap["event"].(string), values)
@@ -2871,9 +2876,9 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 		err := w.natsProducer.Produce(queueName, jsonData, instance.NatsEnable, instance.Id)
 		if err != nil {
 			w.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to send message to nats: %s", instance.Id, err)
-			return
+		} else {
+			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to nats successfully", instance.Id)
 		}
-		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to nats successfully", instance.Id)
 	}
 
 	if instance.WebSocketEnable == "enabled" || instance.WebSocketEnable == "true" {
@@ -3232,11 +3237,11 @@ func (w *whatsmeowService) UpdateInstanceSettings(instanceId string) error {
 		return err
 	}
 
-	// Verifica se o MyClient existe
-	myClient := w.runtimeClient(instanceId)
-	if myClient == nil || (myClient.ctx != nil && myClient.ctx.Err() != nil) {
-		w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] MyClient not found in runtime, instance may not be connected", instanceId)
-		return fmt.Errorf("instance %s not found in runtime", instanceId)
+	var run *clientRun
+	if current, ok := w.starts.Load(instanceId); ok {
+		run = current.(*clientRun)
+		run.dataMu.Lock()
+		defer run.dataMu.Unlock()
 	}
 
 	// Atualiza as subscriptions se os eventos mudaram
@@ -3257,7 +3262,16 @@ func (w *whatsmeowService) UpdateInstanceSettings(instanceId string) error {
 		}
 	}
 
-	w.applyClientSettings(myClient, &ClientData{Instance: instance, Subscriptions: subscribedEvents})
+	settings := &ClientData{Instance: instance, Subscriptions: subscribedEvents}
+	if run != nil && run.ctx.Err() == nil {
+		run.data = settings
+	}
+	myClient := w.myClientPointer.Get(instanceId)
+	if myClient == nil || (myClient.ctx != nil && myClient.ctx.Err() != nil) {
+		w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] MyClient not found in runtime, instance may not be connected", instanceId)
+		return fmt.Errorf("%s: %w", instanceId, ErrInstanceRuntimeUnavailable)
+	}
+	w.applyClientSettings(myClient, settings)
 
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Instance settings and cache updated in runtime successfully", instanceId)
 	return nil

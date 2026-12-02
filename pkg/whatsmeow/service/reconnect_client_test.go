@@ -1044,6 +1044,30 @@ func TestLegacyConnectRefreshesWorkerDuringStoreInitialization(t *testing.T) {
 	}
 }
 
+func TestRuntimeRefreshKeepsLatestSettingsForShutdown(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	const id = "configured"
+	old := &instance_model.Instance{Id: id, Webhook: "https://old.invalid"}
+	latest := &instance_model.Instance{Id: id, Webhook: "https://new.invalid", Events: "MESSAGE"}
+	run := &clientRun{ctx: t.Context(), data: &ClientData{Instance: old}}
+	myClient := &MyClient{Instance: old, run: run, ctx: t.Context()}
+	w := &whatsmeowService{
+		loggerWrapper:   logger_wrapper.NewLoggerManager(cfg),
+		userInfoCache:   cache.New(time.Minute, time.Minute),
+		myClientPointer: runtime_registry.NewMap(map[string]*MyClient{id: myClient}),
+		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+			return latest, nil
+		}},
+	}
+	w.starts.Store(id, run)
+	if err := w.UpdateInstanceSettings(id); err != nil {
+		t.Fatal(err)
+	}
+	if run.data.Instance.Webhook != latest.Webhook || myClient.Instance.Webhook != latest.Webhook {
+		t.Fatal("the worker retained the old webhook for its shutdown notice")
+	}
+}
+
 func TestPairCommitKeepsInstanceWithoutAConnectedSocket(t *testing.T) {
 	w := &whatsmeowService{}
 	run := &clientRun{ctx: context.Background()}

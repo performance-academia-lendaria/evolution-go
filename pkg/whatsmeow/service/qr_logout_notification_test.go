@@ -24,10 +24,37 @@ import (
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/nats-io/nats.go"
 	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/gorm"
 )
+
+type eventRouteRecorder struct {
+	producer_interfaces.Producer
+	calls int
+	err   error
+}
+
+func (r *eventRouteRecorder) Produce(string, []byte, string, string) error {
+	r.calls++
+	return r.err
+}
+
+func TestEventReachesWebhookWhenNATSReconnectBufferIsFull(t *testing.T) {
+	natsRoute := &eventRouteRecorder{err: nats.ErrReconnectBufExceeded}
+	webhook := &eventRouteRecorder{}
+	service := &whatsmeowService{
+		natsProducer:    natsRoute,
+		webhookProducer: webhook,
+		loggerWrapper:   logger_wrapper.NewLoggerManager(&config.Config{LogDirectory: t.TempDir()}),
+	}
+	instance := &instance_model.Instance{Id: "fixture", NatsEnable: "enabled", Webhook: "https://example.test"}
+	service.sendToQueueOrWebhook(instance, "fixture.message", []byte("{}"))
+	if natsRoute.calls != 1 || webhook.calls != 1 {
+		t.Fatalf("attempts by destination = NATS %d and webhook %d, want one each", natsRoute.calls, webhook.calls)
+	}
+}
 
 type phasedLogoutRepository struct {
 	logoutRetryRepository

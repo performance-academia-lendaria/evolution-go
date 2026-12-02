@@ -9,6 +9,7 @@ interface ConnectConfigModalProps {
   open: boolean;
   onClose: () => void;
   onConfirm: (config: ConnectConfig) => void;
+  onResetPairing: (instance: Instance) => void;
   instance: Instance | null;
 }
 
@@ -57,7 +58,7 @@ const availableEvents = [
   'NEWSLETTER',
 ];
 
-function ConnectConfigModal({ open, onClose, instance, onConfirm }: ConnectConfigModalProps) {
+function ConnectConfigModal({ open, onClose, instance, onConfirm, onResetPairing }: ConnectConfigModalProps) {
   const [selectedEvents, setSelectedEvents] = useState<string[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showEvents, setShowEvents] = useState(false);
@@ -132,6 +133,7 @@ function ConnectConfigModal({ open, onClose, instance, onConfirm }: ConnectConfi
   };
 
   if (!open || !instance) return null;
+  const rejectedPairing = !instance.connected && /^(403|406):/.test(instance.disconnectReason ?? '');
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
@@ -149,6 +151,22 @@ function ConnectConfigModal({ open, onClose, instance, onConfirm }: ConnectConfi
         </div>
 
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+          {rejectedPairing && (
+            <div className="flex items-center justify-between gap-3 rounded-md border border-input p-3">
+              <p className="text-sm text-muted-foreground">O WhatsApp rejeitou o pareamento anterior.</p>
+              <button
+                type="button"
+                className="rounded-md border border-input px-3 py-2 text-sm hover:bg-accent"
+                onClick={() => {
+                  if (!window.confirm(`Refazer o pareamento de ${instance.instanceName}? O aparelho precisará escanear um novo QR Code.`)) return;
+                  handleClose();
+                  onResetPairing(instance);
+                }}
+              >
+                Refazer pareamento
+              </button>
+            </div>
+          )}
           {/* Webhook URL */}
           <div>
             <label

@@ -291,6 +291,20 @@ export default function Instances() {
     }
   }, [fetchInstances, instances]);
 
+  const handleResetPairing = useCallback(async (instance: Instance) => {
+    if (!instance.apikey) {
+      toast.error('Token da instância não encontrado');
+      return;
+    }
+    try {
+      await instancesApi.logoutInstance(instance.apikey, true);
+      const qrcode = await instancesApi.getQrCode(instance.apikey).catch(() => undefined);
+      setQrcodeModal({ isOpen: true, instance: { ...instance, qrcode } });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Erro ao refazer pareamento');
+    }
+  }, []);
+
   const handleDisconnect = useCallback(async (instance: Instance) => {
     try {
       if (!instance.apikey) {
@@ -557,6 +571,7 @@ export default function Instances() {
         open={connectConfigModal.isOpen}
         onClose={closeConnectConfigModal}
         onConfirm={handleConnectConfirm}
+        onResetPairing={handleResetPairing}
       />
 
       {/* Send Message Modal */}

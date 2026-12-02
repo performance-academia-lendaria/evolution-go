@@ -229,6 +229,7 @@ export const updateAdvancedSettings = async (
 export const getQrCode = async (
   instanceToken: string
 ): Promise<NonNullable<Instance['qrcode']>> => {
+  const requestedAt = Date.now();
   const response = await apiClient.get<{
     message: string;
     data: {
@@ -251,7 +252,7 @@ export const getQrCode = async (
   const remaining = data.passkeyExpiresInMs;
   const observedAt = data.passkeyStage ? Date.now() : undefined;
   const passkeyExpiresAt = observedAt !== undefined && typeof remaining === 'number' && Number.isFinite(remaining)
-    ? observedAt + Math.max(0, remaining)
+    ? requestedAt + Math.max(0, remaining)
     : undefined;
   return {
     base64: data.qrcode ?? data.Qrcode,
@@ -277,8 +278,9 @@ export const getConnectionState = async (): Promise<ConnectionState> => {
  * Disconnect/logout an instance
  * DELETE /instance/logout
  */
-export const logoutInstance = async (instanceToken: string): Promise<void> => {
+export const logoutInstance = async (instanceToken: string, resetRejectedPairing = false): Promise<void> => {
   await apiClient.delete('/instance/logout', {
+    params: resetRejectedPairing ? { resetRejectedPairing: true } : undefined,
     headers: {
       apikey: instanceToken,
     },

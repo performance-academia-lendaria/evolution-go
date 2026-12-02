@@ -313,11 +313,12 @@ func (r *webhookRenewalRepository) RenewWebhookAuthorization(_ context.Context, 
 type webhookRenewalRuntime struct {
 	whatsmeow_service.WhatsmeowService
 	refreshed string
+	err       error
 }
 
 func (r *webhookRenewalRuntime) UpdateInstanceSettings(id string) error {
 	r.refreshed = id
-	return nil
+	return r.err
 }
 
 func TestAdminRenewsWebhookAuthorizationWithoutRestartingPairing(t *testing.T) {
@@ -344,6 +345,12 @@ func TestAdminRenewsWebhookAuthorizationWithoutRestartingPairing(t *testing.T) {
 			runtime.refreshed != id || !repo.stored.Connected {
 			t.Fatalf("failed to refresh the webhook configuration while preserving the session: %v", err)
 		}
+	}
+	repo.stored.Webhook = previous
+	runtime.err = whatsmeow_service.ErrInstanceRuntimeUnavailable
+	if updated, _, _, err := svc.ConnectByID(request, id); err != nil || updated.Webhook != next ||
+		repo.stored.Webhook != next {
+		t.Fatalf("persisted renewal must succeed when no worker is running: %v", err)
 	}
 	repo.stored.Connected = false
 	if _, _, _, err := svc.ConnectByID(request, id); !errors.Is(err, ErrInstanceWebhookConflict) {
