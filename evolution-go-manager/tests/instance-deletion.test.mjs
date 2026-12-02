@@ -515,9 +515,12 @@ test('keeps an in-memory receipt when another tab also retries the same attempt'
 });
 
 test('removes a completed receipt even if browser storage rejects the completion marker', async (t) => {
-  const { origin, page, setReceiptStatus } = await openManager(t);
+  const { origin, context, page, setReceiptStatus } = await openManager(t);
   await deleteFromList(page, origin);
   await page.getByText('Desvinculação pendente', { exact: true }).waitFor();
+  const observer = await context.newPage();
+  await observer.goto(`${origin}/manager/instances`);
+  await observer.getByText('Desvinculação pendente', { exact: true }).waitFor();
   await page.evaluate(() => {
     const setItem = Storage.prototype.setItem;
     Storage.prototype.setItem = function (key, value) {
@@ -530,6 +533,7 @@ test('removes a completed receipt even if browser storage rejects the completion
   setReceiptStatus(200);
   await page.getByRole('button', { name: 'Verificar desvinculação' }).click();
   await page.getByText(`Instância ${instance.name} removida com sucesso!`, { exact: true }).waitFor();
+  await observer.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
   await page.reload();
   await page.getByText('Nenhuma instância encontrada', { exact: true }).waitFor();
   assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);

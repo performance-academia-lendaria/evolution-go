@@ -55,9 +55,8 @@ function matchingCompletion(receipt: PendingDeletion): number | undefined {
   }
 }
 
-function readReceipt(key: string): PendingDeletion | undefined {
+function decodeReceipt(key: string, value: string | null): PendingDeletion | undefined {
   try {
-    const value = localStorage.getItem(key);
     if (value === null) return;
     const entry = JSON.parse(value) as Partial<PendingDeletion> | null;
     if (typeof entry?.apiUrl !== 'string' || typeof entry.instanceId !== 'string' || typeof entry.instanceName !== 'string' ||
@@ -74,6 +73,14 @@ function readReceipt(key: string): PendingDeletion | undefined {
       reconciliationRequired: entry.reconciliationRequired === true,
     };
     if (receiptKey(receipt) === key) return receipt;
+  } catch {
+    return;
+  }
+}
+
+function readReceipt(key: string): PendingDeletion | undefined {
+  try {
+    return decodeReceipt(key, localStorage.getItem(key));
   } catch {
     return;
   }
@@ -250,7 +257,9 @@ if (typeof window !== 'undefined') {
     const receipt = readReceipt(key);
     useInstanceDeletionStore.setState(({ pending }) => {
       const inMemory = pending.find((item) => receiptKey(item) === key);
-      if (!receipt && inMemory?.operationId && !matchingCompletion(inMemory)) {
+      const previous = decodeReceipt(key, event.oldValue);
+      if (!receipt && inMemory?.operationId && previous?.operationId !== inMemory.operationId &&
+          !matchingCompletion(inMemory)) {
         return { pending };
       }
       const remaining = pending.filter((item) => receiptKey(item) !== key);
