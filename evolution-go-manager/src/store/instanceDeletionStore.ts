@@ -24,10 +24,7 @@ interface InstanceDeletionStore {
 
 const receiptPrefix = 'evolution-instance-deletion:';
 const completionPrefix = 'evolution-instance-deletion-completed:';
-const storedDismissals: unknown = typeof window === 'undefined' ? undefined : history.state?.hiddenDeletions;
-const dismissedInThisTab = new Set<string>(Array.isArray(storedDismissals)
-  ? storedDismissals.filter((key): key is string => typeof key === 'string')
-  : []);
+const dismissedInThisTab = new Set<string>();
 
 function receiptAddress(receipt: PendingDeletion) {
   return `${encodeURIComponent(receipt.apiUrl)}:${encodeURIComponent(receipt.instanceId)}`;
@@ -35,17 +32,6 @@ function receiptAddress(receipt: PendingDeletion) {
 
 function receiptKey(receipt: PendingDeletion) {
   return `${receiptPrefix}${receiptAddress(receipt)}:${receipt.submissionId}`;
-}
-
-export function rememberDeletionDismissals() {
-  try {
-    if (!dismissedInThisTab.size && !history.state?.hiddenDeletions) return;
-    // History state belongs to this entry and survives reload. Unlike session
-    // storage it is not copied to a popup opened at the same URL.
-    history.replaceState({ ...history.state, hiddenDeletions: [...dismissedInThisTab] }, '');
-  } catch {
-    // The current document can still hide the attempt.
-  }
 }
 
 function isDismissed(receipt: PendingDeletion) {
@@ -134,18 +120,16 @@ export function pendingDeletionsOnServer(records: PendingDeletion[], apiUrl: str
 
 const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
   function forget(matches: (item: PendingDeletion) => boolean) {
-    let removedDismissal = false;
     try {
       for (const item of readStoredDeletions()) {
         if (matches(item)) {
           localStorage.removeItem(receiptKey(item));
-          if (dismissedInThisTab.delete(receiptKey(item))) removedDismissal = true;
+          dismissedInThisTab.delete(receiptKey(item));
         }
       }
     } catch {
       // The matching in-memory record can still be removed.
     }
-    if (removedDismissal) rememberDeletionDismissals();
     set(({ pending }) => ({ pending: pending.filter((item) => !matches(item)) }));
   }
 
@@ -235,7 +219,6 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
           !item.operationId && item.startedAt <= receipt.startedAt)
         .map(receiptKey));
       for (const key of markers) dismissedInThisTab.add(key);
-      rememberDeletionDismissals();
       set(({ pending }) => ({ pending: pending.filter((item) => !isDismissed(item)) }));
     },
     requestDeletion: async (instance) => {

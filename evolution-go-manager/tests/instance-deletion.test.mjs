@@ -318,23 +318,18 @@ test('dismisses a stranded unconfirmed attempt without sending a delete', async 
   }, { apiUrl: origin, instanceId: instance.id, instanceName: instance.name });
   await page.reload();
   page.once('dialog', (dialog) => dialog.accept());
-  await page.getByRole('button', { name: 'Ocultar nesta aba' }).click();
+  await page.getByRole('button', { name: 'Ocultar até recarregar' }).click();
   await page.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
   assert.equal(requests.some(({ method, path }) => method === 'DELETE' && path.includes('/instance/delete/')), false);
   await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
-
-  await page.reload();
-  await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
-  assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
 
   await page.getByRole('link', { name: 'Dashboard', exact: true }).click();
   await page.waitForURL(`${origin}/manager`);
   await page.getByRole('link', { name: 'Instâncias', exact: true }).click();
   await page.waitForURL(`${origin}/manager/instances`);
-  await page.waitForFunction(() => history.state?.hiddenDeletions?.length === 1);
+  await page.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
   await page.reload();
-  await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
-  assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
+  await page.getByRole('button', { name: 'Retomar exclusão' }).waitFor();
 
   await context.route('**/assets/*.js', (route) => route.abort(), { times: 1 });
   const opened = page.waitForEvent('popup');
@@ -474,7 +469,7 @@ test('checks an in-memory receipt if another tab hides the attempt during a quot
   const second = await context.newPage();
   await second.goto(`${origin}/manager/instances`);
   second.once('dialog', (dialog) => dialog.accept());
-  await second.getByRole('button', { name: 'Ocultar nesta aba' }).click();
+  await second.getByRole('button', { name: 'Ocultar até recarregar' }).click();
   await second.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
   setReceiptStatus(200);
   await verify.click();

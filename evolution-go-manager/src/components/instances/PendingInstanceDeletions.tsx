@@ -52,11 +52,11 @@ export default function PendingInstanceDeletions({ receipts, onCompleted }: {
           <div className="flex flex-wrap gap-2">
             {!receipt.operationId && (
               <Button variant="outline" size="sm" disabled={checking !== undefined} onClick={() => {
-                if (window.confirm('Ocultar o acompanhamento nesta aba? Se o servidor aceitou o pedido, a exclusão pode continuar.')) {
+                if (window.confirm('Ocultar o acompanhamento até recarregar a página? Se o servidor aceitou o pedido, a exclusão pode continuar.')) {
                   dismissUnconfirmedDeletion(receipt);
                 }
               }}>
-                Ocultar nesta aba
+                Ocultar até recarregar
               </Button>
             )}
             <Button variant="outline" size="sm" disabled={checking !== undefined} onClick={() => check(receipt)}>
