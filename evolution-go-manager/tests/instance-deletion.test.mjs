@@ -308,14 +308,15 @@ test('recovers a committed deletion after losing the response and reopening the 
 
 test('dismisses a stranded unconfirmed attempt without sending a delete', async (t) => {
   const { origin, context, page, requests } = await openManager(t);
-  await context.addInitScript(({ apiUrl, instanceId, instanceName }) => {
+  await page.goto(`${origin}/manager/instances`);
+  await page.evaluate(({ apiUrl, instanceId, instanceName }) => {
     const submissionId = 'fixture-stranded';
     const address = `${encodeURIComponent(apiUrl)}:${encodeURIComponent(instanceId)}`;
     localStorage.setItem(`evolution-instance-deletion:${address}:${submissionId}`, JSON.stringify({
       apiUrl, instanceId, instanceName, submissionId, startedAt: Date.now(),
     }));
   }, { apiUrl: origin, instanceId: instance.id, instanceName: instance.name });
-  await page.goto(`${origin}/manager/instances`);
+  await page.reload();
   page.once('dialog', (dialog) => dialog.accept());
   await page.getByRole('button', { name: 'Ocultar nesta aba' }).click();
   await page.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
@@ -326,9 +327,12 @@ test('dismisses a stranded unconfirmed attempt without sending a delete', async 
   await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
   assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
 
+  await context.route('**/assets/*.js', (route) => route.abort(), { times: 1 });
   const opened = page.waitForEvent('popup');
   await page.evaluate(() => window.open(location.href, '_blank'));
   const otherTab = await opened;
+  await otherTab.waitForLoadState('load');
+  await otherTab.reload();
   await otherTab.getByRole('button', { name: 'Retomar exclusão' }).waitFor();
 });
 

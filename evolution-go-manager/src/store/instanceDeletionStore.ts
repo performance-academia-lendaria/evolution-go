@@ -24,25 +24,10 @@ interface InstanceDeletionStore {
 
 const receiptPrefix = 'evolution-instance-deletion:';
 const completionPrefix = 'evolution-instance-deletion-completed:';
-const dismissalPrefix = 'evolution-instance-deletion-dismissed:';
-
-function readTabDismissals() {
-  const dismissed = new Set<string>();
-  try {
-    // A newly opened tab can inherit the opener's session storage.
-    const [entry] = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
-    for (const key of Object.keys(sessionStorage)) {
-      if (!key.startsWith(dismissalPrefix)) continue;
-      if (entry?.type === 'reload') dismissed.add(key);
-      else sessionStorage.removeItem(key);
-    }
-  } catch {
-    // Dismissal still works until reload when session storage is unavailable.
-  }
-  return dismissed;
-}
-
-const dismissedInThisTab = readTabDismissals();
+const storedDismissals: unknown = typeof window === 'undefined' ? undefined : history.state?.hiddenDeletions;
+const dismissedInThisTab = new Set<string>(Array.isArray(storedDismissals)
+  ? storedDismissals.filter((key): key is string => typeof key === 'string')
+  : []);
 
 function receiptAddress(receipt: PendingDeletion) {
   return `${encodeURIComponent(receipt.apiUrl)}:${encodeURIComponent(receipt.instanceId)}`;
@@ -52,12 +37,18 @@ function receiptKey(receipt: PendingDeletion) {
   return `${receiptPrefix}${receiptAddress(receipt)}:${receipt.submissionId}`;
 }
 
-function dismissalKey(receipt: PendingDeletion) {
-  return `${dismissalPrefix}${receiptAddress(receipt)}:${receipt.submissionId}`;
+function rememberDismissals() {
+  try {
+    // History state belongs to this entry and survives reload. Unlike session
+    // storage it is not copied to a popup opened at the same URL.
+    history.replaceState({ ...history.state, hiddenDeletions: [...dismissedInThisTab] }, '');
+  } catch {
+    // The current document can still hide the attempt.
+  }
 }
 
 function isDismissed(receipt: PendingDeletion) {
-  return !receipt.operationId && dismissedInThisTab.has(dismissalKey(receipt));
+  return !receipt.operationId && dismissedInThisTab.has(receiptKey(receipt));
 }
 
 function completionKey(receipt: PendingDeletion) {
@@ -142,20 +133,18 @@ export function pendingDeletionsOnServer(records: PendingDeletion[], apiUrl: str
 
 const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
   function forget(matches: (item: PendingDeletion) => boolean) {
+    let removedDismissal = false;
     try {
       for (const item of readStoredDeletions()) {
         if (matches(item)) {
           localStorage.removeItem(receiptKey(item));
-          const key = dismissalKey(item);
-          dismissedInThisTab.delete(key);
-          try { sessionStorage.removeItem(key); } catch {
-            // Session storage is independent of receipt cleanup.
-          }
+          if (dismissedInThisTab.delete(receiptKey(item))) removedDismissal = true;
         }
       }
     } catch {
       // The matching in-memory record can still be removed.
     }
+    if (removedDismissal) rememberDismissals();
     set(({ pending }) => ({ pending: pending.filter((item) => !matches(item)) }));
   }
 
@@ -243,13 +232,9 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
       const markers = new Set([...get().pending, ...readStoredDeletions()]
         .filter((item) => receiptAddress(item) === receiptAddress(receipt) &&
           !item.operationId && item.startedAt <= receipt.startedAt)
-        .map(dismissalKey));
-      for (const key of markers) {
-        dismissedInThisTab.add(key);
-        try { sessionStorage.setItem(key, '1'); } catch {
-          // The current tab can still hide the unconfirmed attempt.
-        }
-      }
+        .map(receiptKey));
+      for (const key of markers) dismissedInThisTab.add(key);
+      rememberDismissals();
       set(({ pending }) => ({ pending: pending.filter((item) => !isDismissed(item)) }));
     },
     requestDeletion: async (instance) => {
