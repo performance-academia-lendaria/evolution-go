@@ -1,5 +1,6 @@
-import { ReactNode } from 'react';
-import { Outlet } from 'react-router-dom';
+import { useLayoutEffect, type ReactNode } from 'react';
+import { Outlet, useLocation } from 'react-router-dom';
+import { rememberDeletionDismissals } from '@/store/instanceDeletionStore';
 import Sidebar from './Sidebar';
 import Header from './Header';
 
@@ -8,6 +9,11 @@ interface LayoutProps {
 }
 
 function Layout({ children }: LayoutProps) {
+  const location = useLocation();
+  useLayoutEffect(() => {
+    rememberDeletionDismissals();
+  }, [location.key]);
+
   return (
     <div className="flex h-screen bg-background">
       <Sidebar />

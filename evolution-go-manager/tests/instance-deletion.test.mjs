@@ -327,6 +327,15 @@ test('dismisses a stranded unconfirmed attempt without sending a delete', async 
   await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
   assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
 
+  await page.getByRole('link', { name: 'Dashboard', exact: true }).click();
+  await page.waitForURL(`${origin}/manager`);
+  await page.getByRole('link', { name: 'Instâncias', exact: true }).click();
+  await page.waitForURL(`${origin}/manager/instances`);
+  await page.waitForFunction(() => history.state?.hiddenDeletions?.length === 1);
+  await page.reload();
+  await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
+  assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
+
   await context.route('**/assets/*.js', (route) => route.abort(), { times: 1 });
   const opened = page.waitForEvent('popup');
   await page.evaluate(() => window.open(location.href, '_blank'));

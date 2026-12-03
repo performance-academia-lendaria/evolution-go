@@ -37,8 +37,9 @@ function receiptKey(receipt: PendingDeletion) {
   return `${receiptPrefix}${receiptAddress(receipt)}:${receipt.submissionId}`;
 }
 
-function rememberDismissals() {
+export function rememberDeletionDismissals() {
   try {
+    if (!dismissedInThisTab.size && !history.state?.hiddenDeletions) return;
     // History state belongs to this entry and survives reload. Unlike session
     // storage it is not copied to a popup opened at the same URL.
     history.replaceState({ ...history.state, hiddenDeletions: [...dismissedInThisTab] }, '');
@@ -144,7 +145,7 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
     } catch {
       // The matching in-memory record can still be removed.
     }
-    if (removedDismissal) rememberDismissals();
+    if (removedDismissal) rememberDeletionDismissals();
     set(({ pending }) => ({ pending: pending.filter((item) => !matches(item)) }));
   }
 
@@ -234,7 +235,7 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
           !item.operationId && item.startedAt <= receipt.startedAt)
         .map(receiptKey));
       for (const key of markers) dismissedInThisTab.add(key);
-      rememberDismissals();
+      rememberDeletionDismissals();
       set(({ pending }) => ({ pending: pending.filter((item) => !isDismissed(item)) }));
     },
     requestDeletion: async (instance) => {
