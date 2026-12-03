@@ -321,6 +321,15 @@ test('dismisses a stranded unconfirmed attempt without sending a delete', async 
   await page.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
   assert.equal(requests.some(({ method, path }) => method === 'DELETE' && path.includes('/instance/delete/')), false);
   await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
+
+  await page.reload();
+  await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
+  assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
+
+  const opened = page.waitForEvent('popup');
+  await page.evaluate(() => window.open(location.href, '_blank'));
+  const otherTab = await opened;
+  await otherTab.getByRole('button', { name: 'Retomar exclusão' }).waitFor();
 });
 
 test('reuses the durable recovery entry after multiple lost replies', async (t) => {
