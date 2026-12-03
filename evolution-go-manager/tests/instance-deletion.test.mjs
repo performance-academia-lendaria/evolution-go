@@ -317,7 +317,7 @@ test('dismisses a stranded unconfirmed attempt without sending a delete', async 
   }, { apiUrl: origin, instanceId: instance.id, instanceName: instance.name });
   await page.goto(`${origin}/manager/instances`);
   page.once('dialog', (dialog) => dialog.accept());
-  await page.getByRole('button', { name: 'Limpar acompanhamento' }).click();
+  await page.getByRole('button', { name: 'Ocultar nesta aba' }).click();
   await page.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
   assert.equal(requests.some(({ method, path }) => method === 'DELETE' && path.includes('/instance/delete/')), false);
   await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
@@ -435,7 +435,7 @@ test('clears the pending entry when both tabs receive definitive rejections', as
   assert.equal(await second.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
 });
 
-test('checks an in-memory receipt if another tab removes the attempt during a quota error', async (t) => {
+test('checks an in-memory receipt if another tab hides the attempt during a quota error', async (t) => {
   const { origin, context, page, requests, setReceiptStatus } = await openManager(t);
   await page.addInitScript(() => {
     const setItem = Storage.prototype.setItem;
@@ -451,18 +451,8 @@ test('checks an in-memory receipt if another tab removes the attempt during a qu
   await verify.waitFor();
   const second = await context.newPage();
   await second.goto(`${origin}/manager/instances`);
-  const dismissalSynced = page.evaluate(() => new Promise((resolve) => {
-    const observeRemoval = (event) => {
-      if (event.key?.startsWith('evolution-instance-deletion-dismissed:') && event.newValue === '1') {
-        window.removeEventListener('storage', observeRemoval);
-        resolve();
-      }
-    };
-    window.addEventListener('storage', observeRemoval);
-  }));
   second.once('dialog', (dialog) => dialog.accept());
-  await second.getByRole('button', { name: 'Limpar acompanhamento' }).click();
-  await dismissalSynced;
+  await second.getByRole('button', { name: 'Ocultar nesta aba' }).click();
   await second.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
   setReceiptStatus(200);
   await verify.click();

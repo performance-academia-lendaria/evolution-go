@@ -52,15 +52,11 @@ export default function PendingInstanceDeletions({ receipts, onCompleted }: {
           <div className="flex flex-wrap gap-2">
             {!receipt.operationId && (
               <Button variant="outline" size="sm" disabled={checking !== undefined} onClick={() => {
-                if (window.confirm('Limpar o acompanhamento neste navegador? Se o servidor aceitou o pedido, a exclusão pode continuar.')) {
-                  try {
-                    dismissUnconfirmedDeletion(receipt);
-                  } catch {
-                    toast.error('Não foi possível salvar a preferência neste navegador.');
-                  }
+                if (window.confirm('Ocultar o acompanhamento nesta aba? Se o servidor aceitou o pedido, a exclusão pode continuar.')) {
+                  dismissUnconfirmedDeletion(receipt);
                 }
               }}>
-                Limpar acompanhamento
+                Ocultar nesta aba
               </Button>
             )}
             <Button variant="outline" size="sm" disabled={checking !== undefined} onClick={() => check(receipt)}>
