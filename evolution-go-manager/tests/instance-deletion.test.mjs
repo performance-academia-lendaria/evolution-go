@@ -451,9 +451,9 @@ test('checks an in-memory receipt if another tab removes the attempt during a qu
   await verify.waitFor();
   const second = await context.newPage();
   await second.goto(`${origin}/manager/instances`);
-  const storageRemoved = page.evaluate(() => new Promise((resolve) => {
+  const dismissalSynced = page.evaluate(() => new Promise((resolve) => {
     const observeRemoval = (event) => {
-      if (event.key?.startsWith('evolution-instance-deletion:') && event.newValue === null) {
+      if (event.key?.startsWith('evolution-instance-deletion-dismissed:') && event.newValue === '1') {
         window.removeEventListener('storage', observeRemoval);
         resolve();
       }
@@ -462,7 +462,7 @@ test('checks an in-memory receipt if another tab removes the attempt during a qu
   }));
   second.once('dialog', (dialog) => dialog.accept());
   await second.getByRole('button', { name: 'Limpar acompanhamento' }).click();
-  await storageRemoved;
+  await dismissalSynced;
   await second.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
   setReceiptStatus(200);
   await verify.click();

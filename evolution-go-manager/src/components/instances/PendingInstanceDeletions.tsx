@@ -53,7 +53,11 @@ export default function PendingInstanceDeletions({ receipts, onCompleted }: {
             {!receipt.operationId && (
               <Button variant="outline" size="sm" disabled={checking !== undefined} onClick={() => {
                 if (window.confirm('Limpar o acompanhamento neste navegador? Se o servidor aceitou o pedido, a exclusão pode continuar.')) {
-                  dismissUnconfirmedDeletion(receipt);
+                  try {
+                    dismissUnconfirmedDeletion(receipt);
+                  } catch {
+                    toast.error('Não foi possível salvar a preferência neste navegador.');
+                  }
                 }
               }}>
                 Limpar acompanhamento

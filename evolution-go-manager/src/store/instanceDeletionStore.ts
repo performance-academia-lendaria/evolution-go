@@ -24,6 +24,7 @@ interface InstanceDeletionStore {
 
 const receiptPrefix = 'evolution-instance-deletion:';
 const completionPrefix = 'evolution-instance-deletion-completed:';
+const dismissalPrefix = 'evolution-instance-deletion-dismissed:';
 
 function receiptAddress(receipt: PendingDeletion) {
   return `${encodeURIComponent(receipt.apiUrl)}:${encodeURIComponent(receipt.instanceId)}`;
@@ -31,6 +32,19 @@ function receiptAddress(receipt: PendingDeletion) {
 
 function receiptKey(receipt: PendingDeletion) {
   return `${receiptPrefix}${receiptAddress(receipt)}:${receipt.submissionId}`;
+}
+
+function dismissalKey(receipt: PendingDeletion) {
+  return `${dismissalPrefix}${receiptAddress(receipt)}:${receipt.submissionId}`;
+}
+
+function isDismissed(receipt: PendingDeletion) {
+  if (receipt.operationId) return false;
+  try {
+    return localStorage.getItem(dismissalKey(receipt)) === '1';
+  } catch {
+    return false;
+  }
 }
 
 function completionKey(receipt: PendingDeletion) {
@@ -103,7 +117,7 @@ function readStoredDeletions(): PendingDeletion[] {
 export function pendingDeletionsOnServer(records: PendingDeletion[], apiUrl: string): PendingDeletion[] {
   const byInstance = new Map<string, PendingDeletion>();
   for (const record of records) {
-    if (record.apiUrl !== apiUrl || matchingCompletion(record)) continue;
+    if (record.apiUrl !== apiUrl || matchingCompletion(record) || isDismissed(record)) continue;
     const current = byInstance.get(record.instanceId);
     if (!current || (record.operationId && !current.operationId) ||
         (!!record.operationId === !!current.operationId && record.startedAt >= current.startedAt)) {
@@ -117,7 +131,10 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
   function forget(matches: (item: PendingDeletion) => boolean) {
     try {
       for (const item of readStoredDeletions()) {
-        if (matches(item)) localStorage.removeItem(receiptKey(item));
+        if (matches(item)) {
+          localStorage.removeItem(receiptKey(item));
+          localStorage.removeItem(dismissalKey(item));
+        }
       }
     } catch {
       // The matching in-memory record can still be removed.
@@ -201,8 +218,14 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
     pending: readStoredDeletions().filter((item) => !matchingCompletion(item)),
     dismissUnconfirmedDeletion: (receipt) => {
       if (receipt.apiUrl !== useAuthStore.getState().apiUrl || receipt.operationId) return;
-      forget((item) => receiptAddress(item) === receiptAddress(receipt) &&
-        !item.operationId && item.startedAt <= receipt.startedAt);
+      // Hide the attempt separately from its record. The other tab may be
+      // replacing that record with a server receipt at the same time.
+      const markers = new Set([...get().pending, ...readStoredDeletions()]
+        .filter((item) => receiptAddress(item) === receiptAddress(receipt) &&
+          !item.operationId && item.startedAt <= receipt.startedAt)
+        .map(dismissalKey));
+      for (const key of markers) localStorage.setItem(key, '1');
+      set(({ pending }) => ({ pending: pending.filter((item) => !isDismissed(item)) }));
     },
     requestDeletion: async (instance) => {
       const auth = useAuthStore.getState();
@@ -242,6 +265,12 @@ if (typeof window !== 'undefined') {
     const key = event.key;
     if (key === null) {
       useInstanceDeletionStore.setState({ pending: readStoredDeletions().filter((item) => !matchingCompletion(item)) });
+      return;
+    }
+    if (key.startsWith(dismissalPrefix)) {
+      useInstanceDeletionStore.setState(({ pending }) => ({
+        pending: pending.filter((item) => !isDismissed(item)),
+      }));
       return;
     }
     if (key.startsWith(completionPrefix) && event.newValue !== null) {
