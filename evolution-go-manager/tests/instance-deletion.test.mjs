@@ -106,8 +106,14 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
   const origin = `http://127.0.0.1:${server.address().port}`;
   let context;
   testContext.after(async () => {
-    await context?.close();
-    await new Promise((resolve) => server.close(resolve));
+    try {
+      await context?.close();
+    } finally {
+      await new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      });
+    }
   });
   context = await browser.newContext();
   await context.route('**/*', (route) => {
