@@ -24,7 +24,6 @@ interface InstanceDeletionStore {
 
 const receiptPrefix = 'evolution-instance-deletion:';
 const completionPrefix = 'evolution-instance-deletion-completed:';
-const dismissalPrefix = 'evolution-instance-deletion-dismissed:';
 const dismissedInThisTab = new Set<string>();
 
 function receiptAddress(receipt: PendingDeletion) {
@@ -35,19 +34,8 @@ function receiptKey(receipt: PendingDeletion) {
   return `${receiptPrefix}${receiptAddress(receipt)}:${receipt.submissionId}`;
 }
 
-function dismissalKey(receipt: PendingDeletion) {
-  return `${dismissalPrefix}${receiptAddress(receipt)}:${receipt.submissionId}`;
-}
-
 function isDismissed(receipt: PendingDeletion) {
-  if (receipt.operationId) return false;
-  const key = dismissalKey(receipt);
-  if (dismissedInThisTab.has(key)) return true;
-  try {
-    return sessionStorage.getItem(key) === '1';
-  } catch {
-    return false;
-  }
+  return !receipt.operationId && dismissedInThisTab.has(receiptKey(receipt));
 }
 
 function completionKey(receipt: PendingDeletion) {
@@ -136,8 +124,7 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
       for (const item of readStoredDeletions()) {
         if (matches(item)) {
           localStorage.removeItem(receiptKey(item));
-          dismissedInThisTab.delete(dismissalKey(item));
-          sessionStorage.removeItem(dismissalKey(item));
+          dismissedInThisTab.delete(receiptKey(item));
         }
       }
     } catch {
@@ -230,13 +217,8 @@ const useInstanceDeletionStore = create<InstanceDeletionStore>()((set, get) => {
       const markers = new Set([...get().pending, ...readStoredDeletions()]
         .filter((item) => receiptAddress(item) === receiptAddress(receipt) &&
           !item.operationId && item.startedAt <= receipt.startedAt)
-        .map(dismissalKey));
-      for (const key of markers) {
-        dismissedInThisTab.add(key);
-        try { sessionStorage.setItem(key, '1'); } catch {
-          // The tab can still hide this attempt if session persistence is unavailable.
-        }
-      }
+        .map(receiptKey));
+      for (const key of markers) dismissedInThisTab.add(key);
       set(({ pending }) => ({ pending: pending.filter((item) => !isDismissed(item)) }));
     },
     requestDeletion: async (instance) => {
