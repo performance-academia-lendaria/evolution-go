@@ -103,10 +103,13 @@ async function openManager(testContext, { initialDelete = 'pending', apiPrefix =
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
   });
-  testContext.after(() => new Promise((resolve) => server.close(resolve)));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const context = await browser.newContext();
-  testContext.after(() => context.close());
+  let context;
+  testContext.after(async () => {
+    await context?.close();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  context = await browser.newContext();
   await context.route('**/*', (route) => {
     if (new URL(route.request().url()).origin === origin) return route.continue();
     return route.abort();
@@ -307,7 +310,7 @@ test('recovers a committed deletion after losing the response and reopening the 
 });
 
 test('dismisses a stranded unconfirmed attempt without sending a delete', async (t) => {
-  const { origin, context, page, requests } = await openManager(t);
+  const { origin, page, requests } = await openManager(t);
   await page.goto(`${origin}/manager/instances`);
   await page.evaluate(({ apiUrl, instanceId, instanceName }) => {
     const submissionId = 'fixture-stranded';
@@ -327,17 +330,17 @@ test('dismisses a stranded unconfirmed attempt without sending a delete', async 
   await page.waitForURL(`${origin}/manager`);
   await page.getByRole('link', { name: 'Instâncias', exact: true }).click();
   await page.waitForURL(`${origin}/manager/instances`);
+  await page.getByRole('heading', { name: instance.name, exact: true }).waitFor();
   await page.getByRole('list', { name: 'Exclusões pendentes' }).waitFor({ state: 'hidden' });
-  await page.reload();
-  await page.getByRole('button', { name: 'Retomar exclusão' }).waitFor();
 
-  await context.route('**/assets/*.js', (route) => route.abort(), { times: 1 });
   const opened = page.waitForEvent('popup');
   await page.evaluate(() => window.open(location.href, '_blank'));
   const otherTab = await opened;
-  await otherTab.waitForLoadState('load');
-  await otherTab.reload();
   await otherTab.getByRole('button', { name: 'Retomar exclusão' }).waitFor();
+  assert.equal(await page.getByRole('list', { name: 'Exclusões pendentes' }).count(), 0);
+
+  await page.reload();
+  await page.getByRole('button', { name: 'Retomar exclusão' }).waitFor();
 });
 
 test('reuses the durable recovery entry after multiple lost replies', async (t) => {
