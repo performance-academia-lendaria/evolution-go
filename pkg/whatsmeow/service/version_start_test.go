@@ -30,7 +30,7 @@ func (r *versionGateRepository) GetInstanceByID(string) (*instance_model.Instanc
 	return nil, errors.New("repository should not be reached")
 }
 
-func (r *versionGateRepository) GetAllConnectedInstances() ([]*instance_model.Instance, error) {
+func (r *versionGateRepository) GetInstancesToRestore(string) ([]*instance_model.Instance, error) {
 	r.startupCalled <- struct{}{}
 	return nil, nil
 }

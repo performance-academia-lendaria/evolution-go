@@ -26,6 +26,13 @@ type Instance struct {
 	ClientName       string    `json:"client_name"`
 	CreatedAt        time.Time `json:"createdAt" gorm:"autoCreateTime"`
 
+	PendingPairingJID        *string              `json:"-" gorm:"column:pending_pairing_jid"`
+	PendingPairingCheckpoint *QRPairingCheckpoint `json:"-" gorm:"type:jsonb;serializer:json"`
+	QRAuthStoreID            *uuid.UUID           `json:"-" gorm:"->;-:migration;column:qr_auth_store_id"`
+	QRAuthGeneration         *uuid.UUID           `json:"-" gorm:"->;-:migration;column:qr_auth_generation"`
+	QRCredentialFingerprint  *string              `json:"-" gorm:"->;-:migration;column:qr_credential_fingerprint"`
+	LegacyLogoutReceiptID    *uuid.UUID           `json:"-" gorm:"type:uuid"`
+
 	// Advanced Settings
 	AlwaysOnline  bool   `json:"alwaysOnline" gorm:"default:false"`
 	RejectCall    bool   `json:"rejectCall" gorm:"default:false"`
@@ -34,6 +41,40 @@ type Instance struct {
 	IgnoreGroups  bool   `json:"ignoreGroups" gorm:"default:false"`
 	IgnoreStatus  bool   `json:"ignoreStatus" gorm:"default:false"`
 }
+
+type QRPairingCheckpoint struct {
+	AttemptID             string         `json:"attempt_id"`
+	Phase                 QRPairingPhase `json:"phase"`
+	CredentialFingerprint string         `json:"credential_fingerprint,omitempty"`
+	AuthStoreID           *uuid.UUID     `json:"auth_store_id,omitempty"`
+	AuthGeneration        *uuid.UUID     `json:"auth_generation,omitempty"`
+	LegacyWrite           bool           `json:"legacy_write,omitempty"`
+	RollbackKnown         bool           `json:"rollback_known,omitempty"`
+}
+
+func (m *Instance) HasQRAuthProof() bool {
+	return m.QRAuthStoreID != nil || m.QRAuthGeneration != nil || m.QRCredentialFingerprint != nil ||
+		m.PendingPairingCheckpoint.HasQRAuthProof()
+}
+
+func (m *Instance) AllowsLegacyHost(host string) bool {
+	return m.ClientName == host || (m.PendingPairingJID == nil && m.PendingPairingCheckpoint == nil && !m.HasQRAuthProof() &&
+		(host == "" || m.ClientName == ""))
+}
+
+func (c *QRPairingCheckpoint) HasQRAuthProof() bool {
+	return c != nil && (c.AuthStoreID != nil || c.AuthGeneration != nil)
+}
+
+func (c *QRPairingCheckpoint) IsLegacyWrite() bool { return c != nil && c.LegacyWrite }
+
+type QRPairingPhase string
+
+const (
+	QRPairingReserved   QRPairingPhase = "reserved"
+	QRPairingWriting    QRPairingPhase = "writing"
+	QRPairingCanConfirm QRPairingPhase = "can_confirm"
+)
 
 // AdvancedSettings representa as configurações avançadas de uma instância
 type AdvancedSettings struct {

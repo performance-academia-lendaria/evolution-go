@@ -15,28 +15,38 @@ import (
 	"time"
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	event_types "github.com/evolution-foundation/evolution-go/pkg/internal/event_types"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
+	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
+	"gorm.io/gorm"
 )
 
 type InstanceService interface {
+	CreateQR(context.Context, *CreateStruct, string) error
+	ReadQRCreate(context.Context, string) (*instance_model.Instance, error)
+	DeleteQR(context.Context, string, string, QRDeleteBody) (string, error)
+	ReadQRDelete(context.Context, string, string) (instance_model.QRDeleteReceipt, error)
 	Create(data *CreateStruct) (*instance_model.Instance, error)
 	Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error)
+	ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error)
 	Reconnect(instance *instance_model.Instance) error
 	Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error)
 	Logout(instance *instance_model.Instance) (*instance_model.Instance, error)
+	ResetRejectedPairing(context.Context, string) error
 	Status(instance *instance_model.Instance) (*StatusStruct, error)
 	GetQr(instance *instance_model.Instance) (*QrcodeStruct, error)
 	Pair(data *PairStruct, instance *instance_model.Instance) (*PairReturnStruct, error)
 	GetAll() ([]*instance_model.Instance, error)
 	Info(instanceId string) (*instance_model.Instance, error)
-	Delete(id string) error
+	Delete(ctx context.Context, id string) (instance_model.QRDeleteReceipt, error)
 	SetProxy(id string, proxyConfig *ProxyConfig) error
 	SetProxyFromStruct(id string, data *SetProxyStruct) error
 	RemoveProxy(id string) error
@@ -47,16 +57,20 @@ type InstanceService interface {
 	UpdateAdvancedSettings(instanceId string, settings *instance_model.AdvancedSettings) error
 }
 
+var ErrInstanceWebhookConflict = instance_repository.ErrInstanceWebhookConflict
+var ErrQRHostIdentityRequired = errors.New("exact QR provisioning requires a configured host identity")
+
 type instances struct {
 	instanceRepository instance_repository.InstanceRepository
 	config             *config.Config
-	killChannel        map[string](chan bool)
-	clientPointer      map[string]*whatsmeow.Client
+	killChannel        *runtime_registry.Map[chan bool]
+	clientPointer      *runtime_registry.Map[*whatsmeow.Client]
 	whatsmeowService   whatsmeow_service.WhatsmeowService
 	loggerWrapper      *logger_wrapper.LoggerManager
 }
 
 type ProxyConfig struct {
+	Required bool   `json:"required,omitempty"`
 	Protocol string `json:"protocol,omitempty"`
 	Port     string `json:"port"`
 	Password string `json:"password"`
@@ -73,13 +87,14 @@ type CreateStruct struct {
 }
 
 type ConnectStruct struct {
-	WebhookUrl      string   `json:"webhookUrl"`
-	Subscribe       []string `json:"subscribe"`
-	Immediate       bool     `json:"immediate"`
-	Phone           string   `json:"phone"`
-	RabbitmqEnable  string   `json:"rabbitmqEnable"`
-	WebSocketEnable string   `json:"websocketEnable"`
-	NatsEnable      string   `json:"natsEnable"`
+	WebhookUrl                string   `json:"webhookUrl"`
+	Subscribe                 []string `json:"subscribe"`
+	Immediate                 bool     `json:"immediate"`
+	Phone                     string   `json:"phone"`
+	RabbitmqEnable            string   `json:"rabbitmqEnable"`
+	WebSocketEnable           string   `json:"websocketEnable"`
+	NatsEnable                string   `json:"natsEnable"`
+	RenewWebhookAuthorization bool     `json:"renewWebhookAuthorization"`
 }
 
 type StatusStruct struct {
@@ -96,9 +111,10 @@ type QrcodeStruct struct {
 	// passkey to finish linking (no QR to scan at that point). The manager uses
 	// PasskeyStage to switch its UI and PasskeyOpenUrl for the
 	// "Abrir WhatsApp Web" button that launches the passkey ceremony.
-	PasskeyStage   string `json:"passkeyStage,omitempty"`
-	PasskeyOpenURL string `json:"passkeyOpenUrl,omitempty"`
-	PasskeyCode    string `json:"passkeyCode,omitempty"`
+	PasskeyStage       string `json:"passkeyStage,omitempty"`
+	PasskeyOpenURL     string `json:"passkeyOpenUrl,omitempty"`
+	PasskeyCode        string `json:"passkeyCode,omitempty"`
+	PasskeyExpiresInMs *int64 `json:"passkeyExpiresInMs,omitempty"`
 }
 
 type PairStruct struct {
@@ -122,9 +138,9 @@ type ForceReconnectStruct struct {
 	Number string `json:"number"`
 }
 
-func (i *instances) ensureClientConnected(instanceId string) (*whatsmeow.Client, error) {
+func (i *instances) ensureLifecycleClient(instanceId string) (*whatsmeow.Client, error) {
 	logger := i.loggerWrapper.GetLogger(instanceId)
-	client := i.clientPointer[instanceId]
+	client := i.whatsmeowService.PairingClient(instanceId)
 	logger.LogInfo("[%s] Checking client connection status - Client exists: %v", instanceId, client != nil)
 
 	if client == nil {
@@ -138,7 +154,7 @@ func (i *instances) ensureClientConnected(instanceId string) (*whatsmeow.Client,
 		logger.LogInfo("[%s] Instance started, waiting 2 seconds...", instanceId)
 		time.Sleep(2 * time.Second)
 
-		client = i.clientPointer[instanceId]
+		client = i.whatsmeowService.PairingClient(instanceId)
 		logger.LogInfo("[%s] Checking new client - Exists: %v, Connected: %v",
 			instanceId,
 			client != nil,
@@ -162,20 +178,23 @@ func (i *instances) ensureClientConnected(instanceId string) (*whatsmeow.Client,
 	return client, nil
 }
 
-func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) {
-	if data.Proxy != nil {
-		data.Proxy.Protocol = utils.NormalizeProxyProtocol(data.Proxy.Protocol, data.Proxy.Port)
+func (i instances) newInstance(data *CreateStruct) (instance_model.Instance, error) {
+	proxy := data.Proxy
+	if proxy == nil && i.config.ProxyHost != "" && i.config.ProxyPort != "" && i.config.ProxyUsername != "" && i.config.ProxyPassword != "" {
+		proxy = &ProxyConfig{
+			Protocol: i.config.ProxyProtocol, Host: i.config.ProxyHost, Port: i.config.ProxyPort,
+			Username: i.config.ProxyUsername, Password: i.config.ProxyPassword,
+		}
+	}
+	if proxy != nil {
+		normalized := *proxy
+		normalized.Protocol = utils.NormalizeProxyProtocol(proxy.Protocol, proxy.Port)
+		proxy = &normalized
 	}
 
-	proxyJson, err := json.Marshal(data.Proxy)
+	proxyJson, err := json.Marshal(proxy)
 	if err != nil {
-		return nil, err
-	}
-
-	findInstance, _ := i.instanceRepository.GetInstanceByName(data.Name)
-
-	if findInstance != nil {
-		return nil, fmt.Errorf("instance already exists")
+		return instance_model.Instance{}, err
 	}
 
 	instance := instance_model.Instance{
@@ -198,15 +217,70 @@ func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) 
 		instance.IgnoreStatus = data.AdvancedSettings.IgnoreStatus
 	}
 
-	createdInstance, err := i.instanceRepository.Create(instance)
+	return instance, nil
+}
+
+func (i instances) Create(data *CreateStruct) (*instance_model.Instance, error) {
+	instance, err := i.newInstance(data)
 	if err != nil {
 		return nil, err
 	}
+	created, err := i.instanceRepository.Create(instance)
+	if err != nil || created == nil || data.Proxy != nil {
+		return created, err
+	}
+	response := *created
+	response.Proxy = "null"
+	return &response, nil
+}
 
-	return createdInstance, nil
+func (i instances) ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error) {
+	if strings.TrimSpace(i.config.ClientName) == "" {
+		return nil, "", "", ErrQRHostIdentityRequired
+	}
+	instance, err := i.instanceRepository.GetInstanceByID(instanceID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if instance.ClientName != i.config.ClientName {
+		return nil, "", "", gorm.ErrRecordNotFound
+	}
+	if data.RenewWebhookAuthorization {
+		if !instance.Connected || instance.Jid == "" || !webhook_producer.CanRenewWebhookAuthorization(i.config.WebhookSigningOrigin,
+			i.config.WebhookSigningSecret, instance.Id, instance.Webhook, data.WebhookUrl) {
+			return nil, "", "", ErrInstanceWebhookConflict
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := i.instanceRepository.RenewWebhookAuthorization(
+			ctx, instance.Id, instance.ClientName, instance.Webhook, data.WebhookUrl,
+		); err != nil {
+			return nil, "", "", err
+		}
+		if err := i.whatsmeowService.UpdateInstanceSettings(instance.Id); err != nil &&
+			!errors.Is(err, whatsmeow_service.ErrInstanceRuntimeUnavailable) {
+			return nil, "", "", err
+		}
+		instance.Webhook = data.WebhookUrl
+		return instance, instance.Jid, instance.Events, nil
+	}
+	if instance.Webhook != "" && instance.Webhook != "disabled" && instance.Webhook != data.WebhookUrl {
+		return nil, "", "", ErrInstanceWebhookConflict
+	}
+	return i.connect(data, instance, true)
 }
 
 func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error) {
+	if data.RenewWebhookAuthorization {
+		return nil, "", "", ErrInstanceWebhookConflict
+	}
+	return i.connect(data, instance, false)
+}
+
+func (i instances) connect(data *ConnectStruct, instance *instance_model.Instance, preserveWebhook bool) (*instance_model.Instance, string, string, error) {
+	if !instance.AllowsLegacyHost(i.legacyHost()) {
+		return nil, "", "", gorm.ErrRecordNotFound
+	}
 	if !whatsmeow_service.WAVersionReady() {
 		return nil, "", "", whatsmeow_service.ErrWAVersionNotReady
 	}
@@ -232,76 +306,44 @@ func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instanc
 
 	eventString := strings.Join(subscribedEvents, ",")
 
-	instance.Events = eventString
-	instance.Webhook = data.WebhookUrl
-	instance.RabbitmqEnable = data.RabbitmqEnable
-	instance.NatsEnable = data.NatsEnable
-	instance.WebSocketEnable = data.WebSocketEnable
+	requested := *instance
+	requested.Events = eventString
+	requested.Webhook = data.WebhookUrl
+	requested.RabbitmqEnable = data.RabbitmqEnable
+	requested.NatsEnable = data.NatsEnable
+	requested.WebSocketEnable = data.WebSocketEnable
 
-	err := i.instanceRepository.Update(instance)
+	var err error
+	if !instance.PendingPairingCheckpoint.IsLegacyWrite() &&
+		(instance.HasQRAuthProof() || (i.config.QRPairingReceipts && instance.Jid == "")) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		err = i.whatsmeowService.ConfigureReceiptHistory(ctx, &requested, preserveWebhook)
+		cancel()
+	} else {
+		err = i.instanceRepository.UpdateConnectionSettings(context.Background(), &requested, preserveWebhook)
+	}
 	if err != nil {
 		i.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error updating instance: %s", instance.Id, err)
 		return nil, "", "", err
 	}
+	*instance = requested
 
-	// Verifica se a instância já está rodando
-	isInstanceRunning := i.clientPointer[instance.Id] != nil
-
-	// Sincroniza as configurações na instância em execução (se já estiver conectada)
-	err = i.whatsmeowService.UpdateInstanceSettings(instance.Id)
-	if err != nil {
-		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance not in runtime yet, will be updated when connected", instance.Id)
-		isInstanceRunning = false
-	} else {
-		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance settings updated successfully in runtime", instance.Id)
-		isInstanceRunning = true
+	if preserveWebhook {
+		if err := i.whatsmeowService.StartQrInstance(instance.Id, instance.Webhook); err != nil {
+			return nil, "", "", err
+		}
+		return instance, instance.Jid, eventString, nil
 	}
 
-	// Se a instância não estiver rodando, inicia uma nova
-	if !isInstanceRunning {
-		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Starting new client instance", instance.Id)
-
-		clientData := &whatsmeow_service.ClientData{
-			Instance:      instance,
-			Subscriptions: subscribedEvents,
-			Phone:         data.Phone,
-			IsProxy:       false,
-		}
-
-		if instance.Proxy != "" || i.config.ProxyHost != "" {
-			var proxyConfig ProxyConfig
-			err := json.Unmarshal([]byte(instance.Proxy), &proxyConfig)
-			if err != nil {
-				i.loggerWrapper.GetLogger(instance.Id).LogError("[%s] error unmarshalling proxy config: %v", instance.Id, err)
-				return nil, "", "", err
-			}
-
-			if proxyConfig.Host != "" || i.config.ProxyHost != "" {
-				clientData.IsProxy = true
-			}
-		}
-
-		i.whatsmeowService.StartClient(clientData)
-	} else {
-		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance already running, settings updated without restarting client", instance.Id)
+	if err := i.whatsmeowService.StartConfiguredInstance(instance.Id); err != nil {
+		return nil, "", "", err
 	}
-
-	// logger.LogInfo("Waiting 1 seconds")
-	// time.Sleep(1000 * time.Millisecond)
-
-	// if i.clientPointer[instance.Id] != nil {
-	// 	if !i.clientPointer[instance.Id].IsConnected() {
-	// 		return instance, "", "", fmt.Errorf("failed to connect")
-	// 	}
-	// } else {
-	// 	return instance, "", "", fmt.Errorf("failed to connect")
-	// }
 
 	return instance, instance.Jid, eventString, nil
 }
 
 func (i instances) Reconnect(instance *instance_model.Instance) error {
-	_, err := i.ensureClientConnected(instance.Id)
+	_, err := i.ensureLifecycleClient(instance.Id)
 	if err != nil {
 		return err
 	}
@@ -310,13 +352,17 @@ func (i instances) Reconnect(instance *instance_model.Instance) error {
 }
 
 func (i instances) Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error) {
-	client, err := i.ensureClientConnected(instance.Id)
+	client, err := i.ensureLifecycleClient(instance.Id)
 	if err != nil {
 		return instance, err
 	}
 
 	if client.IsConnected() {
 		if client.IsLoggedIn() {
+			if runtime, ok := i.whatsmeowService.(interface{ QRPairingPending(string) bool }); ok &&
+				runtime.QRPairingPending(instance.Id) {
+				return instance, whatsmeow_service.ErrQRPairingPending
+			}
 			i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Disconnection successful", instance.Id)
 			if err := i.stopAndWait(instance); err != nil {
 				return instance, err
@@ -325,7 +371,7 @@ func (i instances) Disconnect(instance *instance_model.Instance) (*instance_mode
 			instance.Events = ""
 			instance.Connected = false
 
-			err := i.instanceRepository.Update(instance)
+			err := i.instanceRepository.UpdateDisconnected(instance.Id, true)
 			if err != nil {
 				return instance, err
 			}
@@ -340,7 +386,7 @@ func (i instances) Disconnect(instance *instance_model.Instance) (*instance_mode
 
 func (i instances) stopAndWait(instance *instance_model.Instance) error {
 	select {
-	case i.killChannel[instance.Id] <- true:
+	case i.killChannel.Get(instance.Id) <- true:
 	case <-time.After(5 * time.Second):
 		// A concurrently canceled worker may already have stopped receiving.
 	}
@@ -348,30 +394,35 @@ func (i instances) stopAndWait(instance *instance_model.Instance) error {
 }
 
 func (i instances) Logout(instance *instance_model.Instance) (*instance_model.Instance, error) {
-	client, err := i.ensureClientConnected(instance.Id)
+	if instance.HasQRAuthProof() {
+		return instance, instance_repository.ErrQRPairingCredentialUncertain
+	}
+	client, err := i.ensureLifecycleClient(instance.Id)
 	if err != nil {
 		return instance, err
 	}
 
+	if i.clientPointer.Get(instance.Id) != client {
+		return instance, i.whatsmeowService.CancelProvisionalQR(instance.Id, client)
+	}
+
+	stop := i.killChannel.Get(instance.Id)
 	if client.IsLoggedIn() && client.IsConnected() {
-		err := client.Logout(context.Background())
+		err := i.whatsmeowService.LogoutClient(context.Background(), instance.Id, client)
 		if err != nil {
 			return instance, err
 		}
 
 		instance.Connected = false
-		err = i.instanceRepository.Update(instance)
-		if err != nil {
-			return instance, err
-		}
+		instance.Jid = ""
 
 		select {
-		case i.killChannel[instance.Id] <- true:
+		case stop <- true:
 		case <-time.After(5 * time.Second):
 		}
 
-		delete(i.clientPointer, instance.Id)
-		delete(i.killChannel, instance.Id)
+		i.clientPointer.DeleteIf(instance.Id, client)
+		i.killChannel.DeleteIf(instance.Id, stop)
 
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Logout successful", instance.Id)
 		return instance, nil
@@ -381,12 +432,12 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 		client.Disconnect()
 
 		select {
-		case i.killChannel[instance.Id] <- true:
+		case stop <- true:
 		case <-time.After(5 * time.Second):
 		}
 
-		delete(i.clientPointer, instance.Id)
-		delete(i.killChannel, instance.Id)
+		i.clientPointer.DeleteIf(instance.Id, client)
+		i.killChannel.DeleteIf(instance.Id, stop)
 
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Disconnection successful", instance.Id)
 		return instance, nil
@@ -396,8 +447,14 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 	return instance, fmt.Errorf("ignoring logout as it was not connected")
 }
 
+func (i instances) ResetRejectedPairing(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return i.whatsmeowService.ResetRejectedPairing(ctx, id)
+}
+
 func (i instances) Status(instance *instance_model.Instance) (*StatusStruct, error) {
-	client := i.clientPointer[instance.Id]
+	client := i.clientPointer.Get(instance.Id)
 
 	if client == nil {
 		return &StatusStruct{
@@ -426,7 +483,7 @@ func (i instances) Status(instance *instance_model.Instance) (*StatusStruct, err
 
 func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, error) {
 	logger := i.loggerWrapper.GetLogger(instance.Id)
-	client := i.clientPointer[instance.Id]
+	client := i.whatsmeowService.PairingClient(instance.Id)
 
 	// Se não há cliente ou o cliente está logado, precisamos iniciar um novo cliente
 	if client == nil || client.IsLoggedIn() {
@@ -448,7 +505,7 @@ func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, erro
 		time.Sleep(3 * time.Second)
 
 		// Verificar novamente se há cliente
-		client = i.clientPointer[instance.Id]
+		client = i.whatsmeowService.PairingClient(instance.Id)
 		if client != nil && client.IsLoggedIn() {
 			return nil, fmt.Errorf("session already logged in")
 		}
@@ -458,7 +515,7 @@ func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, erro
 	}
 
 	// Buscar instância atualizada do banco para pegar o QR code mais recente
-	instance, err := i.instanceRepository.GetInstanceByID(instance.Id)
+	code, err := i.readCurrentQR(instance.Id)
 	if err != nil {
 		return nil, err
 	}
@@ -470,26 +527,26 @@ func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, erro
 	if store := i.whatsmeowService.PasskeyCeremonyStore(); store != nil {
 		if token, state, ok := store.StateByInstance(instance.Id); ok {
 			logger.LogInfo("[%s] Passkey ceremony active (stage=%s) — returning passkey info instead of QR", instance.Id, state.Stage)
+			remaining := max(int64(0), time.Until(state.ExpiresAt).Milliseconds())
 			return &QrcodeStruct{
-				PasskeyStage:   state.Stage,
-				PasskeyCode:    state.Code,
-				PasskeyOpenURL: buildPasskeyOpenURL(token),
+				PasskeyStage:       state.Stage,
+				PasskeyCode:        state.Code,
+				PasskeyOpenURL:     buildPasskeyOpenURL(token),
+				PasskeyExpiresInMs: &remaining,
 			}, nil
 		}
 	}
 
-	code := instance.Qrcode
 	if code == "" {
 		// Se não há QR code ainda, aguardar um pouco mais e tentar novamente
 		logger.LogInfo("[%s] No QR code available yet, waiting a bit more...", instance.Id)
 		time.Sleep(2 * time.Second)
 
-		instance, err = i.instanceRepository.GetInstanceByID(instance.Id)
+		code, err = i.readCurrentQR(instance.Id)
 		if err != nil {
 			return nil, err
 		}
 
-		code = instance.Qrcode
 		if code == "" {
 			return nil, fmt.Errorf("no QR code available. Please wait a moment and try again")
 		}
@@ -508,6 +565,19 @@ func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, erro
 	return qr, nil
 }
 
+func (i instances) readCurrentQR(id string) (string, error) {
+	client := i.whatsmeowService.PairingClient(id)
+	instance, err := i.instanceRepository.GetInstanceByID(id)
+	if err != nil {
+		return "", err
+	}
+	if instance.Qrcode == "" || client == nil || !i.whatsmeowService.HasQRWorker(id) ||
+		i.whatsmeowService.PairingClient(id) != client {
+		return "", nil
+	}
+	return instance.Qrcode, nil
+}
+
 // buildPasskeyOpenURL builds the URL the manager opens to start the passkey
 // ceremony: https://web.whatsapp.com/#wapk=<base64url({t:token,b:publicBase})>.
 // publicBase must be the PUBLICLY reachable API base the browser can hit; set it
@@ -524,7 +594,7 @@ func buildPasskeyOpenURL(token string) string {
 
 func (i instances) Pair(data *PairStruct, instance *instance_model.Instance) (*PairReturnStruct, error) {
 	logger := i.loggerWrapper.GetLogger(instance.Id)
-	client := i.clientPointer[instance.Id]
+	client := i.whatsmeowService.PairingClient(instance.Id)
 
 	if client == nil || !client.IsConnected() {
 		if client != nil && client.IsLoggedIn() {
@@ -538,7 +608,7 @@ func (i instances) Pair(data *PairStruct, instance *instance_model.Instance) (*P
 		// Wait for the WA websocket connection and initial QR generation to establish.
 		// PairPhone must be called after the QR event is received per whatsmeow docs.
 		time.Sleep(3 * time.Second)
-		client = i.clientPointer[instance.Id]
+		client = i.whatsmeowService.PairingClient(instance.Id)
 		if client == nil {
 			return nil, fmt.Errorf("failed to initialize client for pairing")
 		}
@@ -564,15 +634,15 @@ func (i instances) GetAll() ([]*instance_model.Instance, error) {
 	}
 
 	for _, instance := range instances {
-		if client := i.clientPointer[instance.Id]; client != nil {
+		if client := i.clientPointer.Get(instance.Id); client != nil {
 			instance.Connected = client.IsLoggedIn()
 		} else {
 			instance.Connected = false
 		}
 
 		instance.Proxy = ""
+		i.hideExpiredQR(instance)
 	}
-
 	return instances, nil
 }
 
@@ -583,7 +653,7 @@ func (i instances) Info(instanceId string) (*instance_model.Instance, error) {
 	}
 
 	// Atualiza o status connected com base no estado real do cliente
-	if client := i.clientPointer[instance.Id]; client != nil {
+	if client := i.clientPointer.Get(instance.Id); client != nil {
 		instance.Connected = client.IsLoggedIn()
 	} else {
 		instance.Connected = false
@@ -591,34 +661,86 @@ func (i instances) Info(instanceId string) (*instance_model.Instance, error) {
 
 	instance.Proxy = ""
 
+	i.hideExpiredQR(instance)
 	return instance, nil
 }
 
-func (i instances) Delete(id string) error {
-	instance, err := i.instanceRepository.GetInstanceByID(id)
-	if err != nil {
-		return err
+func (i instances) hideExpiredQR(instance *instance_model.Instance) {
+	if instance.Qrcode != "" && instance.ClientName == i.config.ClientName &&
+		!i.whatsmeowService.HasQRWorker(instance.Id) {
+		instance.Qrcode = ""
 	}
+}
 
-	if i.clientPointer[instance.Id] != nil && i.clientPointer[instance.Id].IsConnected() {
-		if i.clientPointer[instance.Id].IsLoggedIn() {
-			i.clientPointer[instance.Id].Logout(context.Background())
+func (i instances) Delete(ctx context.Context, id string) (instance_model.QRDeleteReceipt, error) {
+	host := i.legacyHost()
+	instance, err := i.instanceRepository.GetInstanceByIDContext(ctx, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if instanceID, parseErr := uuid.Parse(id); parseErr == nil {
+			return i.readLegacyDeleteReceipt(ctx, instanceID.String(), host)
 		}
-		i.clientPointer[instance.Id].Disconnect()
 	}
-
-	// Limpar cache via whatsmeow service
-	err = i.whatsmeowService.ClearInstanceCache(instance.Id, instance.Token)
 	if err != nil {
-		i.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Failed to clear instance cache: %v", instance.Id, err)
+		return instance_model.QRDeleteReceipt{}, err
 	}
 
-	err = i.instanceRepository.Delete(id)
+	if !instance.AllowsLegacyHost(host) {
+		return instance_model.QRDeleteReceipt{}, gorm.ErrRecordNotFound
+	}
+	var authenticatedFingerprint string
+	var verifySession func() bool
+	loggedOut := instance.Jid == "" && !instance.Connected && instance.LegacyLogoutReceiptID != nil
+	if host == "" && instance.ClientName != "" && !loggedOut {
+		authenticatedFingerprint, verifySession = i.whatsmeowService.SnapshotAuthenticatedSession(ctx, instance.Id, instance.Jid)
+		if authenticatedFingerprint == "" || verifySession == nil {
+			return instance_model.QRDeleteReceipt{}, gorm.ErrRecordNotFound
+		}
+	}
+	lookup := func(ctx context.Context, jid string) (instance_model.QRUnlinkCredential, error) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		credential, err := i.whatsmeowService.QRUnlinkCredential(ctx, jid)
+		if err == nil && verifySession != nil && (credential.Fingerprint != authenticatedFingerprint || !verifySession()) {
+			return instance_model.QRUnlinkCredential{}, gorm.ErrRecordNotFound
+		}
+		return credential, err
+	}
+	err = i.whatsmeowService.RemoveQRInstance(ctx, instance.Id, true, func(func() bool) (string, *instance_model.Instance, error) {
+		if verifySession != nil && !verifySession() {
+			return "", nil, gorm.ErrRecordNotFound
+		}
+		return i.instanceRepository.Delete(ctx, instance, host, lookup)
+	})
 	if err != nil {
-		return err
+		return instance_model.QRDeleteReceipt{}, err
 	}
+	receipt, err := i.readLegacyDeleteReceipt(ctx, instance.Id, host)
+	if err != nil {
+		// Relational removal committed. Let callers check the durable
+		// receipt if its current unlink state could not be read.
+		receipt = instance_model.QRDeleteReceipt{Outcome: instance_repository.QRDeleted, UnlinkPending: true,
+			OperationID: instance_repository.LegacyQRDeleteOperationID(instance.Id)}
+	}
+	return receipt, nil
+}
 
-	return nil
+func (i instances) legacyHost() string {
+	if i.config == nil {
+		return ""
+	}
+	return i.config.ClientName
+}
+
+func (i instances) readLegacyDeleteReceipt(ctx context.Context, instanceID, owner string) (instance_model.QRDeleteReceipt, error) {
+	operationID := instance_repository.LegacyQRDeleteOperationID(instanceID)
+	readCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	receipt, err := i.instanceRepository.ReadQRDeleteReceipt(readCtx, instanceID, operationID, owner, "")
+	if err != nil {
+		return instance_model.QRDeleteReceipt{}, err
+	}
+	receipt.OperationID = operationID
+	return receipt, nil
 }
 
 func (i instances) SetProxy(id string, proxyConfig *ProxyConfig) error {
@@ -652,7 +774,7 @@ func (i instances) SetProxy(id string, proxyConfig *ProxyConfig) error {
 	instance.Proxy = string(proxyJSON)
 
 	// Update instance in database
-	err = i.instanceRepository.Update(instance)
+	err = i.instanceRepository.UpdateProxy(id, instance.Proxy)
 	if err != nil {
 		i.loggerWrapper.GetLogger(id).LogError("[%s] Failed to update instance with proxy: %v", id, err)
 		return err
@@ -690,7 +812,7 @@ func (i instances) RemoveProxy(id string) error {
 
 	instance.Proxy = ""
 
-	err = i.instanceRepository.Update(instance)
+	err = i.instanceRepository.UpdateProxy(id, instance.Proxy)
 	if err != nil {
 		return err
 	}
@@ -703,10 +825,13 @@ func (i instances) RemoveProxy(id string) error {
 }
 
 func (i instances) ForceReconnect(instanceId string, number string) error {
+	if id, err := uuid.Parse(instanceId); err == nil {
+		instanceId = id.String()
+	}
 	if !whatsmeow_service.WAVersionReady() {
 		return whatsmeow_service.ErrWAVersionNotReady
 	}
-	if i.clientPointer[instanceId] != nil && i.clientPointer[instanceId].IsConnected() && i.clientPointer[instanceId].IsLoggedIn() {
+	if client := i.clientPointer.Get(instanceId); client != nil && client.IsConnected() && client.IsLoggedIn() {
 		return fmt.Errorf("client already connected")
 	}
 
@@ -721,16 +846,12 @@ func (i instances) ForceReconnect(instanceId string, number string) error {
 
 	time.Sleep(2 * time.Second)
 
-	if i.clientPointer[instanceId] != nil {
-		if !i.clientPointer[instanceId].IsConnected() {
-			return fmt.Errorf("failed to connect")
-		}
-
-		if !i.clientPointer[instanceId].IsLoggedIn() {
-			return fmt.Errorf("failed to login")
-		}
-	} else {
+	client := i.clientPointer.Get(instanceId)
+	if client == nil || !client.IsConnected() {
 		return fmt.Errorf("failed to connect")
+	}
+	if !client.IsLoggedIn() {
+		return fmt.Errorf("failed to login")
 	}
 
 	return nil
@@ -881,8 +1002,8 @@ func (i instances) UpdateAdvancedSettings(instanceId string, settings *instance_
 
 func NewInstanceService(
 	instanceRepository instance_repository.InstanceRepository,
-	killChannel map[string](chan bool),
-	clientPointer map[string]*whatsmeow.Client,
+	killChannel *runtime_registry.Map[chan bool],
+	clientPointer *runtime_registry.Map[*whatsmeow.Client],
 	whatsmeowService whatsmeow_service.WhatsmeowService,
 	config *config.Config,
 	loggerWrapper *logger_wrapper.LoggerManager,

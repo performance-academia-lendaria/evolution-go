@@ -1,5 +1,31 @@
 # Evolution GO - Changelog
 
+
+## 0.7.2-1.0.0 — Unreleased
+
+Based on official Evolution Go 0.7.2, commit
+`9337afc47e10b86cc896a6f432240e40fee95dd1`.
+
+### Changed
+
+- Deleting an instance can return HTTP 202 with a `Location` receipt while
+  WhatsApp unlinking is pending. Consumers must read the receipt until the
+  operation reaches a terminal state.
+- QR creation, pairing and unlinking use the exact instance and durable
+  operation identity. The Manager follows pending deletions and supports
+  renewing expired QR codes.
+- Webhook delivery can be signed for authorized callbacks. Logout notifications,
+  pending unlinks and history processing retain their state across restarts.
+
+### Deployment
+
+- Prepare the instance and authentication schemas offline, run the cutover
+  preflight and restart each host in sequence. Keep the webhook receiver
+  available and pause QR writes across the consumer transition.
+- Staging on the preceding build verified an upgrade with a paired device and
+  delivery of one WhatsApp message sent while the old server was offline.
+  Record the digest and result for this versioned image before publishing.
+
 ## 0.7.2-0.1.1 — 2026-11-12
 
 Compatible fixes on the official Evolution Go 0.7.2 base (tag `0.7.2`,

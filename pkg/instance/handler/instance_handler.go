@@ -3,11 +3,17 @@ package instance_handler
 import (
 	"errors"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	config "github.com/evolution-foundation/evolution-go/pkg/config"
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_service "github.com/evolution-foundation/evolution-go/pkg/instance/service"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
@@ -15,8 +21,14 @@ import (
 )
 
 type InstanceHandler interface {
+	CreateQR(ctx *gin.Context)
+	ReadQRCreate(ctx *gin.Context)
+	DeleteQR(ctx *gin.Context)
+	ReadQRDelete(ctx *gin.Context)
 	Create(ctx *gin.Context)
 	Connect(ctx *gin.Context)
+	ConnectByID(ctx *gin.Context)
+	QRProvisioning(ctx *gin.Context)
 	Reconnect(ctx *gin.Context)
 	Disconnect(ctx *gin.Context)
 	Logout(ctx *gin.Context)
@@ -58,47 +70,14 @@ func (i *instanceHandler) Create(ctx *gin.Context) {
 		return
 	}
 
-	if data.Name == "" {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": "name is required"})
+	if data == nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid create request"})
 		return
 	}
-
-	if data.Token == "" {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": "token is required"})
+	if err := validateCreate(data); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-
-	if data.Proxy != nil {
-		if data.Proxy.Port == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "proxy port is required"})
-			return
-		}
-
-		if data.Proxy.Password == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "proxy password is required"})
-			return
-		}
-
-		if data.Proxy.Username == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "proxy username is required"})
-			return
-		}
-
-		if data.Proxy.Host == "" {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "proxy host is required"})
-			return
-		}
-	} else {
-		if i.config.ProxyHost != "" && i.config.ProxyPort != "" && i.config.ProxyUsername != "" && i.config.ProxyPassword != "" {
-			data.Proxy = &instance_service.ProxyConfig{
-				Host:     i.config.ProxyHost,
-				Port:     i.config.ProxyPort,
-				Username: i.config.ProxyUsername,
-				Password: i.config.ProxyPassword,
-			}
-		}
-	}
-
 	createdInstance, err := i.instanceService.Create(data)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -106,6 +85,27 @@ func (i *instanceHandler) Create(ctx *gin.Context) {
 	}
 
 	ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": createdInstance})
+}
+
+func validateCreate(data *instance_service.CreateStruct) error {
+	switch {
+	case data.Name == "":
+		return errors.New("name is required")
+	case data.Token == "":
+		return errors.New("token is required")
+	case data.Proxy == nil:
+		return nil
+	case data.Proxy.Port == "":
+		return errors.New("proxy port is required")
+	case data.Proxy.Password == "":
+		return errors.New("proxy password is required")
+	case data.Proxy.Username == "":
+		return errors.New("proxy username is required")
+	case data.Proxy.Host == "":
+		return errors.New("proxy host is required")
+	default:
+		return nil
+	}
 }
 
 // Connect to instance
@@ -136,6 +136,106 @@ func (i *instanceHandler) Connect(ctx *gin.Context) {
 	}
 
 	instance, jid, eventString, err := i.instanceService.Connect(data, instance)
+	respondConnect(ctx, instance, jid, eventString, err)
+}
+
+// @Summary Configure pairing for an exact instance
+// @Description Requires the host administration key and preserves an existing webhook claim.
+// @Tags Instance
+// @Accept json
+// @Produce json
+// @Param apikey header string true "Host administration key"
+// @Param instanceId path string true "Instance UUID"
+// @Param instance body instance_service.ConnectStruct true "Pairing settings"
+// @Success 200 {object} gin.H
+// @Failure 400 {object} gin.H
+// @Failure 401 {object} gin.H
+// @Failure 404 {object} gin.H
+// @Failure 409 {object} gin.H
+// @Failure 500 {object} gin.H
+// @Failure 503 {object} gin.H
+// @Router /instance/connect/{instanceId} [post]
+func (i *instanceHandler) ConnectByID(ctx *gin.Context) {
+	instanceID, err := uuid.Parse(ctx.Param("instanceId"))
+	if err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid instance ID"})
+		return
+	}
+	var data instance_service.ConnectStruct
+	if err := ctx.ShouldBindJSON(&data); err != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid connection request"})
+		return
+	}
+	if data.Phone != "" {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "exact provisioning requires QR pairing"})
+		return
+	}
+	webhook, err := url.Parse(data.WebhookUrl)
+	if err != nil || (webhook.Scheme != "http" && webhook.Scheme != "https") || webhook.Hostname() == "" || webhook.User != nil {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook URL"})
+		return
+	}
+	if port := webhook.Port(); port != "" {
+		value, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || value == 0 {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook URL"})
+			return
+		}
+	}
+	instance, jid, events, err := i.instanceService.ConnectByID(&data, instanceID.String())
+	if errors.Is(err, instance_service.ErrInstanceWebhookConflict) {
+		ctx.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, instance_service.ErrQRHostIdentityRequired) {
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		ctx.JSON(http.StatusNotFound, gin.H{"error": "instance not found"})
+		return
+	}
+	respondConnect(ctx, instance, jid, events, err)
+}
+
+// @Summary Check support and readiness for exact-instance QR provisioning
+// @Tags Instance
+// @Produce json
+// @Param apikey header string true "Host administration key"
+// @Success 200 {object} gin.H
+// @Failure 401 {object} gin.H
+// @Router /instance/qr-provisioning [get]
+func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
+	signingFingerprint := webhook_producer.CallbackSigningFingerprint(
+		i.config.WebhookSigningOrigin, i.config.WebhookSigningSecret,
+	)
+	data := gin.H{
+		"exactConnect":                 true,
+		"qrCommands":                   3,
+		"ready":                        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
+		"webhookCallbackAuthorization": signingFingerprint != "",
+	}
+	if signingFingerprint != "" {
+		data["webhookCallbackFingerprint"] = signingFingerprint
+	}
+	if fingerprint := i.defaultProxyFingerprint(); fingerprint != "" {
+		data["proxyFingerprint"] = fingerprint
+	}
+	ctx.JSON(http.StatusOK, gin.H{"data": data})
+}
+
+func (i *instanceHandler) defaultProxyFingerprint() string {
+	cfg := i.config
+	return i.proxyFingerprint(cfg.ProxyHost, cfg.ProxyPort, cfg.ProxyUsername, cfg.ProxyPassword, cfg.ProxyProtocol)
+}
+
+func (i *instanceHandler) proxyFingerprint(host, port, user, password, protocol string) string {
+	return instance_service.QRProxyFingerprint(i.config.GlobalApiKey, instance_service.ProxyConfig{
+		Host: host, Port: port, Username: user, Password: password, Protocol: protocol,
+	})
+}
+
+func respondConnect(ctx *gin.Context, instance *instance_model.Instance, jid, eventString string, err error) {
 	if err != nil {
 		ctx.JSON(instanceErrorStatus(err, http.StatusInternalServerError), gin.H{"error": err.Error()})
 		return
@@ -214,6 +314,7 @@ func (i *instanceHandler) Disconnect(ctx *gin.Context) {
 // @Tags Instance
 // @Accept json
 // @Produce json
+// @Param resetRejectedPairing query boolean false "Detach an offline pairing after login rejection or completed revocation"
 // @Success 200 {object} gin.H "Instance logged out successfully"
 // @Failure 500 {object} gin.H "Internal server error"
 // @Router /instance/logout [delete]
@@ -224,6 +325,23 @@ func (i *instanceHandler) Logout(ctx *gin.Context) {
 	if !ok {
 		ctx.JSON(http.StatusNotFound, gin.H{"error": "instance not found"})
 		return
+	}
+
+	if value, exists := ctx.GetQuery("resetRejectedPairing"); exists {
+		reset, err := strconv.ParseBool(value)
+		if err != nil {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid resetRejectedPairing option"})
+			return
+		}
+		if reset {
+			err := i.instanceService.ResetRejectedPairing(ctx.Request.Context(), instance.Id)
+			if err != nil {
+				ctx.JSON(instanceErrorStatus(err, http.StatusConflict), gin.H{"error": err.Error()})
+				return
+			}
+			ctx.JSON(http.StatusOK, gin.H{"message": "success"})
+			return
+		}
 	}
 
 	updateInstance, err := i.instanceService.Logout(instance)
@@ -387,6 +505,8 @@ func (i *instanceHandler) Info(ctx *gin.Context) {
 // @Produce json
 // @Param instanceId path string true "Instance Id"
 // @Success 200 {object} gin.H "Instance deleted successfully"
+// @Param receiptLocation query string false "Use relative for a receipt URL relative to this request"
+// @Success 202 {object} gin.H "WhatsApp unlink pending"
 // @Failure 400 {object} gin.H "Error on validation"
 // @Failure 500 {object} gin.H "Internal server error"
 // @Router /instance/delete/{instanceId} [delete]
@@ -398,13 +518,23 @@ func (i *instanceHandler) Delete(ctx *gin.Context) {
 		return
 	}
 
-	err := i.instanceService.Delete(instanceId)
+	receipt, err := i.instanceService.Delete(ctx.Request.Context(), instanceId)
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	ctx.JSON(http.StatusOK, gin.H{"message": "success"})
+	if receipt.UnlinkPending {
+		path := "qr-delete/" + url.PathEscape(instanceId) + "/" + receipt.OperationID
+		location := "/instance/" + path
+		if ctx.Query("receiptLocation") == "relative" {
+			location = "../" + path
+		}
+		ctx.Header("Location", location)
+		respondQRDelete(ctx, receipt, nil)
+		return
+	}
+	ctx.JSON(http.StatusOK, gin.H{"message": "success", "data": receipt})
 }
 
 // Set proxy

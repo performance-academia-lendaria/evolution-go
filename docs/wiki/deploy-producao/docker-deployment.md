@@ -438,6 +438,88 @@ docker service update --image evoapicloud/evolution-go:v1.2.0 evolution_evolutio
 docker stack rm evolution
 ```
 
+### Troca de versão em hosts com recibos de QR
+
+Use uma troca sequencial para cada `CLIENT_NAME` que compartilha o armazenamento de autenticação. Confirme a saída do processo anterior antes de iniciar o candidato com essa identidade.
+
+Antes de atualizar um banco que já possui `qr_instance_commands`, conclua ou
+reconcilie as desvinculações pendentes da versão anterior com prova da credencial
+original. O JID sozinho não permite identificar a credencial. A migração offline
+verifica todos os hosts do banco. O startup e o preflight verificam o host atual.
+Recibos novos que aguardam reconciliação ficam marcados com
+`unlink_reconciliation_required`. Eles aparecem como pendentes e o worker só
+trata tarefas com prova da credencial.
+
+Em um banco de autenticação PostgreSQL com identidade verificada, recibos novos
+podem compartilhar a confirmação de desvinculação entre hosts que usam esse
+mesmo banco e geração. Recibos sem essa identidade continuam restritos ao host
+que os criou.
+
+Se a senha de um proxy obrigatório mudar durante uma desvinculação pendente,
+configure `PROXY_PASSWORD` no host para o mesmo protocolo, endereço, porta e
+`PROXY_USERNAME` que o recibo registrou. Se a conexão com a senha gravada falhar,
+o worker tenta a senha atual pelo mesmo proxy.
+
+1. Prepare a autenticação PostgreSQL com `-migrate-qr-auth-schema`. Em uma base nova, esse comando também inicializa as tabelas do SDK antes do preflight. Para SQLite, pare os processos que usam o arquivo antes de rodar o mesmo comando com `-qr-store-offline`.
+2. Pare os processos que servem o banco de instâncias antes de rodar `-migrate-qr-instance-schema -qr-store-offline`.
+3. Execute o candidato com `-check-qr-cutover` usando o `CLIENT_NAME`, os bancos e o arquivo de autenticação do serviço. O comando confere o contrato na configuração existente e encerra. Em caso de falha, corrija a causa antes de iniciar o candidato.
+4. Suba o candidato com o mesmo armazenamento de autenticação. Se a reconexão estiver habilitada, confirme que as sessões válidas voltaram e que o envio e o recebimento funcionam.
+
+A migração de instâncias cria `qr_logout_fallbacks` e instala dois gatilhos.
+Um protege checkpoints de pareamento de atualizações legadas. O outro invalida
+a autorização para excluir uma instância após logout quando o pareamento ou o
+host muda. O preflight confere que os dois gatilhos estão ativos. A conta de serviço
+precisa de `SELECT`, `INSERT`, `UPDATE` em `on_connect` e `DELETE` nessa tabela. Se as filas normais estiverem
+indisponíveis durante a migração, o serviço guarda o aviso nessa tabela.
+Assim que a fila de entrega estiver disponível, o worker transfere o aviso e
+acompanha a entrega pelo outbox.
+
+A mesma migração offline protege IDs de instância retirados e etiquetas no
+PostgreSQL. `instances`, `qr_instance_commands` e `labels` devem estar no schema
+ativo. Um ID com recibo terminal de exclusão exige reconciliação se a instância
+ainda estiver presente. A migração preserva etiquetas órfãs anteriores e bloqueia
+novas inserções ou edições com referência ausente. Mantenha as proteções ao voltar
+para um binário anterior, pois elas se aplicam às instruções SQL desse binário.
+
+Em hosts nomeados com os schemas de QR disponíveis, novas gravações de
+pareamento legado identificam a geração exata do banco de autenticação. Após
+uma interrupção, essa geração pode confirmar a credencial gravada ou liberar uma
+reserva sem gravação. Tentativas antigas sem essa identificação só são retomadas
+quando a credencial correspondente à impressão registrada é encontrada.
+
+#### Reversão para uma versão anterior à fila de intenções de logout
+
+Use reversão manual para essa troca de versão. Suspenda a entrada de novos eventos
+de QR e mantenha a versão atual em execução para transferir as intenções e concluir
+os avisos. No banco de instâncias, consulte as filas para o `CLIENT_NAME` que
+vai voltar à versão anterior.
+
+```sql
+SELECT count(*) AS pending_intents
+FROM qr_logout_intents
+WHERE client_name = :'client_name';
+
+SELECT count(*) AS pending_live_notices
+FROM qr_logout_fallbacks
+WHERE client_name = :'client_name';
+
+SELECT count(*) AS pending_notifications
+FROM qr_history_revocations
+WHERE client_name = :'client_name'
+  AND (notification_due_at IS NOT NULL OR notification_pending_at IS NOT NULL)
+  AND notification_completed_at IS NULL;
+
+SELECT count(*) AS pending_unlinks
+FROM qr_instance_commands
+WHERE client_name = :'client_name' AND unlink_due_at IS NOT NULL;
+```
+
+Execute as consultas no `psql` com `-v client_name=VALOR`. Com as contagens
+zeradas, pare a versão atual, confirme as contagens novamente e inicie a versão
+anterior. Se restar trabalho, retome a versão atual para concluir a entrega.
+A versão anterior só lê a fila de avisos agendados e não reaproveita o corpo
+salvo para retentativas de webhook.
+
 ---
 
 ## Deploy com Kubernetes

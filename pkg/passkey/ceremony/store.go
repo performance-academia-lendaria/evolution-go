@@ -44,6 +44,7 @@ type State struct {
 	Code          string          `json:"code,omitempty"`
 	SkipHandoffUX bool            `json:"skipHandoffUX"`
 	Error         string          `json:"error,omitempty"`
+	ExpiresAt     time.Time       `json:"-"`
 }
 
 type entry struct {
@@ -223,7 +224,9 @@ func (s *Store) StateByInstance(instanceID string) (token string, state State, o
 	if time.Now().After(e.expiresAt) {
 		return "", State{}, false
 	}
-	return tok, e.state, true
+	state = e.state
+	state.ExpiresAt = e.expiresAt
+	return tok, state, true
 }
 
 // HasActiveByInstance reports whether an instance has a non-expired passkey

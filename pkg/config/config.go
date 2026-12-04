@@ -3,6 +3,7 @@ package config
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"strconv"
@@ -12,11 +13,16 @@ import (
 	"github.com/gomessguii/logger"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	gormLogger "gorm.io/gorm/logger"
 
 	config_env "github.com/evolution-foundation/evolution-go/pkg/config/env"
 )
 
 type Config struct {
+	WebhookSigningOrigin         string
+	WebhookSigningSecret         string
+	WebhookSigningPreviousSecret string
+
 	PostgresAuthDB       string
 	postgresUsersDB      string
 	PostgresHost         string
@@ -61,6 +67,12 @@ type Config struct {
 	EventIgnoreStatus    bool
 	QrcodeMaxCount       int
 	CheckUserExists      bool
+
+	// QRPairingReceipts is wired into the local integration fixture. The
+	// server configuration leaves it disabled until lease and unlink are ready.
+	QRPairingReceipts bool
+	// Set before serving requests when the explicit QR schemas are incomplete.
+	QRReceiptSchemasUnavailable bool
 
 	// Logger configurations
 	LogMaxSize    int
@@ -143,14 +155,17 @@ func extractDBNameAndAdminDSN(dsn string) (string, string, error) {
 	return dbName, strings.Join(adminParts, " "), nil
 }
 
+func (c *Config) usersDBDSN() string {
+	if c.postgresUsersDB != "" {
+		return c.postgresUsersDB
+	}
+	return fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable", c.PostgresHost, c.PostgresPort, c.PostgresUser, c.PostgresPassword, c.PostgresDB)
+}
+
 func (c *Config) CreateUsersDB() (*gorm.DB, error) {
 	logger.LogDebug("Connecting to database on: %s", c.postgresUsersDB)
 
-	dbDSN := c.postgresUsersDB
-
-	if c.postgresUsersDB == "" {
-		dbDSN = fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable", c.PostgresHost, c.PostgresPort, c.PostgresUser, c.PostgresPassword, c.PostgresDB)
-	}
+	dbDSN := c.usersDBDSN()
 
 	if err := ensureDBExists(dbDSN); err != nil {
 		logger.LogWarn("[CONFIG] Auto-setup failed (will try connecting anyway): %v", err)
@@ -158,7 +173,12 @@ func (c *Config) CreateUsersDB() (*gorm.DB, error) {
 
 	db, err := gorm.Open(
 		postgres.Open(dbDSN),
-		&gorm.Config{},
+		&gorm.Config{Logger: gormLogger.New(log.New(os.Stdout, "\r\n", log.LstdFlags), gormLogger.Config{
+			SlowThreshold:        200 * time.Millisecond,
+			LogLevel:             gormLogger.Warn,
+			ParameterizedQueries: true,
+			Colorful:             true,
+		})},
 	)
 	if err != nil {
 		return nil, err
@@ -210,19 +230,35 @@ func (c *Config) CreateAuthDB() (*sql.DB, error) {
 	return db, nil
 }
 
+func databaseSettingsFromEnv() (Config, error) {
+	database := Config{
+		PostgresAuthDB:   os.Getenv(config_env.POSTGRES_AUTH_DB),
+		postgresUsersDB:  os.Getenv(config_env.POSTGRES_USERS_DB),
+		PostgresHost:     os.Getenv(config_env.POSTGRES_HOST),
+		PostgresPort:     os.Getenv(config_env.POSTGRES_PORT),
+		PostgresUser:     os.Getenv(config_env.POSTGRES_USER),
+		PostgresPassword: os.Getenv(config_env.POSTGRES_PASSWORD),
+		PostgresDB:       os.Getenv(config_env.POSTGRES_DB),
+	}
+	if database.postgresUsersDB == "" && (database.PostgresHost == "" || database.PostgresPort == "" ||
+		database.PostgresUser == "" || database.PostgresPassword == "" || database.PostgresDB == "") {
+		return Config{}, fmt.Errorf("required PostgreSQL instance database configuration is missing")
+	}
+	return database, nil
+}
+
+func UsersDBDSNFromEnv() (string, error) {
+	database, err := databaseSettingsFromEnv()
+	if err != nil {
+		return "", err
+	}
+	return database.usersDBDSN(), nil
+}
+
 func Load() *Config {
-	postgresAuthDB := os.Getenv(config_env.POSTGRES_AUTH_DB)
-
-	postgresUsersDB := os.Getenv(config_env.POSTGRES_USERS_DB)
-
-	postgresHost := os.Getenv(config_env.POSTGRES_HOST)
-	postgresPort := os.Getenv(config_env.POSTGRES_PORT)
-	postgresUser := os.Getenv(config_env.POSTGRES_USER)
-	postgresPassword := os.Getenv(config_env.POSTGRES_PASSWORD)
-	postgresDB := os.Getenv(config_env.POSTGRES_DB)
-
-	if postgresUsersDB == "" && (postgresHost == "" || postgresPort == "" || postgresUser == "" || postgresPassword == "" || postgresDB == "") {
-		logger.LogFatal("[CONFIG] required database configuration variables are missing. Please check your environment configuration.")
+	database, err := databaseSettingsFromEnv()
+	if err != nil {
+		logger.LogFatal("[CONFIG] %v", err)
 	}
 
 	databaseSaveMessages := os.Getenv(config_env.DATABASE_SAVE_MESSAGES)
@@ -347,8 +383,12 @@ func Load() *Config {
 	}
 
 	config := &Config{
-		PostgresAuthDB:       postgresAuthDB,
-		postgresUsersDB:      postgresUsersDB,
+		WebhookSigningOrigin:         os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_ORIGIN),
+		WebhookSigningSecret:         os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_SECRET),
+		WebhookSigningPreviousSecret: os.Getenv(config_env.EVOLUTION_GO_WEBHOOK_SIGNING_PREVIOUS_SECRET),
+
+		PostgresAuthDB:       database.PostgresAuthDB,
+		postgresUsersDB:      database.postgresUsersDB,
 		DatabaseSaveMessages: databaseSaveMessages == "true",
 		GlobalApiKey:         globalApiKey,
 		WaDebug:              waDebug,
@@ -362,11 +402,11 @@ func Load() *Config {
 		ClientName:           clientName,
 		ApiAudioConverter:    apiAudioConverter,
 		ApiAudioConverterKey: apiAudioConverterKey,
-		PostgresHost:         postgresHost,
-		PostgresPort:         postgresPort,
-		PostgresUser:         postgresUser,
-		PostgresPassword:     postgresPassword,
-		PostgresDB:           postgresDB,
+		PostgresHost:         database.PostgresHost,
+		PostgresPort:         database.PostgresPort,
+		PostgresUser:         database.PostgresUser,
+		PostgresPassword:     database.PostgresPassword,
+		PostgresDB:           database.PostgresDB,
 		WhatsappVersionMajor: major,
 		WhatsappVersionMinor: minor,
 		WhatsappVersionPatch: patch,

@@ -38,6 +38,7 @@ Makefile
 
 # Manager/dist é necessário - serve arquivos estáticos do frontend React
 # Não excluir - precisa estar na imagem final para ser acessado via /manager
+evolution-go-manager/
 
 # Keep these important files/folders for build:
 # - whatsmeow/ (nossa versão local modificada)

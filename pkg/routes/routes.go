@@ -40,22 +40,21 @@ type Routes struct {
 	serverHandler           server_handler.ServerHandler
 }
 
+func CORS(c *gin.Context) {
+	c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
+	c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+	c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+	c.Writer.Header().Set("Access-Control-Allow-Headers", "Origin, Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, Accept, Cache-Control, X-Requested-With, apikey, ApiKey, "+instance_handler.QRProxyHeader+", "+auth_middleware.ExpectedInstanceIDHeader)
+	c.Writer.Header().Set("Access-Control-Expose-Headers", "Content-Length, Location")
+	if c.Request.Method == http.MethodOptions {
+		c.AbortWithStatus(http.StatusOK)
+		return
+	}
+	c.Next()
+}
+
 func (r *Routes) AssignRoutes(eng *gin.Engine) {
-	// Configuração do CORS
-	eng.Use(func(c *gin.Context) {
-		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
-		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
-		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Writer.Header().Set("Access-Control-Allow-Headers", "Origin, Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, Accept, Cache-Control, X-Requested-With, apikey, ApiKey")
-		c.Writer.Header().Set("Access-Control-Expose-Headers", "Content-Length")
-
-		if c.Request.Method == "OPTIONS" {
-			c.AbortWithStatus(200)
-			return
-		}
-
-		c.Next()
-	})
+	eng.Use(CORS)
 
 	eng.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
 
@@ -82,6 +81,12 @@ func (r *Routes) AssignRoutes(eng *gin.Engine) {
 		routes.Use(r.authMiddleware.AuthAdmin)
 		{
 			routes.POST("/create", r.instanceHandler.Create)
+			routes.POST("/connect/:instanceId", r.instanceHandler.ConnectByID)
+			routes.GET("/qr-provisioning", r.instanceHandler.QRProvisioning)
+			routes.POST("/qr-create/:instanceId", r.instanceHandler.CreateQR)
+			routes.GET("/qr-create/:instanceId", r.instanceHandler.ReadQRCreate)
+			routes.POST("/qr-delete/:instanceId/:operationId", r.instanceHandler.DeleteQR)
+			routes.GET("/qr-delete/:instanceId/:operationId", r.instanceHandler.ReadQRDelete)
 			routes.GET("/all", r.instanceHandler.All)
 			routes.GET("/info/:instanceId", r.instanceHandler.Info)
 			routes.DELETE("/delete/:instanceId", r.instanceHandler.Delete)

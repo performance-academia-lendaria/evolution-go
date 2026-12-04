@@ -158,6 +158,26 @@ func TestBackgroundVersionLookupUsesInstanceProxy(t *testing.T) {
 	}
 }
 
+func TestVersionLookupUsesInstanceProxiesAfterPartialLookupFailure(t *testing.T) {
+	oldTransport := http.DefaultTransport
+	host, port, transport := testVersionProxy(t, "")
+	http.DefaultTransport = transport
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+	raw, err := json.Marshal(ProxyConfig{Protocol: "http", Host: host, Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	version, err := fetchWhatsAppWebVersion(ctx, &config.Config{}, func(context.Context) ([]string, error) {
+		return []string{string(raw)}, errors.New("pending unlink proxy lookup unavailable")
+	})
+	if err != nil || version != (store.WAVersionContainer{2, 3000, 1052878631}) {
+		t.Fatalf("saved instance proxy was not used: version=%v err=%v", version, err)
+	}
+}
+
 func TestVersionLookupFailureDoesNotExposeProxyCredentials(t *testing.T) {
 	oldTransport := http.DefaultTransport
 	http.DefaultTransport = roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("direct unavailable") })

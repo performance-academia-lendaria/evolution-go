@@ -311,7 +311,7 @@ Resposta:
 
 ### 7. Logout
 
-**Endpoint**: `POST /instance/logout`
+**Endpoint**: `DELETE /instance/logout`
 
 **Diferença de Disconnect**:
 - **Disconnect**: Desliga mas mantém sessão
@@ -328,18 +328,30 @@ Resposta:
 - Limpar conexão completamente
 - Resetar instância
 
+Se o WhatsApp rejeitar a sessão com código 403 ou 406, use
+`DELETE /instance/logout?resetRejectedPairing=true` para autorizar um novo
+pareamento. A instância precisa estar desconectada. Se houver um pareamento
+pendente, ele precisa ter uma credencial já gravada e verificada.
+Essa operação remove a associação local com a credencial anterior e preserva
+a credencial no armazenamento de autenticação. Depois, solicite um novo QR em
+`GET /instance/qr`.
+
+A mesma opção permite um novo pareamento após uma revogação confirmada
+com código 401. Nesse caso, o reset fica disponível depois de concluídas
+a limpeza da credencial e a entrega de `LoggedOut`.
+
 ### 8. Deletar
 
 **Endpoint**: `DELETE /instance/delete/:id`
 
-**O que acontece**:
-1. Faz logout se estiver conectado
-2. Remove todas as mensagens dessa instância
-3. Remove todas as labels dessa instância
-4. **Deleta tudo do banco de dados**
-5. Operação irreversível!
+A exclusão remove a instância do banco, junto com as mensagens e etiquetas.
+Quando o dispositivo ainda precisa ser desvinculado do WhatsApp, a API
+responde com HTTP `202 Accepted`, `unlinkPending: true` e o `operationId`
+do recibo. Consulte o endereço do cabeçalho `Location` usando a chave de
+administração do host. O recibo continua disponível após reiniciar o serviço.
 
-**⚠️ ATENÇÃO**: Não tem como desfazer!
+Uma exclusão sem desvinculação pendente retorna HTTP `200 OK`. A operação
+é irreversível.
 
 ---
 
@@ -703,7 +715,7 @@ POST /instance/reconnect
 **Solução**:
 ```bash
 # 1. Logout completo
-POST /instance/logout
+DELETE /instance/logout
 
 # 2. Conectar de novo
 POST /instance/connect

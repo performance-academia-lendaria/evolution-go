@@ -159,8 +159,9 @@ func fetchWhatsAppWebVersion(ctx context.Context, cfg *config.Config, loadProxie
 		proxies, err := loadProxies(lookupCtx)
 		cancel()
 		if err != nil {
-			logger.LogWarn("Could not load instance proxies for WhatsApp version lookup")
-		} else if version, ok := tryProxies(whatsappVersionProxyAddresses(cfg, proxies)); ok {
+			logger.LogWarn("Could not load all instance proxies for WhatsApp version lookup")
+		}
+		if version, ok := tryProxies(whatsappVersionProxyAddresses(cfg, proxies)); ok {
 			return version, nil
 		}
 	}
