@@ -30,6 +30,10 @@ func (*resumeTestRepository) WithQRLegacyDevice(_ context.Context, _ *instance_m
 	return read()
 }
 
+func (*resumeTestRepository) UpdateDisconnectedContext(context.Context, string, bool) error {
+	return nil
+}
+
 func (r *reconnectTestRepository) GetInstanceByIDContext(_ context.Context, id string) (*instance_model.Instance, error) {
 	return r.GetInstanceByID(id)
 }

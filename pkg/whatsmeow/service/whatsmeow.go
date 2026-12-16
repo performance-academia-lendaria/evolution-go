@@ -677,6 +677,16 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 				return ErrQRPairingPending
 			}
 			if old.ctx.Err() == nil && !old.qrEnding.Load() && admission.Err() == nil {
+				if live {
+					writeCtx, release := context.WithTimeout(admission, qrStateWriteTimeout)
+					err := w.instanceRepository.UpdateDisconnectedContext(writeCtx, cd.Instance.Id, false)
+					release()
+					if err != nil {
+						old.pairingGate.Unlock()
+						cancel()
+						return err
+					}
+				}
 				old.cancel()
 			}
 			old.pairingGate.Unlock()
@@ -906,12 +916,30 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 	}()
 	published := func() bool {
+		var latest *instance_model.Instance
+		if run.resumeJID != "" {
+			proofCtx, release := context.WithTimeout(clientCtx, qrStateWriteTimeout)
+			defer release()
+			if err := w.lockQRInstance(proofCtx, cd.Instance.Id); err != nil {
+				return false
+			}
+			defer w.lifecycles.Unlock(cd.Instance.Id)
+			var err error
+			latest, err = w.instanceRepository.GetInstanceByIDContext(proofCtx, cd.Instance.Id)
+			if err != nil || latest.ClientName != w.config.ClientName {
+				return false
+			}
+		}
 		run.dataMu.Lock()
 		defer run.dataMu.Unlock()
 		cd = run.data
-		if run.resumeJID != "" && (!canResumeQRSession(cd.Instance, run.resumeJID) ||
+		if latest != nil && (!canResumeQRSession(latest, run.resumeJID) ||
 			binding == nil || qrauth.Fingerprint(deviceStore) != binding.fingerprint ||
-			!w.matchesSavedProxy(cd.Instance, binding.proxyFingerprint)) {
+			!w.matchesSavedProxy(latest, binding.proxyFingerprint) ||
+			(cd.resumeWithMessages && !w.hasQRWebhookDelivery(latest)) ||
+			latest.Webhook != cd.Instance.Webhook || latest.Events != cd.Instance.Events ||
+			latest.Proxy != cd.Instance.Proxy || latest.RabbitmqEnable != cd.Instance.RabbitmqEnable ||
+			latest.NatsEnable != cd.Instance.NatsEnable || latest.WebSocketEnable != cd.Instance.WebSocketEnable) {
 			return false
 		}
 		if cd.Instance.OsName == "" {
