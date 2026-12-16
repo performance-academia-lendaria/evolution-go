@@ -171,7 +171,8 @@ type savedSessionBinding struct {
 type savedSessionRetirement struct {
 	owner              string
 	jid                string
-	remoteDisconnect   *MyClient
+	disconnectClient   *MyClient
+	observedRemote     bool
 	disconnectNotified bool // protected by the run's pairingGate
 }
 
@@ -696,8 +697,8 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			retiringJID := old.assignedSavedJID()
 			if old.ctx.Err() == nil && !old.qrEnding.Load() && admission.Err() == nil {
 				retirement := &savedSessionRetirement{owner: w.config.ClientName, jid: retiringJID}
-				retirement.remoteDisconnect = w.observeResumeRemoteDisconnect(admission, old, cd.Instance.Id, retiringJID, live)
-				if old.ctx.Err() == nil && admission.Err() == nil {
+				w.prepareResumeDisconnect(admission, old, cd.Instance.Id, live, retirement)
+				if old.ctx.Err() == nil {
 					old.resumeRetirement = retirement
 					old.cancel()
 				}
@@ -794,8 +795,8 @@ func (w *whatsmeowService) finishClientRun(id string, run *clientRun) {
 		}
 		// If the SDK's dispatch is still queued, hand off the observed
 		// remote close before releasing this generation's slot.
-		if retirement.remoteDisconnect != nil {
-			retirement.remoteDisconnect.dispatchSocketEvent(&events.Disconnected{})
+		if retirement.observedRemote {
+			retirement.disconnectClient.dispatchSocketEvent(&events.Disconnected{})
 		}
 		if socket := run.socket.Load(); socket != nil {
 			socket.RemoveEventHandlers()
@@ -1654,20 +1655,25 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 				}
 				legacyConnection = confirmedSaved
 			} else if binding != nil && (authenticated || len(mycli.WAClient.Store.PushName) > 0) {
-				if mycli.run.connectedRetry.Load() {
+				if !mycli.run.connectedRetry.CompareAndSwap(false, true) {
 					return
 				}
 				verified, err := mycli.confirmSavedLegacyConnected(binding)
-				if err != nil {
-					if authenticated && retryableSavedLegacyConfirmation(err) && mycli.run.connectedRetry.CompareAndSwap(false, true) {
-						go mycli.retrySavedLegacyConnected(binding, rawEvt.(*events.Connected))
-					}
-					return
+				switch {
+				case err == nil:
+					go func() {
+						defer mycli.run.connectedRetry.Store(false)
+						mycli.handleEventWithLegacyConfirmation(rawEvt, "", nil, verified)
+					}()
+				case authenticated && retryableSavedLegacyConfirmation(err):
+					go mycli.retrySavedLegacyConnected(binding, rawEvt.(*events.Connected))
+				default:
+					mycli.run.connectedRetry.Store(false)
 				}
-				legacyConnection = verified
+				return
 			}
 		}
-		if legacyConnection != nil && !mycli.savedLegacyConnectionLive(legacyConnection) {
+		if legacyConnection != nil && !mycli.waitForSavedLegacyConnection(legacyConnection) {
 			return
 		}
 		if len(mycli.WAClient.Store.PushName) > 0 || legacyConnection != nil ||
@@ -2908,7 +2914,7 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING WEBHOOK ===== Event: %s, Queue: %s, DataSize: %d bytes", mycli.userID, eventType, queueName, dataSize)
 
 		if legacyConnection != nil {
-			if !mycli.savedLegacyConnectionLive(legacyConnection) {
+			if !mycli.waitForSavedLegacyConnection(legacyConnection) {
 				return
 			}
 			go mycli.callQRGuardedWebhookWithSettings(queueName, values, legacyConnection.delivery)

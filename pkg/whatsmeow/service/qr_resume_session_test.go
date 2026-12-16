@@ -1178,8 +1178,14 @@ func TestLiveProxyRetirementDoesNotReportItsOwnSocketClose(t *testing.T) {
 	}
 	// The SDK transport can close in response to the cancellation before
 	// Disconnect marks the close as expected.
+	internals := sdk.DangerousInternals()
+	if !internals.IsExpectedDisconnect() {
+		t.Fatal("retirement must mark its own close expected before canceling the SDK")
+	}
+	slot := reflect.ValueOf(sdk).Elem().FieldByName("socket")
+	transport := *(**socket.NoiseSocket)(unsafe.Pointer(slot.UnsafeAddr()))
 	frame.Close(0)
-	sdk.DangerousInternals().DispatchEvent(&events.Disconnected{})
+	internals.OnDisconnect(run.ctx, transport, true)
 	runtime.disconnectSocket()
 	w.finishClientRun(instance.Id, run)
 	select {
@@ -1394,5 +1400,61 @@ func TestManualSavedDisconnectDoesNotRestoreStaleReason(t *testing.T) {
 	if instance.Connected || instance.DisconnectReason != "" || offline.unscoped != 0 {
 		t.Fatalf("manual stop restored the previous reason or bypassed assignment scope: connected=%t, reason=%q, unscoped=%d",
 			instance.Connected, instance.DisconnectReason, offline.unscoped)
+	}
+}
+
+func TestSavedLegacyConnectedWaitsForBusyPostCommitProbe(t *testing.T) {
+	w, runtime, instance, repo, _, delivered := newSavedLegacyConnectedFixture(t)
+	attempts := 0
+	w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+		attempts++
+		if err := verify(instance); err != nil {
+			return err
+		}
+		// Model a concurrent poll holding the probe as the row commit returns.
+		runtime.run.socketProbe.Lock()
+		return nil
+	}}
+	runtime.WAClient.DangerousInternals().DispatchEvent(&events.Connected{})
+	select {
+	case queue := <-delivered:
+		runtime.run.socketProbe.Unlock()
+		t.Fatalf("published %q before determining socket liveness", queue)
+	case <-time.After(75 * time.Millisecond):
+	}
+	runtime.run.socketProbe.Unlock()
+	select {
+	case queue := <-delivered:
+		if queue != instance.Id+".connected" || attempts != 1 {
+			t.Fatalf("unexpected post-commit notification %q after %d writes", queue, attempts)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("a busy socket probe dropped Connected")
+	}
+}
+
+func TestLiveProxyRetirementPreservesQueuedSDKRemoteDisconnect(t *testing.T) {
+	w, runtime, instance, _, frame, delivered := newSavedLegacyConnectedFixture(t)
+	run := runtime.run
+	sdk := runtime.WAClient
+	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) || run.ctx.Err() == nil {
+		t.Fatalf("expected the live worker to retire to apply its new proxy: %v", err)
+	}
+	// Deliver a real event queued by the SDK before the intentional close
+	// boundary. The old generation still owns its slot when it dispatches.
+	frame.Close(0)
+	sdk.DangerousInternals().DispatchEvent(&events.Disconnected{})
+	runtime.disconnectSocket()
+	w.finishClientRun(instance.Id, run)
+	select {
+	case queue := <-delivered:
+		if queue != instance.Id+".disconnected" {
+			t.Fatalf("unexpected delivery %q", queue)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the retiring proxy worker dropped the SDK's queued disconnect")
 	}
 }

@@ -485,12 +485,21 @@ func (mycli *MyClient) confirmSavedLegacyConnected(binding *savedSessionBinding)
 	return w.confirmSavedLegacySession(mycli.run.ctx, mycli, assignment, binding, true)
 }
 
-func (mycli *MyClient) savedLegacyConnectionLive(verified *savedLegacyConnection) bool {
-	if !verified.current() {
-		return false
+// Notification runs outside the SDK handler. An inconclusive probe leaves it
+// pending while the exact verified generation still owns the socket.
+func (mycli *MyClient) waitForSavedLegacyConnection(verified *savedLegacyConnection) bool {
+	for verified.current() {
+		connected, observed := mycli.run.probeSocket(mycli.run.ctx, mycli.WAClient)
+		if observed {
+			return connected && verified.current()
+		}
+		select {
+		case <-mycli.run.ctx.Done():
+			return false
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
-	connected, observed := mycli.run.probeSocket(mycli.run.ctx, mycli.WAClient)
-	return observed && connected && verified.current()
+	return false
 }
 
 func retryableSavedLegacyConfirmation(err error) bool {
@@ -599,27 +608,34 @@ func (mycli *MyClient) disconnectSocket() {
 	}
 }
 
-// The SDK can close the transport as a result of cancelling its context.
-// Identify an already-closed, unexpected socket before we cancel that context.
-func (w *whatsmeowService) observeResumeRemoteDisconnect(ctx context.Context, run *clientRun, id, jid string, live bool) *MyClient {
-	paired, socket := run.pairedJID.Load(), run.socket.Load()
-	if !run.connectFinished.Load() || paired == nil || *paired != jid || socket == nil {
-		return nil
+// Mark the cutover before canceling the SDK's context. A Disconnected event
+// queued before this point is genuine; cancellation afterwards is expected.
+func (w *whatsmeowService) prepareResumeDisconnect(ctx context.Context, run *clientRun, id string, live bool, retirement *savedSessionRetirement) {
+	socket := run.socket.Load()
+	if socket == nil {
+		return
+	}
+	internals := socket.DangerousInternals()
+	if internals.IsExpectedDisconnect() {
+		return
+	}
+	internals.ExpectDisconnect()
+	paired := run.pairedJID.Load()
+	if !run.connectFinished.Load() || paired == nil || *paired != retirement.jid {
+		return
 	}
 	current := w.myClientPointer.Get(id)
 	if current == nil || current.run != run || current.WAClient != socket {
-		return nil
+		return
 	}
+	retirement.disconnectClient = current
+	// The transport can already be closed while its SDK callback is queued.
+	// If the SDK never dispatches it, retirement hands off the observed close.
+	retirement.observedRemote = !live
 	if live {
 		connected, observed := run.probeSocket(ctx, socket)
-		if !observed || connected {
-			return nil
-		}
+		retirement.observedRemote = observed && !connected
 	}
-	if socket.DangerousInternals().IsExpectedDisconnect() {
-		return nil
-	}
-	return current
 }
 
 func (mycli *MyClient) claimSocketDisconnect() (notify, reconnect bool) {
@@ -635,7 +651,7 @@ func (mycli *MyClient) claimSocketDisconnect() (notify, reconnect bool) {
 		return claimed, claimed
 	}
 	retirement := run.resumeRetirement
-	if retirement == nil || retirement.remoteDisconnect != mycli || retirement.disconnectNotified || run.socket.Load() != mycli.WAClient {
+	if retirement == nil || retirement.disconnectClient != mycli || retirement.disconnectNotified || run.socket.Load() != mycli.WAClient {
 		return false, false
 	}
 	w, ok := mycli.service.(*whatsmeowService)
