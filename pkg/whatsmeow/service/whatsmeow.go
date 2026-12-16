@@ -66,7 +66,7 @@ type WhatsmeowService interface {
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
 	ResumeQRSession(ctx context.Context, instanceID, webhook, jid string) error
-	CheckQRSession(ctx context.Context, instanceID string) error
+	CheckQRSession(ctx context.Context, instanceID string) (bool, error)
 	ConfigureReceiptHistory(context.Context, *instance_model.Instance, bool) error
 	PairingClient(instanceID string) *whatsmeow.Client
 	CancelProvisionalQR(instanceID string, client *whatsmeow.Client) error
@@ -162,34 +162,35 @@ type MyClient struct {
 
 // clientRun is published before asynchronous store/connection initialization.
 type clientRun struct {
-	resumeJID         string // immutable after publication
-	acceptedResumeJID atomic.Pointer[string]
-	qrEnding          atomic.Bool
-	connectFinished   atomic.Bool
-	pairingCommit     atomic.Bool
-	pairingSaved      atomic.Bool
-	remoteLogout      atomic.Bool
-	pairedJID         atomic.Pointer[string]
-	pairSuccessJID    atomic.Pointer[string]
-	pendingPairing    atomic.Pointer[pendingQRPairing]
-	pairingRetry      atomic.Bool
-	connectedRetry    atomic.Bool
-	pairingGate       sync.Mutex
-	pairingWrite      sync.Mutex
-	pairingWriteJID   string // protected by pairingWrite
-	restoredPairing   bool   // set before publishing the runtime
-	pairingDevices    *qrauth.DeviceStore
-	receiptSession    *receiptSession
-	receiptAwaiting   atomic.Bool
-	socket            atomic.Pointer[whatsmeow.Client]
-	socketEpoch       atomic.Uint64
-	socketProbe       sync.Mutex
-	writes            *instanceWrites
-	dataMu            sync.Mutex
-	data              *ClientData
-	ctx               context.Context
-	cancel            context.CancelFunc
-	stopped           chan struct{}
+	resumeJID            string // immutable after publication
+	acceptedResumeJID    atomic.Pointer[string]
+	autoReconnectPending atomic.Bool
+	qrEnding             atomic.Bool
+	connectFinished      atomic.Bool
+	pairingCommit        atomic.Bool
+	pairingSaved         atomic.Bool
+	remoteLogout         atomic.Bool
+	pairedJID            atomic.Pointer[string]
+	pairSuccessJID       atomic.Pointer[string]
+	pendingPairing       atomic.Pointer[pendingQRPairing]
+	pairingRetry         atomic.Bool
+	connectedRetry       atomic.Bool
+	pairingGate          sync.Mutex
+	pairingWrite         sync.Mutex
+	pairingWriteJID      string // protected by pairingWrite
+	restoredPairing      bool   // set before publishing the runtime
+	pairingDevices       *qrauth.DeviceStore
+	receiptSession       *receiptSession
+	receiptAwaiting      atomic.Bool
+	socket               atomic.Pointer[whatsmeow.Client]
+	socketEpoch          atomic.Uint64
+	socketProbe          sync.Mutex
+	writes               *instanceWrites
+	dataMu               sync.Mutex
+	data                 *ClientData
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	stopped              chan struct{}
 }
 
 type instanceWrites struct {
@@ -674,7 +675,7 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 				cancel()
 				return ErrQRPairingPending
 			}
-			if old.remoteLogout.Load() || old.pairingCommit.Load() {
+			if old.remoteLogout.Load() || old.pairingCommit.Load() || old.autoReconnectPending.Load() {
 				old.pairingGate.Unlock()
 				cancel()
 				return ErrQRPairingPending
@@ -816,7 +817,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			JID:      deviceStore.GetJID(), Fingerprint: *cd.Instance.QRCredentialFingerprint,
 		}
 	} else if run.resumeJID != "" {
-		deviceStore, err = w.readLegacyQRSessionDevice(clientCtx, container, cd.Instance)
+		deviceStore, err = w.readLegacyQRSessionDevice(clientCtx, container, cd.Instance, false)
 		if err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("Could not verify the legacy companion assignment")
 			return
@@ -1081,6 +1082,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		}
 
 		// Armazena o MyClient no map para permitir atualizações posteriores
+		mycli.deliverySettings.Store(webhookDeliverySettings(cd.Instance))
 		w.myClientPointer.Set(cd.Instance.Id, mycli)
 
 		return true
@@ -1177,7 +1179,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			client.RemoveEventHandlers()
 
 			run.dataMu.Lock()
-			settings := *run.data.Instance
+			settings := mycli.webhookDeliveryInstance()
 			w.clientPointer.Delete(cd.Instance.Id)
 			w.myClientPointer.Delete(cd.Instance.Id)
 			run.dataMu.Unlock()
@@ -1221,7 +1223,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 				return
 			}
 
-			go w.CallWebhook(&settings, queueName, values)
+			go w.CallWebhook(settings, queueName, values)
 
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 				go mycli.sendQRGuardedGlobal(postMap["event"].(string), values)
@@ -2646,6 +2648,14 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			// callback must not mark the replacement disconnected or restart it.
 			return
 		}
+		if mycli.run != nil {
+			mycli.run.pairingGate.Lock()
+			if mycli.run.ctx.Err() != nil || !mycli.run.autoReconnectPending.CompareAndSwap(false, true) {
+				mycli.run.pairingGate.Unlock()
+				return
+			}
+			mycli.run.pairingGate.Unlock()
+		}
 		doWebhook = true
 		postMap["event"] = "Disconnected"
 
@@ -2662,6 +2672,9 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 
 		// Trigger instance restart via websocket-capable service (non-blocking)
 		go func(instanceID string) {
+			if mycli.run != nil {
+				defer mycli.run.autoReconnectPending.Store(false)
+			}
 			mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Disconnected detected, restarting instance", instanceID)
 			var err error
 			if service, ok := mycli.service.(*whatsmeowService); ok {

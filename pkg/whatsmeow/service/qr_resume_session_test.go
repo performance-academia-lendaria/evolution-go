@@ -92,14 +92,14 @@ func TestResumeQRSessionWithMissingSavedDeviceDoesNotStartPairing(t *testing.T) 
 		return instance, nil
 	}}}
 	instance.Webhook = "disabled"
-	if err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
+	if _, err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("a disabled callback should be ineligible: %v", err)
 	}
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("a disabled callback should not resume: %v", err)
 	}
 	instance.Webhook = "https://example.test/whatsapp/webhook"
-	if err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
+	if _, err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("the readiness probe should report an absent device: %v", err)
 	}
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
@@ -211,8 +211,8 @@ func savedSessionWorker(t *testing.T, subscriptions string) (*whatsmeowService, 
 func TestResumeQRSessionRetiresDisconnectedWorkerWithinAdmission(t *testing.T) {
 	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
 	run.connectFinished.Store(true)
-	if err := w.CheckQRSession(t.Context(), instance.Id); err != nil {
-		t.Fatal(err)
+	if connected, err := w.CheckQRSession(t.Context(), instance.Id); err != nil || connected {
+		t.Fatalf("the saved credential is available without a live socket: %t, %v", connected, err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
@@ -298,7 +298,21 @@ func TestResumeQRSessionDefersWhenSocketCannotBeObserved(t *testing.T) {
 func TestSavedSessionRefusesWebhookBlockedByUnconfiguredRabbitMQ(t *testing.T) {
 	w, _, instance, _ := savedSessionWorker(t, "MESSAGE")
 	instance.RabbitmqEnable = "true"
-	if err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
+	if _, err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("readiness should reject a webhook blocked by RabbitMQ: %v", err)
+	}
+}
+
+func TestResumeQRSessionPreservesPendingAutomaticReconnect(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	run.connectFinished.Store(true)
+	run.autoReconnectPending.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("resume should defer to the existing automatic reconnect: %v", err)
+	}
+	if ctx.Err() != nil || run.ctx.Err() != nil {
+		t.Fatal("the automatic reconnect keeps ownership after the request returns")
 	}
 }

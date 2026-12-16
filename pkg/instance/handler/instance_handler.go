@@ -234,7 +234,14 @@ func (i *instanceHandler) CheckQRSession(ctx *gin.Context) {
 		ctx.Status(http.StatusBadRequest)
 		return
 	}
-	err = i.instanceService.CheckQRSession(ctx.Request.Context(), id.String())
+	connected, err := i.instanceService.CheckQRSession(ctx.Request.Context(), id.String())
+	if err == nil {
+		state := "available-v1"
+		if connected {
+			state = "connected-v1"
+		}
+		ctx.Header("X-Evolution-Saved-Session", state)
+	}
 	qrSessionResponse(ctx, err, http.StatusNoContent)
 }
 

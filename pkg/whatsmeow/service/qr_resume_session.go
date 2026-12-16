@@ -17,48 +17,71 @@ import (
 	"gorm.io/gorm"
 )
 
-func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID string) error {
+func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	current, err := w.instanceRepository.GetInstanceByIDContext(ctx, instanceID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = w.qualifySavedQRSession(ctx, current, current.Jid, true)
-	return err
+	current, savedFingerprint, err := w.qualifySavedQRSession(ctx, current, current.Jid, true)
+	if err != nil {
+		return false, err
+	}
+	fingerprint, stillCurrent := w.SnapshotAuthenticatedSession(ctx, instanceID, current.Jid)
+	if fingerprint == "" || fingerprint != savedFingerprint {
+		return false, nil
+	}
+	if live := w.myClientPointer.Get(instanceID); live != nil {
+		settings := live.deliverySettings.Load()
+		if settings != nil && settings.Webhook == current.Webhook &&
+			hasQRMessageSubscription(settings) && stillCurrent() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // qualifySavedQRSession runs after any previous worker has retired. At that
 // point its late logout writes are visible and the caller still holds lifecycle.
-func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *instance_model.Instance, jid string, requireMessages bool) (*instance_model.Instance, error) {
+func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *instance_model.Instance, jid string, requireMessages bool) (*instance_model.Instance, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	current, err := w.instanceRepository.GetInstanceByIDContext(ctx, expected.Id)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if strings.TrimSpace(w.config.ClientName) == "" || current.ClientName != w.config.ClientName ||
 		!canResumeQRSession(current, jid) || requireMessages && !w.hasQRWebhookDelivery(current) {
-		return nil, ErrQRSessionUnavailable
+		return nil, "", ErrQRSessionUnavailable
 	}
 	if current.Webhook != expected.Webhook {
-		return nil, instance_repository.ErrInstanceWebhookConflict
+		return nil, "", instance_repository.ErrInstanceWebhookConflict
 	}
 	if current.Events != expected.Events || current.Proxy != expected.Proxy {
-		return nil, ErrQRPairingPending
+		return nil, "", ErrQRPairingPending
 	}
 	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(current) {
-		return nil, ErrQRPairingPending
-	}
-	container, err := w.openCredentialStore(ctx, w.usesReceiptStore(current))
-	if err != nil {
-		return nil, err
+		return nil, "", ErrQRPairingPending
 	}
 	var device *store.Device
-	if current.HasQRAuthProof() {
-		device, err = w.restoreReceiptDevice(ctx, container, current)
+	if !current.HasQRAuthProof() && w.config.PostgresAuthDB == "" && w.exPath != "" {
+		var reader *qrauth.DeviceStore
+		reader, err = qrauth.OpenSQLiteCredentialReader(w.exPath)
+		if err == nil {
+			defer reader.Close()
+			device, err = w.readLegacyQRSessionDevice(ctx, reader, current, true)
+		}
 	} else {
-		device, err = w.readLegacyQRSessionDevice(ctx, container, current)
+		var container *qrauth.DeviceStore
+		container, err = w.openCredentialStore(ctx, w.usesReceiptStore(current))
+		if err == nil {
+			if current.HasQRAuthProof() {
+				device, err = w.restoreReceiptDevice(ctx, container, current)
+			} else {
+				device, err = w.readLegacyQRSessionDevice(ctx, container, current, false)
+			}
+		}
 	}
 	if err != nil {
 		if errors.Is(err, qrauth.ErrPairingProof) || errors.Is(err, qrauth.ErrHistoryRevoked) ||
@@ -66,17 +89,17 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 			errors.Is(err, instance_repository.ErrQRHistoryRevoked) ||
 			errors.Is(err, instance_repository.ErrQRCommandConflict) ||
 			errors.Is(err, instance_repository.ErrQRDeviceUnlinkPending) || errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrQRSessionUnavailable
+			return nil, "", ErrQRSessionUnavailable
 		}
-		return nil, err
+		return nil, "", err
 	}
 	if device == nil || device.GetJID().String() != jid {
-		return nil, ErrQRSessionUnavailable
+		return nil, "", ErrQRSessionUnavailable
 	}
-	return current, nil
+	return current, qrauth.Fingerprint(device), nil
 }
 
-func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, container *qrauth.DeviceStore, instance *instance_model.Instance) (*store.Device, error) {
+func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, container *qrauth.DeviceStore, instance *instance_model.Instance, retryContention bool) (*store.Device, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	address, err := types.ParseJID(instance.Jid)
@@ -86,7 +109,11 @@ func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, contai
 	var device *store.Device
 	err = w.instanceRepository.WithQRLegacyDevice(ctx, instance, func() error {
 		var readErr error
-		device, readErr = container.GetDevice(ctx, address)
+		if retryContention {
+			device, readErr = container.GetUnlinkDevice(ctx, address)
+		} else {
+			device, readErr = container.GetDevice(ctx, address)
+		}
 		return readErr
 	})
 	return device, err
@@ -119,7 +146,7 @@ func (w *whatsmeowService) hasQRWebhookDelivery(instance *instance_model.Instanc
 }
 
 func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *ClientData) error {
-	current, err := w.qualifySavedQRSession(ctx, cd.Instance, cd.resumeJID, cd.resumeWithMessages)
+	current, _, err := w.qualifySavedQRSession(ctx, cd.Instance, cd.resumeJID, cd.resumeWithMessages)
 	if err != nil {
 		return err
 	}
