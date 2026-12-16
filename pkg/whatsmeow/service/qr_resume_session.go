@@ -2,6 +2,7 @@ package whatsmeow_service
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -208,15 +209,35 @@ func (w *whatsmeowService) savedQRProxyFingerprint(instance *instance_model.Inst
 		return "", nil
 	}
 	proxy = w.effectiveProxy(proxy)
-	if _, err := utils.BuildProxyAddress(proxy.Protocol, proxy.Host, proxy.Port, proxy.Username, proxy.Password); err != nil {
+	address, err := utils.BuildProxyAddress(proxy.Protocol, proxy.Host, proxy.Port, proxy.Username, proxy.Password)
+	if err != nil {
 		return "", ErrQRSessionUnavailable
 	}
-	fingerprint := utils.QRProxyFingerprint(w.config.GlobalApiKey, proxy.Host, proxy.Port,
-		proxy.Username, proxy.Password, proxy.Protocol)
+	parsed, err := url.Parse(address)
+	if err != nil || parsed.Hostname() == "" {
+		return "", ErrQRSessionUnavailable
+	}
+	port, err := strconv.ParseUint(parsed.Port(), 10, 16)
+	if err != nil || port == 0 {
+		return "", ErrQRSessionUnavailable
+	}
+	fingerprint := w.qrSocketProxyFingerprint(proxy, address)
 	if requested != "" && requested != fingerprint {
 		return "", ErrQRSessionUnavailable
 	}
 	return fingerprint, nil
+}
+
+func (w *whatsmeowService) qrSocketProxyFingerprint(proxy ProxyConfig, address string) string {
+	if fingerprint := utils.QRProxyFingerprint(w.config.GlobalApiKey, proxy.Host, proxy.Port,
+		proxy.Username, proxy.Password, proxy.Protocol); fingerprint != "" {
+		return fingerprint
+	}
+	// The public QR provisioning fingerprint is unchanged. An unauthenticated
+	// route still needs a stable identity within the saved-session worker.
+	hash := hmac.New(sha256.New, []byte(w.config.GlobalApiKey))
+	hash.Write([]byte("saved-qr-proxy-v1\x00" + address))
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 func (w *whatsmeowService) matchesSavedProxy(instance *instance_model.Instance, expected string) bool {

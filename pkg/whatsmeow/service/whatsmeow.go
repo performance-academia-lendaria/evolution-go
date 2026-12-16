@@ -174,6 +174,7 @@ type clientRun struct {
 	resumeJID              string // immutable after publication
 	resumeBinding          atomic.Pointer[savedSessionBinding]
 	autoReconnectPending   atomic.Bool
+	decryptRetryPending    atomic.Bool
 	qrEnding               atomic.Bool
 	connectFinished        atomic.Bool
 	pairingCommit          atomic.Bool
@@ -679,7 +680,8 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 				cancel()
 				return ErrQRPairingPending
 			}
-			if old.remoteLogout.Load() || old.pairingCommit.Load() || old.autoReconnectPending.Load() {
+			if old.remoteLogout.Load() || old.pairingCommit.Load() ||
+				old.autoReconnectPending.Load() || old.decryptRetryPending.Load() {
 				old.pairingGate.Unlock()
 				cancel()
 				return ErrQRPairingPending
@@ -1062,8 +1064,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 				}
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy error, continuing without proxy: %v", cd.Instance.Id, err)
 			} else {
-				applied := utils.QRProxyFingerprint(w.config.GlobalApiKey, proxyConfig.Host, proxyConfig.Port,
-					proxyConfig.Username, proxyConfig.Password, proxyConfig.Protocol)
+				applied := w.qrSocketProxyFingerprint(proxyConfig, proxyAddress)
 				run.socketProxyFingerprint.Store(&applied)
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Proxy enabled (%s)", cd.Instance.Id, utils.NormalizeProxyProtocol(proxyConfig.Protocol, proxyConfig.Port))
 			}
@@ -2722,9 +2723,11 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			// callback must not mark the replacement disconnected or restart it.
 			return
 		}
+		var pending *atomic.Bool
 		if mycli.run != nil {
+			pending = &mycli.run.autoReconnectPending
 			mycli.run.pairingGate.Lock()
-			if mycli.run.ctx.Err() != nil || !mycli.run.autoReconnectPending.CompareAndSwap(false, true) {
+			if mycli.run.ctx.Err() != nil || !pending.CompareAndSwap(false, true) {
 				mycli.run.pairingGate.Unlock()
 				return
 			}
@@ -2744,7 +2747,7 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 
-		go mycli.reconnectFromSocketEvent()
+		go mycli.reconnectFromSocketEvent(pending)
 	case *events.LabelEdit:
 		doWebhook = true
 		postMap["event"] = "LabelEdit"
@@ -2822,9 +2825,14 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			}
 			// Whatsmeow retains IsLoggedIn across a manual Disconnect.
 			// A replacement client must authenticate on its own socket.
-			if mycli.run == nil || mycli.run.autoReconnectPending.CompareAndSwap(false, true) {
-				go mycli.reconnectFromSocketEvent()
+			var pending *atomic.Bool
+			if mycli.run != nil {
+				pending = &mycli.run.decryptRetryPending
+				if !pending.CompareAndSwap(false, true) {
+					return
+				}
 			}
+			go mycli.reconnectFromSocketEvent(pending)
 			return
 		} else {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] ID is not 66 or 67 or view_once, skipping", mycli.userID)
@@ -2873,9 +2881,9 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 	}
 }
 
-func (mycli *MyClient) reconnectFromSocketEvent() {
-	if mycli.run != nil {
-		defer mycli.run.autoReconnectPending.Store(false)
+func (mycli *MyClient) reconnectFromSocketEvent(pending *atomic.Bool) {
+	if pending != nil {
+		defer pending.Store(false)
 	}
 	var err error
 	if service, ok := mycli.service.(*whatsmeowService); ok {

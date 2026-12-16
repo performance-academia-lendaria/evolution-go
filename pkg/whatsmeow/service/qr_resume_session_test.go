@@ -378,7 +378,7 @@ func TestUndecryptableMessageDoesNotRedialAuthenticatedClient(t *testing.T) {
 		t.Fatal("the reconnect did not retire the old worker")
 	}
 	deadline := time.After(time.Second)
-	for run.autoReconnectPending.Load() {
+	for run.decryptRetryPending.Load() {
 		select {
 		case <-deadline:
 			t.Fatal("the event's reconnect did not finish")
@@ -420,6 +420,42 @@ func TestCheckQRSessionRejectsRevocationInLockedLegacyAssignment(t *testing.T) {
 	_, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook), "")
 	if !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("the latest locked assignment has been revoked: %v", err)
+	}
+}
+
+type reconnectEventCapture struct {
+	WhatsmeowService
+	released chan struct{}
+	webhook  chan string
+}
+
+func (c reconnectEventCapture) ReconnectClient(string) error {
+	<-c.released
+	return nil
+}
+
+func (c reconnectEventCapture) CallWebhook(_ *instance_model.Instance, queue string, _ []byte) {
+	c.webhook <- queue
+}
+
+func (*resumeTestRepository) UpdateConnected(string, bool, string) error { return nil }
+
+func TestDisconnectedStillNotifiesWhileUndecryptableReconnectWaits(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
+	capture := reconnectEventCapture{released: make(chan struct{}), webhook: make(chan string, 1)}
+	defer close(capture.released)
+	mycli := &MyClient{service: capture, run: run, userID: instance.Id, Instance: instance,
+		WAClient: run.socket.Load(), loggerWrapper: w.loggerWrapper, userInfoCache: w.userInfoCache,
+		instanceRepository: repo, config: w.config}
+	mycli.handleEvent(&events.UndecryptableMessage{Info: types.MessageInfo{ID: "66000001"}}, "")
+	mycli.handleEvent(&events.Disconnected{}, "")
+	select {
+	case queue := <-capture.webhook:
+		if queue != instance.Id+".disconnected" {
+			t.Fatalf("unexpected delivery %q", queue)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the real disconnection should be published even while a reconnect waits")
 	}
 }
 
@@ -549,6 +585,29 @@ func TestSavedSessionRejectsMissingRequiredProxyEvenWithoutPin(t *testing.T) {
 	}
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Errorf("an unpinned resume must still refuse a missing required proxy: %v", err)
+	}
+}
+
+func TestSavedSessionRejectsInvalidRequiredProxyAddress(t *testing.T) {
+	w, _, instance, _ := savedSessionWorker(t, "MESSAGE")
+	instance.Proxy = `{"required":true,"host":"proxy.example.test","port":"invalid"}`
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("invalid required proxy should be refused at admission: %v", err)
+	}
+}
+
+func TestResumeDoesNotReuseAnotherUnauthenticatedRequiredProxy(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
+	previous := "previous-proxy"
+	run.socketProxyFingerprint.Store(&previous)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("an open worker on the previous route must be retired: %v", err)
+	}
+	if run.ctx.Err() == nil {
+		t.Fatal("the old worker still owns a socket on a different proxy")
 	}
 }
 
