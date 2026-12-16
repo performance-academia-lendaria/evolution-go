@@ -179,6 +179,26 @@ func (s *webhookSigner) authorizedProvider(target *url.URL, instanceID string) s
 	return ""
 }
 
+// AcceptsSavedCallback applies the producer's signing rules to a saved callback.
+// Unsigned legacy callbacks keep their existing delivery behavior.
+func AcceptsSavedCallback(origin, key, previousKey, instanceID string, target *url.URL) bool {
+	query, err := url.ParseQuery(target.RawQuery)
+	if err != nil {
+		return false
+	}
+	if !query.Has(webhookAuthorization) {
+		return true
+	}
+	signer, err := newWebhookSigner(origin, key)
+	if err != nil || signer == nil {
+		return false
+	}
+	if len(previousKey) >= 32 {
+		signer.previousKey = []byte(previousKey)
+	}
+	return signer.authorizedProvider(target, instanceID) != ""
+}
+
 // CanRenewWebhookAuthorization permits changing only the authorization of an
 // existing callback. Replacement credentials must use the current key.
 func CanRenewWebhookAuthorization(origin, key, instanceID, previousURL, nextURL string) bool {

@@ -616,8 +616,19 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 					(jid == nil || *jid != cd.resumeJID || client == nil || !client.IsLoggedIn()) {
 					return ErrQRPairingPending
 				}
-				_, err := w.qualifySavedQRSession(admission, cd.Instance, cd.resumeJID, cd.resumeWithMessages)
-				return err
+				repaired, err := w.prepareSavedQRSession(admission, cd)
+				if err != nil {
+					return err
+				}
+				if repaired {
+					old.dataMu.Lock()
+					old.data = cd
+					if client := w.myClientPointer.Get(cd.Instance.Id); client != nil {
+						w.applyClientSettings(client, cd)
+					}
+					old.dataMu.Unlock()
+				}
+				return nil
 			}
 			old.dataMu.Lock()
 			current := w.myClientPointer.Get(cd.Instance.Id)
@@ -630,6 +641,18 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			old.dataMu.Unlock()
 			cancel()
 			return nil
+		}
+		if cd.resumeWithMessages {
+			// The old worker owns its retirement. Let the caller retry once
+			// it releases the instance rather than blocking the HTTP command.
+			select {
+			case <-old.stopped:
+				w.starts.CompareAndDelete(cd.Instance.Id, old)
+				continue
+			default:
+				cancel()
+				return ErrQRPairingPending
+			}
 		}
 		if old.ctx.Err() == nil && !old.qrEnding.Load() {
 			if err := w.retireClientForRestart(cd.Instance.Id); err != nil {
@@ -670,27 +693,12 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 		}
 	}
 	if cd.resumeJID != "" {
-		current, err := w.qualifySavedQRSession(admission, cd.Instance, cd.resumeJID, cd.resumeWithMessages)
-		if err == nil {
-			err = admission.Err()
-		}
-		if err == nil && cd.resumeWithMessages && current.Events == "" {
-			err = w.instanceRepository.RestoreQRMessageSubscription(admission, current)
-			if err == nil {
-				current.Events = event_types.MESSAGE
-				cd.Subscriptions = []string{event_types.MESSAGE}
-			}
-		}
-		if err != nil || admission.Err() != nil {
+		if _, err := w.prepareSavedQRSession(admission, cd); err != nil {
 			cancel()
 			w.starts.CompareAndDelete(cd.Instance.Id, run)
 			close(run.stopped)
-			if err != nil {
-				return err
-			}
-			return admission.Err()
+			return err
 		}
-		cd.Instance = current
 	}
 	go w.runClient(cd, run)
 	return nil
@@ -3087,7 +3095,7 @@ func (w *whatsmeowService) startInstanceWithAdmission(admission context.Context,
 	resumeWithMessages := resumeJID != "" && expectedWebhook != ""
 	if resumeJID != "" && (!canResumeQRSession(instance, resumeJID) ||
 		strings.TrimSpace(w.config.ClientName) == "" || instance.ClientName != w.config.ClientName ||
-		resumeWithMessages && !hasQRWebhookDelivery(instance)) {
+		resumeWithMessages && !w.hasQRWebhookDelivery(instance)) {
 		return ErrQRSessionUnavailable
 	}
 	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(instance) {

@@ -124,6 +124,12 @@ func TestWebhookSignerUsesTheCurrentKeyWithPreviousAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !AcceptsSavedCallback("https://api.example.test", currentKey, signingKeyFixture, signingInstanceFixture, req.URL) {
+		t.Fatal("the saved callback should remain eligible while its authorization is supported")
+	}
+	if AcceptsSavedCallback("https://api.example.test", currentKey, "", signingInstanceFixture, req.URL) {
+		t.Fatal("retiring the previous key should refuse its saved callback")
+	}
 	signer.sign(req, []byte(signingMessageFixture), signingInstanceFixture, time.Unix(1795000000, 0))
 	if req.Header.Get(webhookSignature) == "" || req.Header.Get(webhookSignature) ==
 		"v1=a72a768e871dfa6d8096d9a3bfc1ecd7e643f51e07e22a5afe93e8e0437ef69d" {

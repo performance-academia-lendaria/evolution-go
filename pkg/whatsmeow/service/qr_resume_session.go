@@ -7,8 +7,10 @@ import (
 	"strings"
 	"time"
 
+	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	event_types "github.com/evolution-foundation/evolution-go/pkg/internal/event_types"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
@@ -36,7 +38,7 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 		return nil, err
 	}
 	if strings.TrimSpace(w.config.ClientName) == "" || current.ClientName != w.config.ClientName ||
-		!canResumeQRSession(current, jid) || requireMessages && !hasQRWebhookDelivery(current) {
+		!canResumeQRSession(current, jid) || requireMessages && !w.hasQRWebhookDelivery(current) {
 		return nil, ErrQRSessionUnavailable
 	}
 	if current.Webhook != expected.Webhook {
@@ -90,9 +92,33 @@ func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, contai
 	return device, err
 }
 
-func hasQRWebhookDelivery(instance *instance_model.Instance) bool {
+func (w *whatsmeowService) hasQRWebhookDelivery(instance *instance_model.Instance) bool {
 	callback, err := url.Parse(instance.Webhook)
 	return err == nil && (callback.Scheme == "https" || callback.Scheme == "http") &&
 		callback.Hostname() != "" && callback.User == nil &&
-		(instance.Events == "" || hasQRMessageSubscription(instance))
+		(instance.Events == "" || hasQRMessageSubscription(instance)) &&
+		webhook_producer.AcceptsSavedCallback(w.config.WebhookSigningOrigin, w.config.WebhookSigningSecret,
+			w.config.WebhookSigningPreviousSecret, instance.Id, callback)
+}
+
+func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *ClientData) (bool, error) {
+	current, err := w.qualifySavedQRSession(ctx, cd.Instance, cd.resumeJID, cd.resumeWithMessages)
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	repair := cd.resumeWithMessages && current.Events == ""
+	if repair {
+		if err := w.instanceRepository.RestoreQRMessageSubscription(ctx, current); err != nil {
+			return false, err
+		}
+		updated := *current
+		updated.Events = event_types.MESSAGE
+		current = &updated
+		cd.Subscriptions = []string{event_types.MESSAGE}
+	}
+	cd.Instance = current
+	return repair, ctx.Err()
 }
