@@ -13,6 +13,7 @@ import (
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
+	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types/events"
 )
@@ -62,6 +63,13 @@ func TestResumeQRSessionWithMissingSavedDeviceDoesNotStartPairing(t *testing.T) 
 		config: cfg, deviceStore: deviceStoreInitializer{store: devices},
 		loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
 		clientPointer: new(runtime_registry.Map[*whatsmeow.Client]),
+		userInfoCache: cache.New(cache.NoExpiration, 0),
+	}
+	w.instanceRepository = &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+		return instance, nil
+	}}
+	if err := w.ResumeQRSession(instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("missing device should be reported before accepting: %v", err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -76,5 +84,36 @@ func TestResumeQRSessionWithMissingSavedDeviceDoesNotStartPairing(t *testing.T) 
 	}
 	if w.PairingClient(instance.Id) != nil || w.HasQRWorker(instance.Id) {
 		t.Fatal("resumption started a new pairing")
+	}
+}
+
+func TestResumeQRSessionRechecksRevocationBeforeStartingWorker(t *testing.T) {
+	readyForReconnectTest(t)
+	cfg := &config.Config{ClientName: "test-host", LogDirectory: t.TempDir()}
+	observed := &instance_model.Instance{
+		Id: "qr", Jid: "15550001838:2@s.whatsapp.net",
+		ClientName: cfg.ClientName, Webhook: "https://example.test/whatsapp/webhook",
+	}
+	revoked := *observed
+	revoked.DisconnectReason = events.ConnectFailureMainDeviceGone.String()
+	var reads int
+	w := &whatsmeowService{
+		config: cfg,
+		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+			reads++
+			if reads == 1 {
+				return observed, nil
+			}
+			return &revoked, nil
+		}},
+		loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		clientPointer: new(runtime_registry.Map[*whatsmeow.Client]),
+		userInfoCache: cache.New(cache.NoExpiration, 0),
+	}
+	if err := w.ResumeQRSession(observed.Id, observed.Webhook, observed.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("late revocation should be refused before dialing: %v", err)
+	}
+	if reads != 2 || w.HasQRWorker(observed.Id) {
+		t.Fatal("the saved credential was not requalified or a worker survived refusal")
 	}
 }

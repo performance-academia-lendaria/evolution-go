@@ -74,6 +74,10 @@ func TestResumeQRSessionRequiresAdminAndExactTarget(t *testing.T) {
 		svc.id != id || svc.callback != callback || svc.jid != jid {
 		t.Fatalf("unexpected resumption result: %d", result)
 	}
+	svc.err = whatsmeow_service.ErrQRPairingPending
+	if result := send(id, cfg.GlobalApiKey, payload); result != http.StatusServiceUnavailable {
+		t.Fatalf("a pending worker should be polled: %d", result)
+	}
 	svc.err = whatsmeow_service.ErrQRSessionUnavailable
 	if result := send(id, cfg.GlobalApiKey, payload); result != http.StatusConflict {
 		t.Fatalf("unavailable credential must be reported as a conflict: %d", result)

@@ -320,20 +320,13 @@ func (w *whatsmeowService) attemptReconnect(instanceID string, expected *whatsme
 		}
 	}
 	var resumeJID string
-	var webhook string
 	if value, found := w.starts.Load(instanceID); found {
-		run := value.(*clientRun)
-		resumeJID = run.resumeJID
-		if resumeJID != "" {
-			run.dataMu.Lock()
-			webhook = run.data.Instance.Webhook
-			run.dataMu.Unlock()
-		}
+		resumeJID = value.(*clientRun).resumeJID
 	}
-	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID, webhook, resumeJID)
+	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID, resumeJID)
 }
 
-func (w *whatsmeowService) restartClient(instanceId, webhook, resumeJID string) error {
+func (w *whatsmeowService) restartClient(instanceId, resumeJID string) error {
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting reconnection process - simulating restart", instanceId)
 
 	if err := w.retireClientForRestart(instanceId); err != nil {
@@ -347,6 +340,12 @@ func (w *whatsmeowService) restartClient(instanceId, webhook, resumeJID string) 
 		}
 		w.userInfoCache.Delete(instance.Token)
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] UserInfo cache cleared for token: %s", instanceId, instance.Token)
+	}
+
+	if resumeJID != "" {
+		// A resumed worker still belongs to the same credential. Load its
+		// current connection settings without overwriting a logout reason.
+		return w.startInstance(instanceId, "", false, resumeJID)
 	}
 
 	// Passo 3: Atualizar status no banco
@@ -372,7 +371,7 @@ func (w *whatsmeowService) restartClient(instanceId, webhook, resumeJID string) 
 
 	// Passo 5: Iniciar nova instância como se fosse a primeira vez
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting fresh instance", instanceId)
-	return w.startInstance(instanceId, webhook, false, resumeJID)
+	return w.startInstance(instanceId, "", false, "")
 }
 
 var ErrQRPairingPending = errors.New("device pairing still being persisted")
@@ -649,6 +648,16 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 				return ErrQRPairingPending
 			}
 		}
+	}
+	if cd.resumeJID != "" {
+		current, err := w.qualifySavedQRSession(ctx, cd.Instance, cd.resumeJID)
+		if err != nil {
+			cancel()
+			w.starts.CompareAndDelete(cd.Instance.Id, run)
+			close(run.stopped)
+			return err
+		}
+		cd.Instance = current
 	}
 	go w.runClient(cd, run)
 	return nil
@@ -3015,7 +3024,8 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 			return instance_repository.ErrInstanceWebhookConflict
 		}
 	}
-	if resumeJID != "" && !canResumeQRSession(instance, resumeJID) {
+	if resumeJID != "" && (!canResumeQRSession(instance, resumeJID) ||
+		strings.TrimSpace(w.config.ClientName) == "" || instance.ClientName != w.config.ClientName) {
 		return ErrQRSessionUnavailable
 	}
 	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(instance) {

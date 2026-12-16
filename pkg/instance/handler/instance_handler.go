@@ -244,9 +244,10 @@ func (i *instanceHandler) ResumeQRSession(ctx *gin.Context) {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		ctx.Status(http.StatusNotFound)
 	case errors.Is(err, whatsmeow_service.ErrQRSessionUnavailable),
-		errors.Is(err, instance_service.ErrInstanceWebhookConflict),
-		errors.Is(err, whatsmeow_service.ErrQRPairingPending):
+		errors.Is(err, instance_service.ErrInstanceWebhookConflict):
 		ctx.Status(http.StatusConflict)
+	case errors.Is(err, whatsmeow_service.ErrQRPairingPending):
+		ctx.Status(http.StatusServiceUnavailable)
 	default:
 		ctx.Status(instanceErrorStatus(err, http.StatusInternalServerError))
 	}
