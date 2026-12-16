@@ -756,10 +756,7 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			close(run.stopped)
 			return err
 		}
-		run.resumeBinding.Store(&savedSessionBinding{
-			jid: cd.resumeJID, fingerprint: cd.resumeCredentialFingerprint, proxyFingerprint: cd.resumeProxyFingerprint,
-			webhook: cd.Instance.Webhook, events: cd.Instance.Events, requireMessages: cd.resumeWithMessages,
-		})
+		run.resumeBinding.Store(cd.savedQRBinding())
 	}
 	go w.runClient(cd, run)
 	return nil
@@ -937,9 +934,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			!w.matchesSavedProxy(latest, binding.proxyFingerprint) ||
 			(binding.requireMessages && !w.hasQRWebhookDelivery(latest)) ||
 			latest.Webhook != binding.webhook || latest.Events != binding.events ||
-			latest.Webhook != cd.Instance.Webhook || latest.Events != cd.Instance.Events ||
-			latest.Proxy != cd.Instance.Proxy || latest.RabbitmqEnable != cd.Instance.RabbitmqEnable ||
-			latest.NatsEnable != cd.Instance.NatsEnable || latest.WebSocketEnable != cd.Instance.WebSocketEnable) {
+			!sameSavedQRRouting(latest, cd.Instance)) {
 			return false
 		}
 		if cd.Instance.OsName == "" {

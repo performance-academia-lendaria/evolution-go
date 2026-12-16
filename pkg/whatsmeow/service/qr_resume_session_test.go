@@ -221,6 +221,25 @@ func TestResumeQRSessionRetiresDisconnectedWorkerWithinAdmission(t *testing.T) {
 	}
 }
 
+func TestResumeQRSessionRetryPreservesPendingDeliveryBinding(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE,CONNECTION")
+	binding := &savedSessionBinding{
+		jid: instance.Jid, fingerprint: qrauth.Fingerprint(run.socket.Load().Store),
+		webhook: instance.Webhook, events: instance.Events, requireMessages: true,
+	}
+	run.data = &ClientData{Instance: instance}
+	run.resumeBinding.Store(binding)
+	// The worker has been admitted but has not reached its binding read.
+	run.socket.Store(nil)
+
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); err != nil {
+		t.Fatalf("an exact retry should join the pending worker: %v", err)
+	}
+	if got := run.resumeBinding.Load(); *got != *binding {
+		t.Fatal("the retry changed the binding used to qualify socket publication")
+	}
+}
+
 func TestResumeQRSessionDoesNotEnableUnknownMessageSubscription(t *testing.T) {
 	w, _, instance, _ := savedSessionWorker(t, "")
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {

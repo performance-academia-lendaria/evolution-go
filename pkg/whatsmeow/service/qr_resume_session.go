@@ -226,6 +226,19 @@ func enabledEventTransport(value string) bool {
 	return value == "enabled" || value == "true"
 }
 
+func (cd *ClientData) savedQRBinding() *savedSessionBinding {
+	return &savedSessionBinding{
+		jid: cd.resumeJID, fingerprint: cd.resumeCredentialFingerprint, proxyFingerprint: cd.resumeProxyFingerprint,
+		webhook: cd.Instance.Webhook, events: cd.Instance.Events, requireMessages: cd.resumeWithMessages,
+	}
+}
+
+func sameSavedQRRouting(current, admitted *instance_model.Instance) bool {
+	return current.Webhook == admitted.Webhook && current.Events == admitted.Events &&
+		current.Proxy == admitted.Proxy && current.RabbitmqEnable == admitted.RabbitmqEnable &&
+		current.NatsEnable == admitted.NatsEnable && current.WebSocketEnable == admitted.WebSocketEnable
+}
+
 // reuseSavedQRWorker leaves a verified worker on its existing socket unless
 // the qualified stored proxy needs a new socket on the same credential.
 func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRun, cd *ClientData) (bool, error) {
@@ -268,16 +281,23 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 		qrauth.Fingerprint(socket.Store) != cd.resumeCredentialFingerprint {
 		return false, ErrQRSessionUnavailable
 	}
+	current := w.myClientPointer.Get(cd.Instance.Id)
+	if binding := old.resumeBinding.Load(); current == nil && binding != nil {
+		// The worker may already have read this binding. Join its original
+		// admission without changing the settings it is about to publish.
+		if !binding.requireMessages || old.data == nil || !sameSavedQRRouting(cd.Instance, old.data.Instance) {
+			return false, ErrQRPairingPending
+		}
+		return true, nil
+	}
 	if cd.resumeProxyFingerprint != "" {
 		activeProxy := old.socketProxyFingerprint.Load()
 		if activeProxy == nil || *activeProxy != cd.resumeProxyFingerprint {
 			return false, nil
 		}
 	}
-	old.resumeBinding.Store(&savedSessionBinding{
-		jid: cd.resumeJID, fingerprint: cd.resumeCredentialFingerprint, proxyFingerprint: cd.resumeProxyFingerprint,
-	})
-	if current := w.myClientPointer.Get(cd.Instance.Id); current != nil {
+	old.resumeBinding.Store(cd.savedQRBinding())
+	if current != nil {
 		current.deliverySettings.Store(webhookDeliverySettings(cd.Instance))
 	} else {
 		old.data = cd
