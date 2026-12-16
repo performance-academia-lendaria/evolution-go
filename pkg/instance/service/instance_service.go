@@ -38,6 +38,7 @@ type InstanceService interface {
 	Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error)
 	ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error)
 	Reconnect(instance *instance_model.Instance) error
+	ResumeQRSession(instanceID, webhook, jid string) error
 	Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error)
 	Logout(instance *instance_model.Instance) (*instance_model.Instance, error)
 	ResetRejectedPairing(context.Context, string) error
@@ -340,6 +341,10 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	}
 
 	return instance, instance.Jid, eventString, nil
+}
+
+func (i instances) ResumeQRSession(instanceID, webhook, jid string) error {
+	return i.whatsmeowService.ResumeQRSession(instanceID, webhook, jid)
 }
 
 func (i instances) Reconnect(instance *instance_model.Instance) error {

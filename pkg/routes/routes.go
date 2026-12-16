@@ -82,6 +82,7 @@ func (r *Routes) AssignRoutes(eng *gin.Engine) {
 		{
 			routes.POST("/create", r.instanceHandler.Create)
 			routes.POST("/connect/:instanceId", r.instanceHandler.ConnectByID)
+			routes.POST("/resume/:instanceId", r.instanceHandler.ResumeQRSession)
 			routes.GET("/qr-provisioning", r.instanceHandler.QRProvisioning)
 			routes.POST("/qr-create/:instanceId", r.instanceHandler.CreateQR)
 			routes.GET("/qr-create/:instanceId", r.instanceHandler.ReadQRCreate)

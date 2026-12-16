@@ -64,6 +64,7 @@ type WhatsmeowService interface {
 	StartInstance(instanceId string) error
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
+	ResumeQRSession(instanceID, webhook, jid string) error
 	ConfigureReceiptHistory(context.Context, *instance_model.Instance, bool) error
 	PairingClient(instanceID string) *whatsmeow.Client
 	CancelProvisionalQR(instanceID string, client *whatsmeow.Client) error
@@ -158,6 +159,7 @@ type MyClient struct {
 
 // clientRun is published before asynchronous store/connection initialization.
 type clientRun struct {
+	resumeJID       string // immutable after publication
 	qrEnding        atomic.Bool
 	connectFinished atomic.Bool
 	pairingCommit   atomic.Bool
@@ -225,6 +227,7 @@ func (mycli *MyClient) writeInstanceData(write func() error) error {
 }
 
 type ClientData struct {
+	resumeJID     string
 	Instance      *instance_model.Instance
 	Subscriptions []string
 	Phone         string
@@ -316,10 +319,21 @@ func (w *whatsmeowService) attemptReconnect(instanceID string, expected *whatsme
 			return reconnectResult{}, ErrQRPairingPending
 		}
 	}
-	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID)
+	var resumeJID string
+	var webhook string
+	if value, found := w.starts.Load(instanceID); found {
+		run := value.(*clientRun)
+		resumeJID = run.resumeJID
+		if resumeJID != "" {
+			run.dataMu.Lock()
+			webhook = run.data.Instance.Webhook
+			run.dataMu.Unlock()
+		}
+	}
+	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID, webhook, resumeJID)
 }
 
-func (w *whatsmeowService) restartClient(instanceId string) error {
+func (w *whatsmeowService) restartClient(instanceId, webhook, resumeJID string) error {
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting reconnection process - simulating restart", instanceId)
 
 	if err := w.retireClientForRestart(instanceId); err != nil {
@@ -358,7 +372,7 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 
 	// Passo 5: Iniciar nova instância como se fosse a primeira vez
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting fresh instance", instanceId)
-	return w.startInstance(instanceId, "", false)
+	return w.startInstance(instanceId, webhook, false, resumeJID)
 }
 
 var ErrQRPairingPending = errors.New("device pairing still being persisted")
@@ -567,7 +581,7 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	value, _ := w.instanceWrites.LoadOrStore(cd.Instance.Id, &instanceWrites{})
-	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: cd, writes: value.(*instanceWrites)}
+	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: cd, writes: value.(*instanceWrites), resumeJID: cd.resumeJID}
 	for {
 		previous, running := w.starts.LoadOrStore(cd.Instance.Id, run)
 		if !running {
@@ -575,6 +589,17 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 		}
 		old := previous.(*clientRun)
 		if old.live() {
+			if cd.resumeJID != "" {
+				cancel()
+				if old.resumeJID == cd.resumeJID {
+					return nil
+				}
+				jid, client := old.pairedJID.Load(), old.socket.Load()
+				if jid != nil && *jid == cd.resumeJID && client != nil && client.IsLoggedIn() {
+					return nil
+				}
+				return ErrQRPairingPending
+			}
 			old.dataMu.Lock()
 			current := w.myClientPointer.Get(cd.Instance.Id)
 			if current == nil {
@@ -644,6 +669,10 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	var err error
 	var staleJID string
 
+	if run.resumeJID != "" && !canResumeQRSession(cd.Instance, run.resumeJID) {
+		return
+	}
+
 	if client := w.clientPointer.Get(cd.Instance.Id); client != nil && client.IsConnected() {
 		return
 	}
@@ -709,6 +738,11 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	} else {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] No jid found. Creating new device", cd.Instance.Id)
 		deviceStore = container.NewDevice()
+	}
+
+	if run.resumeJID != "" && (deviceStore == nil || deviceStore.GetJID().String() != run.resumeJID) {
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("Saved device unavailable for session resumption")
+		return
 	}
 
 	if deviceStore == nil {
@@ -779,6 +813,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		run.dataMu.Lock()
 		defer run.dataMu.Unlock()
 		cd = run.data
+		if run.resumeJID != "" && !canResumeQRSession(cd.Instance, run.resumeJID) {
+			return false
+		}
 		if cd.Instance.OsName == "" {
 			cd.Instance.OsName = utils.WhatsAppGetUserOS()
 		}
@@ -822,6 +859,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		client = whatsmeow.NewClient(deviceStore, clientLog)
 		client.BackgroundEventCtx = clientCtx
 		client.PrePairCallback = func(jid types.JID, _, _ string) bool {
+			if run.resumeJID != "" {
+				return false
+			}
 			if staleJID != "" {
 				ctx, cancel := context.WithTimeout(clientCtx, 2*time.Second)
 				defer cancel()
@@ -2903,19 +2943,48 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 func (w *whatsmeowService) StartInstance(instanceId string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, "", false)
+	return w.startInstance(instanceId, "", false, "")
 }
 
 func (w *whatsmeowService) StartConfiguredInstance(instanceId string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, "", true)
+	return w.startInstance(instanceId, "", true, "")
 }
 
 func (w *whatsmeowService) StartQrInstance(instanceId, webhook string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, webhook, true)
+	return w.startInstance(instanceId, webhook, true, "")
+}
+
+var ErrQRSessionUnavailable = errors.New("saved WhatsApp session unavailable")
+
+func (w *whatsmeowService) ResumeQRSession(instanceID, webhook, jid string) error {
+	if webhook == "" || jid == "" {
+		return ErrQRSessionUnavailable
+	}
+	if strings.TrimSpace(w.config.ClientName) == "" {
+		return gorm.ErrRecordNotFound
+	}
+	unlock := w.lockLifecycle(instanceID)
+	defer unlock()
+	return w.startInstance(instanceID, webhook, false, jid)
+}
+
+func canResumeQRSession(instance *instance_model.Instance, jid string) bool {
+	if jid == "" || instance.Jid != jid ||
+		instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil {
+		return false
+	}
+	switch instance.DisconnectReason {
+	case events.ConnectFailureLoggedOut.String(),
+		events.ConnectFailureMainDeviceGone.String(),
+		events.ConnectFailureUnknownLogout.String():
+		return false
+	default:
+		return true
+	}
 }
 
 func (w *whatsmeowService) usesReceiptStore(instance *instance_model.Instance) bool {
@@ -2923,7 +2992,7 @@ func (w *whatsmeowService) usesReceiptStore(instance *instance_model.Instance) b
 		(instance.HasQRAuthProof() || (w.config.QRPairingReceipts && instance.Jid == ""))
 }
 
-func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, refreshPublished bool) error {
+func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, refreshPublished bool, resumeJID string) error {
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
 	}
@@ -2945,6 +3014,9 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		if instance.Webhook != expectedWebhook {
 			return instance_repository.ErrInstanceWebhookConflict
 		}
+	}
+	if resumeJID != "" && !canResumeQRSession(instance, resumeJID) {
+		return ErrQRSessionUnavailable
 	}
 	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(instance) {
 		return ErrQRPairingPending
@@ -3017,6 +3089,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 	}
 
 	clientData := &ClientData{
+		resumeJID:     resumeJID,
 		Instance:      instance,
 		Subscriptions: subscribedEvents,
 		Phone:         "",
