@@ -20,6 +20,7 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"gorm.io/gorm"
@@ -121,29 +122,16 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 		return nil, "", ErrQRPairingPending
 	}
 	var device *store.Device
-	if !current.HasQRAuthProof() && w.config.PostgresAuthDB == "" && w.exPath != "" {
-		var reader *qrauth.DeviceStore
-		reader, err = w.openUnlinkDeviceStore(ctx)
+	if current.HasQRAuthProof() {
+		var container *qrauth.DeviceStore
+		container, err = w.openCredentialStore(ctx, true)
 		if err == nil {
-			defer reader.Close()
-			device, err = w.readLegacyQRSessionDevice(ctx, reader, current, true)
-		} else if !strings.ContainsAny(w.exPath, "?#%") {
-			if _, statErr := os.Stat(filepath.Join(w.exPath, "dbdata", "main.db")); errors.Is(statErr, os.ErrNotExist) {
-				return nil, "", ErrQRSessionUnavailable
-			}
+			device, err = w.restoreReceiptDevice(ctx, container, current, func(locked *instance_model.Instance) error {
+				return checkSavedQRAssignment(locked, current)
+			})
 		}
 	} else {
-		var container *qrauth.DeviceStore
-		container, err = w.openCredentialStore(ctx, w.usesReceiptStore(current))
-		if err == nil {
-			if current.HasQRAuthProof() {
-				device, err = w.restoreReceiptDevice(ctx, container, current, func(locked *instance_model.Instance) error {
-					return checkSavedQRAssignment(locked, current)
-				})
-			} else {
-				device, err = w.readLegacyQRSessionDevice(ctx, container, current, false)
-			}
-		}
+		device, err = w.loadSavedLegacyDevice(ctx, nil, current)
 	}
 	if err != nil {
 		if errors.Is(err, qrauth.ErrPairingProof) || errors.Is(err, qrauth.ErrHistoryRevoked) ||
@@ -159,6 +147,43 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 		return nil, "", ErrQRSessionUnavailable
 	}
 	return current, qrauth.Fingerprint(device), nil
+}
+
+func (w *whatsmeowService) loadSavedLegacyDevice(ctx context.Context, writer *qrauth.DeviceStore, instance *instance_model.Instance) (*store.Device, error) {
+	if w.config.PostgresAuthDB != "" || w.exPath == "" {
+		if writer == nil {
+			var err error
+			writer, err = w.openCredentialStore(ctx, false)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return w.readLegacyQRSessionDevice(ctx, writer, instance, false)
+	}
+
+	// Read via the bounded private-cache path. SQLite's shared cache can
+	// wait for a table lock after the worker's context has expired.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	reader, err := w.openUnlinkDeviceStore(ctx)
+	if err != nil {
+		if !strings.ContainsAny(w.exPath, "?#%") {
+			if _, statErr := os.Stat(filepath.Join(w.exPath, "dbdata", "main.db")); errors.Is(statErr, os.ErrNotExist) {
+				return nil, ErrQRSessionUnavailable
+			}
+		}
+		return nil, err
+	}
+	defer reader.Close()
+	device, err := w.readLegacyQRSessionDevice(ctx, reader, instance, true)
+	if err == nil && device != nil && writer != nil {
+		// The reader is disposable. Keep the live SDK's stores and writes
+		// on the original runtime container.
+		device.SetAllStores(sqlstore.NewSQLStore(writer.Container, device.GetJID()))
+		device.LIDs = writer.Container.LIDMap
+		device.Container = writer.Container
+	}
+	return device, err
 }
 
 func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, container *qrauth.DeviceStore, instance *instance_model.Instance, retryContention bool) (*store.Device, error) {
@@ -344,6 +369,20 @@ func checkSavedQRAssignment(current, admitted *instance_model.Instance) error {
 		return ErrQRPairingPending
 	}
 	return nil
+}
+
+// Join only the exact pending request. Its worker still owns credential and
+// routing revalidation; a duplicate must not hold lifecycle for another read.
+func (w *whatsmeowService) joinsPendingSavedQRResume(id, webhook, jid, proxy string) bool {
+	value, found := w.starts.Load(id)
+	if !found || w.myClientPointer.Get(id) != nil {
+		return false
+	}
+	run := value.(*clientRun)
+	binding := run.resumeBinding.Load()
+	return run.resumeJID == jid && run.ctx.Err() == nil && !run.qrEnding.Load() && !run.remoteLogout.Load() &&
+		binding != nil && binding.requireMessages && binding.jid == jid &&
+		binding.routing.webhook == webhook && (proxy == "" || binding.proxyFingerprint == proxy)
 }
 
 // reuseSavedQRWorker leaves a verified worker on its existing socket unless

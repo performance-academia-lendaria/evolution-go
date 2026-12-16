@@ -432,6 +432,15 @@ func (w *whatsmeowService) finishQRRetirement(id string, removed *instance_model
 	// Force deletion persisted the device unlink with the receipt. Cancel
 	// the previous worker before the queue opens a fresh socket.
 	w.retireClient(id)
+	if previous, found := w.starts.Load(id); found {
+		run := previous.(*clientRun)
+		select {
+		case <-run.stopped:
+			// A terminal deletion no longer needs a retained offline write.
+			w.starts.CompareAndDelete(id, run)
+		default:
+		}
+	}
 	if writes != nil {
 		w.instanceWrites.CompareAndDelete(id, writes)
 	}

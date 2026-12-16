@@ -905,7 +905,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			JID:      deviceStore.GetJID(), Fingerprint: *cd.Instance.QRCredentialFingerprint,
 		}
 	} else if run.resumeJID != "" {
-		deviceStore, err = w.readLegacyQRSessionDevice(clientCtx, container, cd.Instance, false)
+		deviceStore, err = w.loadSavedLegacyDevice(clientCtx, container, cd.Instance)
 		if err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("Could not verify the legacy companion assignment")
 			return
@@ -3256,6 +3256,9 @@ func (w *whatsmeowService) ResumeQRSession(ctx context.Context, instanceID, webh
 		return err
 	}
 	defer w.lifecycles.Unlock(instanceID)
+	if w.joinsPendingSavedQRResume(instanceID, webhook, jid, expectedProxy) {
+		return ctx.Err()
+	}
 	return w.startInstanceWithAdmission(ctx, instanceID, webhook, false, jid, "", expectedProxy)
 }
 

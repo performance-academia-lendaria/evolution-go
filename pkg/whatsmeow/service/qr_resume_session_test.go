@@ -1735,3 +1735,103 @@ func TestResumeRetriesFailedRetirementBeforeReplacingWorker(t *testing.T) {
 		t.Fatalf("failed replacement left the retired assignment online after %d offline writes", attempts)
 	}
 }
+
+func TestDuplicateSavedResumeJoinsWithoutRequalifyingPendingStart(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	cd := &ClientData{Instance: instance, resumeJID: instance.Jid, resumeWithMessages: true,
+		resumeCredentialFingerprint: qrauth.Fingerprint(run.socket.Load().Store)}
+	run.data = cd
+	run.resumeBinding.Store(cd.savedQRBinding())
+	run.socket.Store(nil)
+	reads := 0
+	repo.get = func(string) (*instance_model.Instance, error) {
+		reads++
+		return nil, context.DeadlineExceeded
+	}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); err != nil || reads != 0 {
+		t.Fatalf("the duplicate delayed the admitted worker with %d reads: %v", reads, err)
+	}
+	if run.ctx.Err() != nil || run.resumeBinding.Load().routing.webhook != instance.Webhook {
+		t.Fatal("the duplicate changed the admitted worker")
+	}
+}
+
+func TestSavedLegacyWorkerReloadStopsUnderSQLiteWriteLock(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	dir, raw, devices := newQRUnlinkFixtureStore(t)
+	w.exPath, w.deviceStore.store = dir, devices
+	jid, _ := types.ParseJID(instance.Jid)
+	device := devices.NewDevice()
+	device.ID = &jid
+	saveHistoryTestDevice(t, device)
+	run.data = &ClientData{Instance: instance, resumeJID: instance.Jid, resumeWithMessages: true,
+		resumeCredentialFingerprint: qrauth.Fingerprint(device)}
+	run.resumeBinding.Store(run.data.savedQRBinding())
+	writer, err := raw.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.ExecContext(t.Context(), "PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE; UPDATE whatsmeow_device SET push_name = 'held'"); err != nil {
+		t.Fatal(err)
+	}
+	defer writer.ExecContext(t.Context(), "ROLLBACK")
+	run.ctx, run.cancel = context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer run.cancel()
+	go w.runClient(run.data, run)
+	select {
+	case <-run.stopped:
+		if w.myClientPointer.Get(instance.Id) != nil {
+			t.Fatal("an unread credential reached socket publication")
+		}
+	case <-time.After(600 * time.Millisecond):
+		_, _ = writer.ExecContext(t.Context(), "ROLLBACK")
+		select {
+		case <-run.stopped:
+		case <-time.After(time.Second):
+		}
+		t.Fatal("the worker retained its runtime slot after the SQLite read expired")
+	}
+}
+
+func TestTerminalQRDeleteRemovesStoppedWorkerWithFailedOfflineWrite(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	w.killChannel = new(runtime_registry.Map[chan bool])
+	run.resumeRetirement = &savedSessionRetirement{owner: instance.ClientName, jid: instance.Jid}
+	w.instanceRepository = &savedRetirementFailureRepository{resumeTestRepository: repo, writeOffline: func(string, string, string) error {
+		return context.DeadlineExceeded
+	}}
+	w.finishClientRun(instance.Id, run)
+	if current, _ := w.starts.Load(instance.Id); current != run {
+		t.Fatal("fixture must retain the failed offline write")
+	}
+	w.finishQRRetirement(instance.Id, instance, nil)
+	if _, found := w.starts.Load(instance.Id); found {
+		t.Fatal("a terminal deletion retained the stopped worker and its obsolete retry")
+	}
+}
+
+func TestSavedLegacySQLiteReloadKeepsRuntimeWriterAndSessionStores(t *testing.T) {
+	w, _, instance, _ := savedSessionWorker(t, "MESSAGE")
+	dir, _, devices := newQRUnlinkFixtureStore(t)
+	w.exPath = dir
+	jid, _ := types.ParseJID(instance.Jid)
+	original := devices.NewDevice()
+	original.ID = &jid
+	saveHistoryTestDevice(t, original)
+	loaded, err := w.loadSavedLegacyDevice(t.Context(), devices, instance)
+	if err != nil || qrauth.Fingerprint(loaded) != qrauth.Fingerprint(original) {
+		t.Fatalf("the bounded read did not recover the expected credential: %v", err)
+	}
+	if _, err := loaded.PreKeys.UploadedPreKeyCount(t.Context()); err != nil {
+		t.Fatalf("the session stores still use the disposable reader: %v", err)
+	}
+	loaded.PushName = "restored writer"
+	if err := loaded.Save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	current, err := devices.GetDevice(t.Context(), jid)
+	if err != nil || current == nil || current.PushName != loaded.PushName {
+		t.Fatalf("metadata did not reach the runtime writer: %v", err)
+	}
+}
