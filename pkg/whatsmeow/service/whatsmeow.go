@@ -66,7 +66,7 @@ type WhatsmeowService interface {
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
 	ResumeQRSession(ctx context.Context, instanceID, webhook, jid string) error
-	CheckQRSession(ctx context.Context, instanceID string) (bool, error)
+	CheckQRSession(ctx context.Context, instanceID, expectedTarget string) (bool, error)
 	ConfigureReceiptHistory(context.Context, *instance_model.Instance, bool) error
 	PairingClient(instanceID string) *whatsmeow.Client
 	CancelProvisionalQR(instanceID string, client *whatsmeow.Client) error
@@ -232,12 +232,13 @@ func (mycli *MyClient) writeInstanceData(write func() error) error {
 }
 
 type ClientData struct {
-	resumeWithMessages bool
-	resumeJID          string
-	Instance           *instance_model.Instance
-	Subscriptions      []string
-	Phone              string
-	IsProxy            bool
+	resumeWithMessages          bool
+	resumeCredentialFingerprint string
+	resumeJID                   string
+	Instance                    *instance_model.Instance
+	Subscriptions               []string
+	Phone                       string
+	IsProxy                     bool
 }
 
 type Values struct {
@@ -646,6 +647,10 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 					if !observed || !live {
 						return ErrQRPairingPending
 					}
+					if socket := old.socket.Load(); socket != nil &&
+						qrauth.Fingerprint(socket.Store) != cd.resumeCredentialFingerprint {
+						return ErrQRSessionUnavailable
+					}
 					jid := cd.resumeJID
 					old.acceptedResumeJID.Store(&jid)
 					if current := w.myClientPointer.Get(cd.Instance.Id); current != nil {
@@ -835,7 +840,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		deviceStore = container.NewDevice()
 	}
 
-	if run.resumeJID != "" && (deviceStore == nil || deviceStore.GetJID().String() != run.resumeJID) {
+	if run.resumeJID != "" && (deviceStore == nil || deviceStore.GetJID().String() != run.resumeJID ||
+		qrauth.Fingerprint(deviceStore) != cd.resumeCredentialFingerprint) {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("Saved device unavailable for session resumption")
 		return
 	}

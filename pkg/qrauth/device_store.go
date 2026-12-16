@@ -235,12 +235,6 @@ func OpenDeviceStoreForRevocation(postgresDSN, basePath string) (*DeviceStore, e
 	return openExistingDeviceStore(postgresDSN, basePath, 5*time.Second, openReceiptPostgresDB)
 }
 
-// OpenSQLiteCredentialReader opens the initialized store without taking a
-// shared-cache table lock or creating a database.
-func OpenSQLiteCredentialReader(basePath string) (*DeviceStore, error) {
-	return openExistingDeviceStore("", basePath, 0, nil)
-}
-
 // OpenDeviceStoreForUnlink upgrades an initialized store without an unbounded SQLite busy wait.
 func OpenDeviceStoreForUnlink(ctx context.Context, postgresDSN, basePath string) (*DeviceStore, error) {
 	dialect := dbutil.SQLite

@@ -10,6 +10,7 @@ import (
 
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
@@ -92,14 +93,14 @@ func TestResumeQRSessionWithMissingSavedDeviceDoesNotStartPairing(t *testing.T) 
 		return instance, nil
 	}}}
 	instance.Webhook = "disabled"
-	if _, err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
+	if _, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook)); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("a disabled callback should be ineligible: %v", err)
 	}
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("a disabled callback should not resume: %v", err)
 	}
 	instance.Webhook = "https://example.test/whatsapp/webhook"
-	if _, err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
+	if _, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook)); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("the readiness probe should report an absent device: %v", err)
 	}
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
@@ -211,7 +212,7 @@ func savedSessionWorker(t *testing.T, subscriptions string) (*whatsmeowService, 
 func TestResumeQRSessionRetiresDisconnectedWorkerWithinAdmission(t *testing.T) {
 	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
 	run.connectFinished.Store(true)
-	if connected, err := w.CheckQRSession(t.Context(), instance.Id); err != nil || connected {
+	if connected, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook)); err != nil || connected {
 		t.Fatalf("the saved credential is available without a live socket: %t, %v", connected, err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -298,7 +299,7 @@ func TestResumeQRSessionDefersWhenSocketCannotBeObserved(t *testing.T) {
 func TestSavedSessionRefusesWebhookBlockedByUnconfiguredRabbitMQ(t *testing.T) {
 	w, _, instance, _ := savedSessionWorker(t, "MESSAGE")
 	instance.RabbitmqEnable = "true"
-	if _, err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
+	if _, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook)); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("readiness should reject a webhook blocked by RabbitMQ: %v", err)
 	}
 }
@@ -314,5 +315,38 @@ func TestResumeQRSessionPreservesPendingAutomaticReconnect(t *testing.T) {
 	}
 	if ctx.Err() != nil || run.ctx.Err() != nil {
 		t.Fatal("the automatic reconnect keeps ownership after the request returns")
+	}
+}
+
+func TestSavedSessionProofRejectsAnotherCallback(t *testing.T) {
+	w, _, instance, _ := savedSessionWorker(t, "MESSAGE")
+	if _, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, "https://other.example.test/inbound")); !errors.Is(err, instance_repository.ErrInstanceWebhookConflict) {
+		t.Fatalf("proof should reject another callback: %v", err)
+	}
+}
+
+func TestSavedReceiptDeliveryRequiresOpenGate(t *testing.T) {
+	run := &clientRun{receiptSession: &receiptSession{ready: make(chan struct{})}}
+	if receiptDeliveryReady(run, true) {
+		t.Fatal("receipt delivery has not opened")
+	}
+	close(run.receiptSession.ready)
+	if !receiptDeliveryReady(run, true) {
+		t.Fatal("receipt delivery should be ready after its gate opens")
+	}
+	run.receiptSession.historyRevoked.Store(true)
+	if receiptDeliveryReady(run, true) {
+		t.Fatal("receipt delivery cannot be confirmed after revocation")
+	}
+}
+
+func TestResumeQRSessionRefusesDifferentLiveCredentialWithSameJID(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	different := w.deviceStore.store.NewDevice()
+	jid := run.socket.Load().Store.GetJID()
+	different.ID = &jid
+	run.socket.Store(whatsmeow.NewClient(different, nil))
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("a different companion credential must not be reused: %v", err)
 	}
 }

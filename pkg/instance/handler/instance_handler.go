@@ -214,6 +214,7 @@ func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 	data := gin.H{
 		"exactConnect":                 true,
 		"resumeSession":                true,
+		"resumeSessionProof":           1,
 		"qrCommands":                   3,
 		"ready":                        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
 		"webhookCallbackAuthorization": signingFingerprint != "",
@@ -229,12 +230,14 @@ func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 
 // CheckQRSession checks credential and subscription eligibility without starting the socket.
 func (i *instanceHandler) CheckQRSession(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
 	id, err := uuid.Parse(ctx.Param("instanceId"))
-	if err != nil {
+	target := ctx.GetHeader("X-Evolution-Saved-Session-Target")
+	if err != nil || len(target) != 64 {
 		ctx.Status(http.StatusBadRequest)
 		return
 	}
-	connected, err := i.instanceService.CheckQRSession(ctx.Request.Context(), id.String())
+	connected, err := i.instanceService.CheckQRSession(ctx.Request.Context(), id.String(), target)
 	if err == nil {
 		state := "available-v1"
 		if connected {

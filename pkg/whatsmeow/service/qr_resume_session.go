@@ -2,6 +2,8 @@ package whatsmeow_service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/url"
 	"strings"
@@ -17,12 +19,15 @@ import (
 	"gorm.io/gorm"
 )
 
-func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID string) (bool, error) {
+func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expectedTarget string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	current, err := w.instanceRepository.GetInstanceByIDContext(ctx, instanceID)
 	if err != nil {
 		return false, err
+	}
+	if qrResumeTarget(current.Jid, current.Webhook) != expectedTarget {
+		return false, instance_repository.ErrInstanceWebhookConflict
 	}
 	current, savedFingerprint, err := w.qualifySavedQRSession(ctx, current, current.Jid, true)
 	if err != nil {
@@ -35,11 +40,28 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID string
 	if live := w.myClientPointer.Get(instanceID); live != nil {
 		settings := live.deliverySettings.Load()
 		if settings != nil && settings.Webhook == current.Webhook &&
-			hasQRMessageSubscription(settings) && stillCurrent() {
+			hasQRMessageSubscription(settings) && receiptDeliveryReady(live.run, current.HasQRAuthProof()) && stillCurrent() {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func qrResumeTarget(jid, callback string) string {
+	digest := sha256.Sum256([]byte(jid + "\n" + callback))
+	return hex.EncodeToString(digest[:])
+}
+
+func receiptDeliveryReady(run *clientRun, receiptBacked bool) bool {
+	if run == nil || run.receiptSession == nil {
+		return !receiptBacked
+	}
+	select {
+	case <-run.receiptSession.ready:
+		return !run.receiptSession.historyRevoked.Load()
+	default:
+		return false
+	}
 }
 
 // qualifySavedQRSession runs after any previous worker has retired. At that
@@ -67,7 +89,7 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 	var device *store.Device
 	if !current.HasQRAuthProof() && w.config.PostgresAuthDB == "" && w.exPath != "" {
 		var reader *qrauth.DeviceStore
-		reader, err = qrauth.OpenSQLiteCredentialReader(w.exPath)
+		reader, err = w.openUnlinkDeviceStore(ctx)
 		if err == nil {
 			defer reader.Close()
 			device, err = w.readLegacyQRSessionDevice(ctx, reader, current, true)
@@ -146,7 +168,7 @@ func (w *whatsmeowService) hasQRWebhookDelivery(instance *instance_model.Instanc
 }
 
 func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *ClientData) error {
-	current, _, err := w.qualifySavedQRSession(ctx, cd.Instance, cd.resumeJID, cd.resumeWithMessages)
+	current, fingerprint, err := w.qualifySavedQRSession(ctx, cd.Instance, cd.resumeJID, cd.resumeWithMessages)
 	if err != nil {
 		return err
 	}
@@ -162,6 +184,10 @@ func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *Client
 		current = &updated
 		cd.Subscriptions = []string{event_types.MESSAGE}
 	}
+	if fingerprint == "" {
+		return ErrQRSessionUnavailable
+	}
+	cd.resumeCredentialFingerprint = fingerprint
 	cd.Instance = current
 	return ctx.Err()
 }
