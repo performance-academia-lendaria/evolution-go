@@ -30,6 +30,7 @@ type InstanceHandler interface {
 	ConnectByID(ctx *gin.Context)
 	QRProvisioning(ctx *gin.Context)
 	ResumeQRSession(ctx *gin.Context)
+	CheckQRSession(ctx *gin.Context)
 	Reconnect(ctx *gin.Context)
 	Disconnect(ctx *gin.Context)
 	Logout(ctx *gin.Context)
@@ -226,6 +227,17 @@ func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, gin.H{"data": data})
 }
 
+// CheckQRSession checks credential and subscription eligibility without starting the socket.
+func (i *instanceHandler) CheckQRSession(ctx *gin.Context) {
+	id, err := uuid.Parse(ctx.Param("instanceId"))
+	if err != nil {
+		ctx.Status(http.StatusBadRequest)
+		return
+	}
+	err = i.instanceService.CheckQRSession(ctx.Request.Context(), id.String())
+	qrSessionResponse(ctx, err, http.StatusNoContent)
+}
+
 // ResumeQRSession starts the existing credential on the exact host and instance.
 func (i *instanceHandler) ResumeQRSession(ctx *gin.Context) {
 	id, err := uuid.Parse(ctx.Param("instanceId"))
@@ -238,9 +250,13 @@ func (i *instanceHandler) ResumeQRSession(ctx *gin.Context) {
 		return
 	}
 	err = i.instanceService.ResumeQRSession(id.String(), request.WebhookURL, request.JID)
+	qrSessionResponse(ctx, err, http.StatusAccepted)
+}
+
+func qrSessionResponse(ctx *gin.Context, err error, success int) {
 	switch {
 	case err == nil:
-		ctx.Status(http.StatusAccepted)
+		ctx.Status(success)
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		ctx.Status(http.StatusNotFound)
 	case errors.Is(err, whatsmeow_service.ErrQRSessionUnavailable),

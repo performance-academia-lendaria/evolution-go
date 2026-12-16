@@ -18,11 +18,23 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 )
 
+type resumeTestRepository struct {
+	reconnectTestRepository
+}
+
+func (*resumeTestRepository) WithQRLegacyDevice(_ context.Context, _ *instance_model.Instance, read func() error) error {
+	return read()
+}
+
+func (r *resumeTestRepository) GetInstanceByIDContext(_ context.Context, id string) (*instance_model.Instance, error) {
+	return r.GetInstanceByID(id)
+}
+
 func TestResumeQRSessionRefusesRevocationAndDifferentIdentity(t *testing.T) {
 	readyForReconnectTest(t)
 	const jid = "15550001838:2@s.whatsapp.net"
 	const callback = "https://example.test/whatsapp/webhook"
-	instance := &instance_model.Instance{Id: "qr", Jid: jid, ClientName: "test-host", Webhook: callback}
+	instance := &instance_model.Instance{Id: "qr", Jid: jid, ClientName: "test-host", Events: "MESSAGE", Webhook: callback}
 	w := &whatsmeowService{
 		config: &config.Config{ClientName: "test-host"},
 		instanceRepository: &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
@@ -57,7 +69,7 @@ func TestResumeQRSessionWithMissingSavedDeviceDoesNotStartPairing(t *testing.T) 
 	cfg := &config.Config{ClientName: "test-host", LogDirectory: t.TempDir()}
 	instance := &instance_model.Instance{
 		Id: "qr", Jid: "15550001838:2@s.whatsapp.net",
-		ClientName: cfg.ClientName, Webhook: "https://example.test/whatsapp/webhook",
+		ClientName: cfg.ClientName, Events: "MESSAGE", Webhook: "https://example.test/whatsapp/webhook",
 	}
 	w := &whatsmeowService{
 		config: cfg, deviceStore: deviceStoreInitializer{store: devices},
@@ -65,9 +77,12 @@ func TestResumeQRSessionWithMissingSavedDeviceDoesNotStartPairing(t *testing.T) 
 		clientPointer: new(runtime_registry.Map[*whatsmeow.Client]),
 		userInfoCache: cache.New(cache.NoExpiration, 0),
 	}
-	w.instanceRepository = &reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+	w.instanceRepository = &resumeTestRepository{reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 		return instance, nil
-	}}
+	}}}
+	if err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("the readiness probe should report an absent device: %v", err)
+	}
 	if err := w.ResumeQRSession(instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("missing device should be reported before accepting: %v", err)
 	}
@@ -92,7 +107,7 @@ func TestResumeQRSessionRechecksRevocationBeforeStartingWorker(t *testing.T) {
 	cfg := &config.Config{ClientName: "test-host", LogDirectory: t.TempDir()}
 	observed := &instance_model.Instance{
 		Id: "qr", Jid: "15550001838:2@s.whatsapp.net",
-		ClientName: cfg.ClientName, Webhook: "https://example.test/whatsapp/webhook",
+		ClientName: cfg.ClientName, Events: "MESSAGE", Webhook: "https://example.test/whatsapp/webhook",
 	}
 	revoked := *observed
 	revoked.DisconnectReason = events.ConnectFailureMainDeviceGone.String()

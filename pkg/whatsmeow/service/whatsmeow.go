@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,6 +66,7 @@ type WhatsmeowService interface {
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
 	ResumeQRSession(instanceID, webhook, jid string) error
+	CheckQRSession(ctx context.Context, instanceID string) error
 	ConfigureReceiptHistory(context.Context, *instance_model.Instance, bool) error
 	PairingClient(instanceID string) *whatsmeow.Client
 	CancelProvisionalQR(instanceID string, client *whatsmeow.Client) error
@@ -345,6 +347,9 @@ func (w *whatsmeowService) restartClient(instanceId, resumeJID string) error {
 	if resumeJID != "" {
 		// A resumed worker still belongs to the same credential. Load its
 		// current connection settings without overwriting a logout reason.
+		if err := w.instanceRepository.UpdateDisconnected(instanceId, false); err != nil {
+			return err
+		}
 		return w.startInstance(instanceId, "", false, resumeJID)
 	}
 
@@ -621,7 +626,7 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 			cancel()
 			return err
 		}
-		if cd.Instance.Qrcode != "" {
+		if cd.resumeJID == "" && cd.Instance.Qrcode != "" {
 			writeCtx, cancelWrite := context.WithTimeout(ctx, qrStateWriteTimeout)
 			err := w.instanceRepository.UpdateQrcodeContext(writeCtx, cd.Instance.Id, "")
 			cancelWrite()
@@ -735,6 +740,12 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		recoveredProof = &qrauth.PairingAttempt{
 			Identity: qrauth.Identity{StoreID: *cd.Instance.QRAuthStoreID, Generation: *cd.Instance.QRAuthGeneration},
 			JID:      deviceStore.GetJID(), Fingerprint: *cd.Instance.QRCredentialFingerprint,
+		}
+	} else if run.resumeJID != "" {
+		deviceStore, err = w.readLegacyQRSessionDevice(clientCtx, container, cd.Instance)
+		if err != nil {
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("Could not verify the legacy companion assignment")
+			return
 		}
 	} else if cd.Instance.Jid != "" {
 		jid, _ := utils.ParseJID(cd.Instance.Jid)
@@ -2982,8 +2993,9 @@ func (w *whatsmeowService) ResumeQRSession(instanceID, webhook, jid string) erro
 }
 
 func canResumeQRSession(instance *instance_model.Instance, jid string) bool {
-	if jid == "" || instance.Jid != jid ||
-		instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil {
+	if jid == "" || instance.Jid != jid || instance.Webhook == "" ||
+		instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil ||
+		!slices.Contains(strings.Split(instance.Events, ","), event_types.MESSAGE) {
 		return false
 	}
 	switch instance.DisconnectReason {
@@ -3032,7 +3044,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		return ErrQRPairingPending
 	}
 
-	if instance.Qrcode != "" && !w.HasQRWorker(instanceId) {
+	if resumeJID == "" && instance.Qrcode != "" && !w.HasQRWorker(instanceId) {
 		writeCtx, cancelWrite := context.WithTimeout(context.Background(), qrStateWriteTimeout)
 		err := w.instanceRepository.UpdateQrcodeContext(writeCtx, instanceId, "")
 		cancelWrite()
@@ -3042,7 +3054,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		instance.Qrcode = ""
 	}
 
-	if instance.Proxy == "" && w.config.ProxyHost != "" && w.config.ProxyPort != "" && w.config.ProxyUsername != "" && w.config.ProxyPassword != "" {
+	if resumeJID == "" && instance.Proxy == "" && w.config.ProxyHost != "" && w.config.ProxyPort != "" && w.config.ProxyUsername != "" && w.config.ProxyPassword != "" {
 		proxyConfig := ProxyConfig{
 			Protocol: utils.NormalizeProxyProtocol(w.config.ProxyProtocol, w.config.ProxyPort),
 			Host:     w.config.ProxyHost,
@@ -3077,7 +3089,9 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		"Proxy":  instance.Proxy,
 	}}
 
-	w.userInfoCache.Set(instance.Token, v, cache.NoExpiration)
+	if resumeJID == "" {
+		w.userInfoCache.Set(instance.Token, v, cache.NoExpiration)
+	}
 
 	eventArray := strings.Split(instance.Events, ",")
 

@@ -39,6 +39,7 @@ type InstanceService interface {
 	ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error)
 	Reconnect(instance *instance_model.Instance) error
 	ResumeQRSession(instanceID, webhook, jid string) error
+	CheckQRSession(ctx context.Context, instanceID string) error
 	Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error)
 	Logout(instance *instance_model.Instance) (*instance_model.Instance, error)
 	ResetRejectedPairing(context.Context, string) error
@@ -343,6 +344,10 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	return instance, instance.Jid, eventString, nil
 }
 
+func (i instances) CheckQRSession(ctx context.Context, instanceID string) error {
+	return i.whatsmeowService.CheckQRSession(ctx, instanceID)
+}
+
 func (i instances) ResumeQRSession(instanceID, webhook, jid string) error {
 	return i.whatsmeowService.ResumeQRSession(instanceID, webhook, jid)
 }
@@ -373,10 +378,9 @@ func (i instances) Disconnect(instance *instance_model.Instance) (*instance_mode
 				return instance, err
 			}
 
-			instance.Events = ""
 			instance.Connected = false
 
-			err := i.instanceRepository.UpdateDisconnected(instance.Id, true)
+			err := i.instanceRepository.UpdateDisconnected(instance.Id, false)
 			if err != nil {
 				return instance, err
 			}

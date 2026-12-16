@@ -107,6 +107,24 @@ func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected 
 	return i.withQRPromotedDevice(ctx, expected, false, func(*gorm.DB, *instance_model.Instance) error { return read() })
 }
 
+// WithQRLegacyDevice verifies that the exact legacy companion is assigned
+// only to this instance while the caller reads its credential.
+func (i *instanceRepository) WithQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, read func() error) error {
+	return i.withQRDeviceAssignmentContext(ctx, expected.Id, expected.Jid, true, func(tx *gorm.DB) error {
+		var current instance_model.Instance
+		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+			Where("id = ? AND client_name = ? AND jid = ? AND webhook = ? AND pending_pairing_jid IS NULL",
+				expected.Id, expected.ClientName, expected.Jid, expected.Webhook).
+			Where(qrInstanceWithoutPromotedProof).Take(&current).Error; err != nil {
+			return err
+		}
+		if err := checkQRCompanionUnassigned(tx, expected.Id, expected.Jid); err != nil {
+			return err
+		}
+		return read()
+	})
+}
+
 var qrPairingRejections = [...]string{events.ConnectFailureMainDeviceGone.String(), events.ConnectFailureUnknownLogout.String()}
 
 func confirmedLegacyWriteLogout(instance *instance_model.Instance, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) bool {

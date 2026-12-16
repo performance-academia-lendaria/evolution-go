@@ -2,13 +2,28 @@ package whatsmeow_service
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
+	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"gorm.io/gorm"
 )
+
+func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	current, err := w.instanceRepository.GetInstanceByIDContext(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	_, err = w.qualifySavedQRSession(ctx, current, current.Jid)
+	return err
+}
 
 // qualifySavedQRSession runs after any previous worker has retired. At that
 // point its late logout writes are visible and the caller still holds lifecycle.
@@ -17,7 +32,8 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 	if err != nil {
 		return nil, err
 	}
-	if current.ClientName != w.config.ClientName || !canResumeQRSession(current, jid) {
+	if strings.TrimSpace(w.config.ClientName) == "" || current.ClientName != w.config.ClientName ||
+		!canResumeQRSession(current, jid) {
 		return nil, ErrQRSessionUnavailable
 	}
 	if current.Webhook != expected.Webhook {
@@ -39,17 +55,34 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 	if current.HasQRAuthProof() {
 		device, err = w.restoreReceiptDevice(ctx, container, current)
 	} else {
-		address, parseError := types.ParseJID(jid)
-		if parseError != nil || address.IsEmpty() || address.Device == 0 {
-			return nil, ErrQRSessionUnavailable
-		}
-		device, err = container.GetDevice(ctx, address)
+		device, err = w.readLegacyQRSessionDevice(ctx, container, current)
 	}
 	if err != nil {
+		if errors.Is(err, qrauth.ErrPairingProof) || errors.Is(err, qrauth.ErrHistoryRevoked) ||
+			errors.Is(err, instance_repository.ErrQRPairingCredentialUncertain) ||
+			errors.Is(err, instance_repository.ErrQRHistoryRevoked) ||
+			errors.Is(err, instance_repository.ErrQRCommandConflict) ||
+			errors.Is(err, instance_repository.ErrQRDeviceUnlinkPending) || errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrQRSessionUnavailable
+		}
 		return nil, err
 	}
 	if device == nil || device.GetJID().String() != jid {
 		return nil, ErrQRSessionUnavailable
 	}
 	return current, nil
+}
+
+func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, container *qrauth.DeviceStore, instance *instance_model.Instance) (*store.Device, error) {
+	address, err := types.ParseJID(instance.Jid)
+	if err != nil || address.IsEmpty() || address.Device == 0 {
+		return nil, ErrQRSessionUnavailable
+	}
+	var device *store.Device
+	err = w.instanceRepository.WithQRLegacyDevice(ctx, instance, func() error {
+		var readErr error
+		device, readErr = container.GetDevice(ctx, address)
+		return readErr
+	})
+	return device, err
 }
