@@ -1559,3 +1559,96 @@ func TestSavedLegacyConnectedRevalidatesWebhookAfterConfirmation(t *testing.T) {
 		t.Fatal("the current receiver did not get Connected")
 	}
 }
+
+type legacyDeliveryRaceRepository struct {
+	*onlineReuseRepository
+	deliver func(*instance_model.Instance, func(*instance_model.Instance) error) error
+}
+
+func (r *legacyDeliveryRaceRepository) WithQRLegacyAssignment(_ context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	return r.deliver(expected, read)
+}
+
+func TestSavedLegacyConnectedUsesNewerSocketEpochDuringDelivery(t *testing.T) {
+	w, runtime, instance, repo, _, delivered := newSavedLegacyConnectedFixture(t)
+	var confirmations, deliveries atomic.Int32
+	firstDelivery, release := make(chan struct{}), make(chan struct{})
+	w.instanceRepository = &legacyDeliveryRaceRepository{
+		onlineReuseRepository: &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+			confirmations.Add(1)
+			return verify(instance)
+		}},
+		deliver: func(_ *instance_model.Instance, read func(*instance_model.Instance) error) error {
+			if deliveries.Add(1) == 1 {
+				close(firstDelivery)
+				<-release
+			}
+			return read(instance)
+		},
+	}
+	sdk := runtime.WAClient
+	sdk.DangerousInternals().DispatchEvent(&events.Connected{})
+	select {
+	case <-firstDelivery:
+	case <-time.After(time.Second):
+		t.Fatal("the first notification did not reach the held delivery read")
+	}
+	// Whatsmeow can authenticate again on the same client after a 515.
+	sdk.DangerousInternals().DispatchEvent(&events.Connected{})
+	close(release)
+	select {
+	case queue := <-delivered:
+		if queue != instance.Id+".connected" || confirmations.Load() != 2 {
+			t.Fatalf("unexpected newer notification %q after %d confirmations", queue, confirmations.Load())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the older notification suppressed a newer socket epoch")
+	}
+	select {
+	case queue := <-delivered:
+		t.Fatalf("an obsolete epoch also published %q", queue)
+	case <-time.After(40 * time.Millisecond):
+	}
+}
+
+func TestSavedLegacyConnectedRechecksRouteAfterRemovalFence(t *testing.T) {
+	w, runtime, instance, repo, _, delivered := newSavedLegacyConnectedFixture(t)
+	runtime.run.writes = &instanceWrites{}
+	current := *instance
+	fence := &qrRemovalFence{done: make(chan struct{})}
+	entered := make(chan struct{})
+	var reads atomic.Int32
+	w.instanceRepository = &legacyDeliveryRaceRepository{
+		onlineReuseRepository: &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+			return verify(instance)
+		}},
+		deliver: func(_ *instance_model.Instance, read func(*instance_model.Instance) error) error {
+			err := read(&current)
+			if reads.Add(1) == 1 {
+				runtime.run.writes.fence.Store(fence)
+				close(entered)
+			}
+			return err
+		},
+	}
+	target := make(chan string, 1)
+	producer := w.webhookProducer.(resumeDisconnectProducer)
+	producer.target = target
+	w.webhookProducer = producer
+	runtime.WAClient.DangerousInternals().DispatchEvent(&events.Connected{})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("fixture did not hold delivery at the removal fence")
+	}
+	current.Webhook = "https://receiver.example.test/after-rejected-removal"
+	close(fence.done)
+	select {
+	case <-delivered:
+		if destination := <-target; destination != current.Webhook || reads.Load() != 2 {
+			t.Fatalf("delivered to %q after %d route reads", destination, reads.Load())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the valid current receiver did not get Connected")
+	}
+}

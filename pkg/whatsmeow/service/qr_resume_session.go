@@ -411,7 +411,7 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 	}
 	if current.run == old && current.WAClient == socket && socket.IsLoggedIn() &&
 		old.receiptSession == nil && !cd.Instance.HasQRAuthProof() && !cd.Instance.Connected {
-		if _, err := w.confirmSavedLegacySession(ctx, current, cd.Instance, binding, false); err != nil {
+		if _, err := w.confirmSavedLegacySession(ctx, current, cd.Instance, binding, nil); err != nil {
 			return false, err
 		}
 	}
@@ -432,6 +432,24 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 	return err == nil, err
 }
 
+type savedLegacyConnectedAttempt struct {
+	epoch uint64
+}
+
+func (run *clientRun) claimSavedLegacyConnected(epoch uint64) *savedLegacyConnectedAttempt {
+	next := &savedLegacyConnectedAttempt{epoch: epoch}
+	for run.socketEpoch.Load() == epoch {
+		previous := run.savedConnected.Load()
+		if previous != nil && previous.epoch >= epoch {
+			return nil
+		}
+		if run.savedConnected.CompareAndSwap(previous, next) {
+			return next
+		}
+	}
+	return nil
+}
+
 type savedLegacyConnection struct {
 	binding *savedSessionBinding
 	current func() bool
@@ -444,17 +462,18 @@ func (binding *savedSessionBinding) sameSocket(other *savedSessionBinding) bool 
 
 // The receipt-backed worker owns its own connected-state writer. The legacy
 // writer verifies the runtime again while the exact assignment is locked.
-func (w *whatsmeowService) confirmSavedLegacySession(ctx context.Context, client *MyClient, assignment *instance_model.Instance, binding *savedSessionBinding, currentDelivery bool) (*savedLegacyConnection, error) {
+func (w *whatsmeowService) confirmSavedLegacySession(ctx context.Context, client *MyClient, assignment *instance_model.Instance, binding *savedSessionBinding, eventEpoch *uint64) (*savedLegacyConnection, error) {
 	ctx, cancel := context.WithTimeout(ctx, qrStateWriteTimeout)
 	defer cancel()
 	id := assignment.Id
 	var verified *savedLegacyConnection
+	sameEpoch := func() bool { return eventEpoch == nil || client.run.socketEpoch.Load() == *eventEpoch }
 	err := w.instanceRepository.ConfirmQRLegacySession(ctx, assignment, func(current *instance_model.Instance) error {
-		if !canResumeQRSession(current, binding.jid) {
+		if !sameEpoch() || !canResumeQRSession(current, binding.jid) {
 			return ErrQRSessionUnavailable
 		}
 		routing := savedQRRouting(current)
-		if currentDelivery {
+		if eventEpoch != nil {
 			// A settings change can replace delivery for the same companion
 			// while it authenticates. It cannot change the live socket's proxy.
 			if routing.proxy != binding.routing.proxy {
@@ -469,24 +488,24 @@ func (w *whatsmeowService) confirmSavedLegacySession(ctx context.Context, client
 			return ErrQRPairingPending
 		}
 		fingerprint, stillCurrent, observed := w.snapshotAuthenticatedSession(ctx, id, binding.jid)
-		if !observed || fingerprint == "" || !stillCurrent() {
+		if !observed || fingerprint == "" || !stillCurrent() || !sameEpoch() {
 			return ErrQRPairingPending
 		}
 		if fingerprint != binding.fingerprint {
 			return ErrQRSessionUnavailable
 		}
-		verified = &savedLegacyConnection{binding: binding, current: stillCurrent}
+		verified = &savedLegacyConnection{binding: binding, current: func() bool { return sameEpoch() && stillCurrent() }}
 		return nil
 	})
 	return verified, err
 }
 
-func (mycli *MyClient) confirmSavedLegacyConnected(binding *savedSessionBinding) (*savedLegacyConnection, error) {
+func (mycli *MyClient) confirmSavedLegacyConnected(binding *savedSessionBinding, epoch uint64) (*savedLegacyConnection, error) {
 	w := mycli.service.(*whatsmeowService)
 	assignment := &instance_model.Instance{
 		Id: mycli.userID, ClientName: w.config.ClientName, Jid: binding.jid,
 	}
-	return w.confirmSavedLegacySession(mycli.run.ctx, mycli, assignment, binding, true)
+	return w.confirmSavedLegacySession(mycli.run.ctx, mycli, assignment, binding, &epoch)
 }
 
 // Notification runs outside the SDK handler. An inconclusive probe leaves it
@@ -514,6 +533,13 @@ func (mycli *MyClient) savedLegacyConnectedDelivery(verified *savedLegacyConnect
 	assignment := &instance_model.Instance{Id: mycli.userID, ClientName: w.config.ClientName, Jid: verified.binding.jid}
 	currentSocket := func() bool { return verified.current() && verified.binding.sameSocket(run.resumeBinding.Load()) }
 	for currentSocket() {
+		var fence *qrRemovalFence
+		if run.writes != nil {
+			fence = run.writes.fence.Load()
+		}
+		if !mycli.waitForQRRemoval() {
+			return nil
+		}
 		var delivery *instance_model.Instance
 		ctx, cancel := context.WithTimeout(run.ctx, qrStateWriteTimeout)
 		err := w.instanceRepository.WithQRLegacyAssignment(ctx, assignment, func(current *instance_model.Instance) error {
@@ -532,6 +558,9 @@ func (mycli *MyClient) savedLegacyConnectedDelivery(verified *savedLegacyConnect
 		})
 		cancel()
 		if err == nil {
+			if run.writes != nil && run.writes.fence.Load() != fence {
+				continue
+			}
 			if currentSocket() {
 				return delivery
 			}
@@ -555,9 +584,9 @@ func retryableSavedLegacyConfirmation(err error) bool {
 		!errors.Is(err, instance_repository.ErrQRDeviceUnlinkPending) && !errors.Is(err, context.Canceled)
 }
 
-func (mycli *MyClient) retrySavedLegacyConnected(binding *savedSessionBinding, evt *events.Connected) {
+func (mycli *MyClient) retrySavedLegacyConnected(binding *savedSessionBinding, evt *events.Connected, attempt *savedLegacyConnectedAttempt) {
 	run := mycli.run
-	defer run.connectedRetry.Store(false)
+	defer run.savedConnected.CompareAndSwap(attempt, nil)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -566,7 +595,7 @@ func (mycli *MyClient) retrySavedLegacyConnected(binding *savedSessionBinding, e
 			return
 		case <-ticker.C:
 			current := run.resumeBinding.Load()
-			if !binding.sameSocket(current) || run.remoteLogout.Load() || !mycli.WAClient.IsLoggedIn() {
+			if run.socketEpoch.Load() != attempt.epoch || !binding.sameSocket(current) || run.remoteLogout.Load() || !mycli.WAClient.IsLoggedIn() {
 				return
 			}
 			connected, observed := run.probeSocket(run.ctx, mycli.WAClient)
@@ -576,9 +605,9 @@ func (mycli *MyClient) retrySavedLegacyConnected(binding *savedSessionBinding, e
 			if !connected {
 				return
 			}
-			verified, err := mycli.confirmSavedLegacyConnected(binding)
+			verified, err := mycli.confirmSavedLegacyConnected(binding, attempt.epoch)
 			if err == nil {
-				mycli.handleEventWithLegacyConfirmation(evt, "", nil, verified)
+				mycli.handleEventWithLegacyConfirmation(evt, "", nil, verified, attempt.epoch)
 				return
 			}
 			if !retryableSavedLegacyConfirmation(err) {
@@ -633,11 +662,11 @@ func (mycli *MyClient) registerSocketHandlers() {
 }
 
 func (mycli *MyClient) dispatchSocketEvent(event any) bool {
-	mycli.run.observeSocketEvent(event)
+	epoch := mycli.run.observeSocketEvent(event)
 	if mycli.run.receiptSession != nil {
 		return mycli.handleReceiptEvent(event)
 	}
-	mycli.myEventHandler(event)
+	mycli.handleEventWithLegacyConfirmation(event, "", nil, nil, epoch)
 	return true
 }
 

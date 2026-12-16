@@ -191,6 +191,7 @@ type clientRun struct {
 	pendingPairing         atomic.Pointer[pendingQRPairing]
 	pairingRetry           atomic.Bool
 	connectedRetry         atomic.Bool
+	savedConnected         atomic.Pointer[savedLegacyConnectedAttempt]
 	pairingGate            sync.Mutex
 	resumeRetirement       *savedSessionRetirement // protected by pairingGate
 	resumeRetirementErr    error                   // read only after stopped closes
@@ -610,10 +611,12 @@ func (w *whatsmeowService) snapshotAuthenticatedSession(ctx context.Context, id,
 	return fingerprint, current, true
 }
 
-func (run *clientRun) observeSocketEvent(event any) {
+func (run *clientRun) observeSocketEvent(event any) uint64 {
 	switch event.(type) {
 	case *events.Connected, *events.Disconnected, *events.LoggedOut, *events.StreamReplaced, *events.ConnectFailure:
-		run.socketEpoch.Add(1)
+		return run.socketEpoch.Add(1)
+	default:
+		return run.socketEpoch.Load()
 	}
 }
 
@@ -1602,10 +1605,14 @@ func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 }
 
 func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID string, logoutDispatched *bool) {
-	mycli.handleEventWithLegacyConfirmation(rawEvt, confirmedJID, logoutDispatched, nil)
+	var epoch uint64
+	if mycli.run != nil {
+		epoch = mycli.run.socketEpoch.Load()
+	}
+	mycli.handleEventWithLegacyConfirmation(rawEvt, confirmedJID, logoutDispatched, nil, epoch)
 }
 
-func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJID string, logoutDispatched *bool, confirmedSaved *savedLegacyConnection) {
+func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJID string, logoutDispatched *bool, confirmedSaved *savedLegacyConnection, epoch uint64) {
 	if !mycli.waitForQRRemoval() {
 		return
 	}
@@ -1655,26 +1662,29 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 				}
 				legacyConnection = confirmedSaved
 			} else if binding != nil && (authenticated || len(mycli.WAClient.Store.PushName) > 0) {
+				run := mycli.run
+				var attempt *savedLegacyConnectedAttempt
 				if authenticated {
-					if !mycli.run.connectedRetry.CompareAndSwap(false, true) {
+					attempt = run.claimSavedLegacyConnected(epoch)
+					if attempt == nil {
 						return
 					}
-				} else if mycli.run.connectedRetry.Load() {
+				} else if pending := run.savedConnected.Load(); pending != nil && pending.epoch == epoch {
 					return
 				}
-				verified, err := mycli.confirmSavedLegacyConnected(binding)
+				verified, err := mycli.confirmSavedLegacyConnected(binding, epoch)
 				switch {
 				case err == nil:
 					go func() {
-						if authenticated {
-							defer mycli.run.connectedRetry.Store(false)
+						if attempt != nil {
+							defer run.savedConnected.CompareAndSwap(attempt, nil)
 						}
-						mycli.handleEventWithLegacyConfirmation(rawEvt, "", nil, verified)
+						mycli.handleEventWithLegacyConfirmation(rawEvt, "", nil, verified, epoch)
 					}()
-				case authenticated && retryableSavedLegacyConfirmation(err):
-					go mycli.retrySavedLegacyConnected(binding, rawEvt.(*events.Connected))
-				case authenticated:
-					mycli.run.connectedRetry.Store(false)
+				case attempt != nil && retryableSavedLegacyConfirmation(err):
+					go mycli.retrySavedLegacyConnected(binding, rawEvt.(*events.Connected), attempt)
+				case attempt != nil:
+					run.savedConnected.CompareAndSwap(attempt, nil)
 				}
 				return
 			}
@@ -2924,10 +2934,15 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 			if delivery == nil {
 				return
 			}
-			go mycli.callQRGuardedWebhookWithSettings(queueName, values, delivery)
-		} else {
-			go mycli.callQRGuardedWebhook(queueName, values)
+			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
+				go mycli.service.SendToGlobalQueues(eventType, values, mycli.userID)
+			}
+			// This handler is already asynchronous. The delivery proof was
+			// admitted after the final removal wait, with no network under its lock.
+			mycli.service.CallWebhook(delivery, queueName, values)
+			return
 		}
+		go mycli.callQRGuardedWebhook(queueName, values)
 
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending to global queues - Event: %s, AMQP: %v, NATS: %v", mycli.userID, eventType, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)
