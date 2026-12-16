@@ -4,9 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/http"
-	"net/url"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,12 +22,12 @@ import (
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"gorm.io/gorm"
 )
 
 type resumeTestRepository struct {
 	reconnectTestRepository
-	legacyRead func(*instance_model.Instance, func(*instance_model.Instance) error) error
+	legacyRead       func(*instance_model.Instance, func(*instance_model.Instance) error) error
+	markDisconnected func()
 }
 
 func (r *resumeTestRepository) WithQRLegacyDevice(_ context.Context, current *instance_model.Instance, read func(*instance_model.Instance) error) error {
@@ -38,7 +37,10 @@ func (r *resumeTestRepository) WithQRLegacyDevice(_ context.Context, current *in
 	return read(current)
 }
 
-func (*resumeTestRepository) UpdateDisconnectedContext(context.Context, string, bool) error {
+func (r *resumeTestRepository) UpdateDisconnectedContext(context.Context, string, bool) error {
+	if r.markDisconnected != nil {
+		r.markDisconnected()
+	}
 	return nil
 }
 
@@ -345,45 +347,18 @@ func TestResumeQRSessionRetryPreservesPendingDeliveryBinding(t *testing.T) {
 	}
 }
 
-func TestUndecryptableMessageDoesNotRedialAuthenticatedClient(t *testing.T) {
-	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
-	w.killChannel = new(runtime_registry.Map[chan bool])
-	old := run.socket.Load()
-	redialed := make(chan struct{}, 1)
-	old.SetProxy(func(*http.Request) (*url.URL, error) {
-		redialed <- struct{}{}
-		return nil, errors.New("test socket must not dial")
-	})
-	retired := make(chan struct{}, 1)
-	repo.get = func(string) (*instance_model.Instance, error) {
-		select {
-		case retired <- struct{}{}:
-		default:
-		}
-		return nil, gorm.ErrRecordNotFound
-	}
-	run.resumeBinding.Store(&savedSessionBinding{jid: instance.Jid, fingerprint: qrauth.Fingerprint(old.Store)})
-	close(run.stopped) // The fixture owns no background worker.
-	mycli := &MyClient{service: w, run: run, userID: instance.Id, WAClient: old, loggerWrapper: w.loggerWrapper}
+func TestUndecryptableMessageLeavesRetryHandlingToWhatsmeow(t *testing.T) {
+	cfg := &config.Config{LogDirectory: t.TempDir()}
+	capture := &reconnectEventCapture{reconnect: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mycli := &MyClient{service: capture, run: &clientRun{ctx: ctx}, userID: "resume",
+		loggerWrapper: logger_wrapper.NewLoggerManager(cfg), config: cfg}
 	mycli.handleEvent(&events.UndecryptableMessage{Info: types.MessageInfo{ID: "66000001"}}, "")
-
 	select {
-	case <-redialed:
-		t.Fatal("the old client may retain login state from a previous socket")
-	case <-retired:
-		if run.ctx.Err() == nil {
-			t.Fatal("the old worker kept its readiness after reconnect started")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("the reconnect did not retire the old worker")
-	}
-	deadline := time.After(time.Second)
-	for run.decryptRetryPending.Load() {
-		select {
-		case <-deadline:
-			t.Fatal("the event's reconnect did not finish")
-		case <-time.After(time.Millisecond):
-		}
+	case <-capture.reconnect:
+		t.Fatal("a message retry must preserve the client's socket and outgoing retry cache")
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 
@@ -425,25 +400,27 @@ func TestCheckQRSessionRejectsRevocationInLockedLegacyAssignment(t *testing.T) {
 
 type reconnectEventCapture struct {
 	WhatsmeowService
-	released chan struct{}
-	webhook  chan string
+	reconnect chan struct{}
+	webhook   chan string
 }
 
-func (c reconnectEventCapture) ReconnectClient(string) error {
-	<-c.released
+func (c *reconnectEventCapture) ReconnectClient(string) error {
+	select {
+	case c.reconnect <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
-func (c reconnectEventCapture) CallWebhook(_ *instance_model.Instance, queue string, _ []byte) {
+func (c *reconnectEventCapture) CallWebhook(_ *instance_model.Instance, queue string, _ []byte) {
 	c.webhook <- queue
 }
 
 func (*resumeTestRepository) UpdateConnected(string, bool, string) error { return nil }
 
-func TestDisconnectedStillNotifiesWhileUndecryptableReconnectWaits(t *testing.T) {
+func TestDisconnectedStillNotifiesAfterUndecryptableMessage(t *testing.T) {
 	w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
-	capture := reconnectEventCapture{released: make(chan struct{}), webhook: make(chan string, 1)}
-	defer close(capture.released)
+	capture := &reconnectEventCapture{webhook: make(chan string, 1)}
 	mycli := &MyClient{service: capture, run: run, userID: instance.Id, Instance: instance,
 		WAClient: run.socket.Load(), loggerWrapper: w.loggerWrapper, userInfoCache: w.userInfoCache,
 		instanceRepository: repo, config: w.config}
@@ -455,7 +432,7 @@ func TestDisconnectedStillNotifiesWhileUndecryptableReconnectWaits(t *testing.T)
 			t.Fatalf("unexpected delivery %q", queue)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("the real disconnection should be published even while a reconnect waits")
+		t.Fatal("an actual disconnection must retain its webhook")
 	}
 }
 
@@ -593,6 +570,57 @@ func TestSavedSessionRejectsInvalidRequiredProxyAddress(t *testing.T) {
 	instance.Proxy = `{"required":true,"host":"proxy.example.test","port":"invalid"}`
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("invalid required proxy should be refused at admission: %v", err)
+	}
+}
+
+func TestProxyReplacementMarksStoppedWorkerOffline(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
+	previous := "previous-proxy"
+	run.socketProxyFingerprint.Store(&previous)
+	var connected, retired atomic.Bool
+	connected.Store(true)
+	repo.markDisconnected = func() { connected.Store(false) }
+	repo.get = func(string) (*instance_model.Instance, error) {
+		snapshot := *instance
+		snapshot.Connected = connected.Load()
+		if retired.Load() {
+			snapshot.DisconnectReason = events.ConnectFailureMainDeviceGone.String()
+		}
+		return &snapshot, nil
+	}
+	go func() {
+		<-run.ctx.Done()
+		// A Connected handler that had already written while retiring.
+		connected.Store(true)
+		retired.Store(true)
+		close(run.stopped)
+	}()
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("replacement must refuse the late logout: %v", err)
+	}
+	if connected.Load() {
+		t.Fatal("the drained worker left the instance marked connected")
+	}
+}
+
+type timedOutLegacyCredentialRead struct {
+	*resumeTestRepository
+}
+
+func (*timedOutLegacyCredentialRead) WithQRLegacyDevice(ctx context.Context, _ *instance_model.Instance, _ func(*instance_model.Instance) error) error {
+	<-ctx.Done()
+	return errors.New("driver canceled query")
+}
+
+func TestLegacyCredentialReadReturnsItsDeadline(t *testing.T) {
+	w, _, instance, repo := savedSessionWorker(t, "MESSAGE")
+	w.instanceRepository = &timedOutLegacyCredentialRead{repo}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	_, err := w.readLegacyQRSessionDevice(ctx, w.deviceStore.store, instance, false)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("return the credential deadline when the driver cancels: %v", err)
 	}
 }
 

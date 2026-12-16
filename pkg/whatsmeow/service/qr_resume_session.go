@@ -180,6 +180,9 @@ func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, contai
 		}
 		return readErr
 	})
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return device, err
 }
 
