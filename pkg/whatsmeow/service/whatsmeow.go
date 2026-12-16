@@ -169,8 +169,9 @@ type savedSessionBinding struct {
 }
 
 type savedSessionRetirement struct {
-	owner string
-	jid   string
+	owner              string
+	jid                string
+	disconnectNotified bool // protected by the run's pairingGate
 }
 
 // clientRun is published before asynchronous store/connection initialization.
@@ -783,6 +784,10 @@ func (w *whatsmeowService) finishClientRun(id string, run *clientRun) {
 		if run.resumeRetirementErr != nil {
 			w.loggerWrapper.GetLogger(id).LogWarn("Could not mark the retired saved session offline")
 		}
+		// Drain the socket's final disconnect callback before handing off the slot.
+		if socket := run.socket.Load(); socket != nil {
+			socket.RemoveEventHandlers()
+		}
 	}
 	w.starts.CompareAndDelete(id, run)
 	close(run.stopped)
@@ -941,7 +946,11 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			w.killChannel.DeleteIf(cd.Instance.Id, killChan)
 			run.dataMu.Unlock()
 			client.Disconnect()
-			client.RemoveEventHandlers()
+			if mycli != nil {
+				mycli.removeSocketHandlers()
+			} else {
+				client.RemoveEventHandlers()
+			}
 		}
 		if mycli != nil {
 			w.myClientPointer.DeleteIf(cd.Instance.Id, mycli)
@@ -1104,7 +1113,6 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			killSignal:         killChan,
 			Instance:           cd.Instance,
 			WAClient:           client,
-			eventHandlerID:     1,
 			userID:             cd.Instance.Id,
 			token:              cd.Instance.Token,
 			subscriptions:      cd.Subscriptions,
@@ -1131,17 +1139,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			passkeyCeremony:    w.passkeyCeremony,
 		}
 
+		mycli.registerSocketHandlers()
 		if run.receiptSession != nil {
-			mycli.eventHandlerID = client.AddEventHandlerWithSuccessStatus(func(event any) bool {
-				run.observeSocketEvent(event)
-				return mycli.handleReceiptEvent(event)
-			})
 			go mycli.runReceiptHistory()
-		} else {
-			mycli.eventHandlerID = client.AddEventHandler(func(event any) {
-				run.observeSocketEvent(event)
-				mycli.myEventHandler(event)
-			})
 		}
 
 		// Armazena o MyClient no map para permitir atualizações posteriores
@@ -1154,7 +1154,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		if run.resumeJID == "" {
 			return publish(nil)
 		}
-		return w.publishSavedQRSession(clientCtx, cd.Instance, publish)
+		return w.publishSavedQRSession(clientCtx, cd.Instance, container, publish)
 	}()
 	if !published {
 		return
@@ -2733,21 +2733,16 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 	case *events.Disconnected:
-		if mycli.ctx != nil && mycli.ctx.Err() != nil {
-			// Retiring this generation canceled its socket deliberately. A late
-			// callback must not mark the replacement disconnected or restart it.
+		notify, reconnect := mycli.claimSocketDisconnect()
+		if !notify {
 			return
-		}
-		if mycli.run != nil {
-			mycli.run.pairingGate.Lock()
-			if mycli.run.ctx.Err() != nil || !mycli.run.autoReconnectPending.CompareAndSwap(false, true) {
-				mycli.run.pairingGate.Unlock()
-				return
-			}
-			mycli.run.pairingGate.Unlock()
 		}
 		doWebhook = true
 		postMap["event"] = "Disconnected"
+		if !reconnect {
+			// Resume owns the restart and its assignment-scoped offline write.
+			break
+		}
 
 		// Limpar cache de userInfo para esta instância (mas não para reconexão automática)
 		mycli.userInfoCache.Delete(mycli.Instance.Token)

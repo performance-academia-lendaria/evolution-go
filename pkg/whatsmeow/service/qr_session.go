@@ -122,7 +122,14 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 		}
 		return true
 	}
-	if run.ctx.Err() != nil || run.receiptSession.historyRevoked.Load() {
+	if run.receiptSession.historyRevoked.Load() {
+		return false
+	}
+	if _, disconnected := event.(*events.Disconnected); disconnected {
+		mycli.handleEvent(event, "")
+		return true
+	}
+	if run.ctx.Err() != nil {
 		return false
 	}
 	switch evt := event.(type) {
@@ -138,7 +145,7 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 		}
 		return true
 	case *events.QR, *events.PairError, *events.PairPasskeyRequest, *events.PairPasskeyConfirmation,
-		*events.PairPasskeyError, *events.Disconnected, *events.ConnectFailure, *events.LoggedOut,
+		*events.PairPasskeyError, *events.ConnectFailure, *events.LoggedOut,
 		*events.TemporaryBan, *events.StreamReplaced:
 		mycli.handleEvent(event, "")
 		return true

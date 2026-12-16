@@ -110,9 +110,25 @@ func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected 
 // WithQRLegacyDevice verifies that the exact legacy companion is assigned
 // only to this instance while the caller reads its credential.
 func (i *instanceRepository) WithQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	return i.withQRLegacyDevice(ctx, expected, "SHARE", func(_ *gorm.DB, current *instance_model.Instance) error {
+		return read(current)
+	})
+}
+
+func (i *instanceRepository) ConfirmQRLegacySession(ctx context.Context, expected *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+	return i.withQRLegacyDevice(ctx, expected, "UPDATE", func(tx *gorm.DB, current *instance_model.Instance) error {
+		if err := verify(current); err != nil || current.Connected {
+			return err
+		}
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).Where("id = ?", current.Id).
+			Updates(map[string]any{"connected": true, "disconnect_reason": ""}))
+	})
+}
+
+func (i *instanceRepository) withQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, rowLock string, use func(*gorm.DB, *instance_model.Instance) error) error {
 	return i.withQRDeviceAssignmentContext(ctx, expected.Id, expected.Jid, true, func(tx *gorm.DB) error {
 		var current instance_model.Instance
-		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+		if err := tx.Clauses(clause.Locking{Strength: rowLock}).
 			Where("id = ? AND client_name = ? AND jid = ? AND webhook = ? AND pending_pairing_jid IS NULL",
 				expected.Id, expected.ClientName, expected.Jid, expected.Webhook).
 			Where(qrInstanceWithoutPromotedProof).Take(&current).Error; err != nil {
@@ -121,7 +137,7 @@ func (i *instanceRepository) WithQRLegacyDevice(ctx context.Context, expected *i
 		if err := checkQRCompanionUnassigned(tx, expected.Id, expected.Jid); err != nil {
 			return err
 		}
-		return read(&current)
+		return use(tx, &current)
 	})
 }
 

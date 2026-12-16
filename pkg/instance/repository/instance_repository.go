@@ -77,6 +77,7 @@ type InstanceRepository interface {
 	WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
 	WithQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
 	ConfirmQRRestoredSession(ctx context.Context, expected *instance_model.Instance, verify func() error) error
+	ConfirmQRLegacySession(ctx context.Context, expected *instance_model.Instance, verify func(*instance_model.Instance) error) error
 	ListQRPairingRollbacks(ctx context.Context, owner string) ([]instance_model.Instance, error)
 	RememberQRPairingRollback(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint) error
 	ReleaseUnwrittenQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error

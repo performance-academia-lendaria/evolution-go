@@ -177,3 +177,53 @@ func TestSavedQRRetirementOnlyMarksItsOwnCompanionOffline(t *testing.T) {
 		t.Fatalf("retirement must change only the connected state: %v", err)
 	}
 }
+
+func TestSavedQRLegacyConfirmationRequiresCurrentAssignment(t *testing.T) {
+	id := uuid.NewString()
+	db := openQRPostgresTestDB(t, "qr_"+strings.ReplaceAll(id, "-", ""))
+	repository := NewInstanceRepository(db)
+	instance := instance_model.Instance{
+		Id: id, Name: id, Token: id, ClientName: "fixture-host",
+		Jid: "15550001838:2@s.whatsapp.net", Webhook: "https://receiver.example.test/inbound",
+		Events: "MESSAGE", DisconnectReason: "Reconnecting",
+	}
+	if _, err := repository.Create(instance); err != nil {
+		t.Fatal(err)
+	}
+	stale := instance
+	stale.ClientName = "other-host"
+	err := repository.ConfirmQRLegacySession(t.Context(), &stale, func(*instance_model.Instance) error {
+		t.Fatal("the previous host passed verification")
+		return nil
+	})
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("stale assignment returned %v", err)
+	}
+
+	socketClosed := errors.New("socket closed")
+	err = repository.ConfirmQRLegacySession(t.Context(), &instance, func(*instance_model.Instance) error {
+		return socketClosed
+	})
+	if !errors.Is(err, socketClosed) {
+		t.Fatalf("failed socket proof returned %v", err)
+	}
+	current, err := repository.GetInstanceByID(id)
+	if err != nil || current.Connected || current.DisconnectReason != instance.DisconnectReason {
+		t.Fatalf("rejected confirmation changed online state: %v", err)
+	}
+
+	err = repository.ConfirmQRLegacySession(t.Context(), &instance, func(locked *instance_model.Instance) error {
+		if locked.Id != id || locked.Jid != instance.Jid || locked.Webhook != instance.Webhook || locked.Connected {
+			t.Fatal("unexpected assignment under the lock")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err = repository.GetInstanceByID(id)
+	if err != nil || !current.Connected || current.DisconnectReason != "" || current.Jid != instance.Jid ||
+		current.Webhook != instance.Webhook || current.Events != instance.Events || current.HasQRAuthProof() {
+		t.Fatalf("confirmation failed or changed the scoped assignment: %v", err)
+	}
+}

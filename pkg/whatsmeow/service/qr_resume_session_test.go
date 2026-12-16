@@ -4,11 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
+	"github.com/coder/websocket"
 	"github.com/evolution-foundation/evolution-go/pkg/config"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
@@ -19,9 +25,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/socket"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
 type resumeTestRepository struct {
@@ -69,7 +78,7 @@ func TestSavedSessionPublicationRequalifiesPromotedCredential(t *testing.T) {
 	instance.QRCredentialFingerprint = &fingerprint
 	w.instanceRepository = &revokedBeforeResumePublication{repo}
 
-	published := w.publishSavedQRSession(t.Context(), instance, func(*instance_model.Instance) bool {
+	published := w.publishSavedQRSession(t.Context(), instance, nil, func(*instance_model.Instance) bool {
 		t.Error("a revoked credential reached socket publication")
 		return true
 	})
@@ -91,7 +100,7 @@ func (*rotatedBeforeResumePublication) WithQRLegacyDevice(_ context.Context, exp
 func TestSavedSessionPublicationUsesLockedLegacyRouting(t *testing.T) {
 	w, _, instance, repo := savedSessionWorker(t, "MESSAGE")
 	w.instanceRepository = &rotatedBeforeResumePublication{repo}
-	if w.publishSavedQRSession(t.Context(), instance, func(current *instance_model.Instance) bool {
+	if w.publishSavedQRSession(t.Context(), instance, nil, func(current *instance_model.Instance) bool {
 		return sameSavedQRRouting(current, instance)
 	}) {
 		t.Fatal("the proxy rotated before the repository locked the assignment")
@@ -705,5 +714,271 @@ func TestResumeDoesNotReuseSocketOnAnotherRequiredProxy(t *testing.T) {
 	}
 	if run.ctx.Err() == nil {
 		t.Fatal("resume must retire the old socket before dialing the qualified proxy")
+	}
+}
+
+type deferredLogoutBeforeResumePublication struct {
+	*resumeTestRepository
+	reads         int
+	beforePublish func(context.Context) error
+	afterPublish  func()
+}
+
+func (r *deferredLogoutBeforeResumePublication) WithQRPromotedDevice(ctx context.Context, instance *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	r.reads++
+	if r.reads != 2 {
+		return read(instance)
+	}
+	if r.beforePublish != nil {
+		if err := r.beforePublish(ctx); err != nil {
+			return err
+		}
+	}
+	err := read(instance)
+	r.afterPublish()
+	return err
+}
+
+func TestSavedSessionPublicationRefusesDeferredAuthStoreLogout(t *testing.T) {
+	for _, revoked := range []bool{false, true} {
+		name := "intact proof"
+		if revoked {
+			name = "auth-store-only logout"
+		}
+		t.Run(name, func(t *testing.T) {
+			w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+			w.starts.Delete(instance.Id)
+			id := uuid.New()
+			instance.Id = id.String()
+			w.starts.Store(instance.Id, run)
+			w.killChannel = new(runtime_registry.Map[chan bool])
+			raw, devices, _ := openReceiptFixtureStore(t, "sqlite", t.TempDir(), "", true)
+			if err := qrauth.Migrate(t.Context(), raw, "sqlite"); err != nil {
+				t.Fatal(err)
+			}
+			identity, err := devices.PrepareLegacyPairingIdentity(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			jid, _ := types.ParseJID(instance.Jid)
+			device := devices.NewDevice()
+			device.ID = &jid
+			saveHistoryTestDevice(t, device)
+			fingerprint := qrauth.Fingerprint(device)
+			instance.QRAuthStoreID, instance.QRAuthGeneration, instance.QRCredentialFingerprint = &identity.StoreID, &identity.Generation, &fingerprint
+			w.deviceStore.receipt = devices
+			run.writes = &instanceWrites{}
+			run.data = &ClientData{Instance: instance, resumeJID: instance.Jid, resumeWithMessages: true,
+				resumeCredentialFingerprint: fingerprint}
+			run.resumeBinding.Store(run.data.savedQRBinding())
+
+			var published bool
+			lateLogout := &deferredLogoutBeforeResumePublication{resumeTestRepository: repo, afterPublish: func() {
+				published = w.myClientPointer.Get(instance.Id) != nil
+				run.cancel() // Keep both branches local, before a socket can dial.
+			}}
+			if revoked {
+				proof := qrauth.PairingAttempt{Identity: identity, JID: jid, Fingerprint: fingerprint}
+				lateLogout.beforePublish = func(ctx context.Context) error {
+					_, err := devices.HistoryQueue(id, proof).RecordRevocation(ctx, instance.ClientName, new(false))
+					return err
+				}
+			}
+			w.instanceRepository = lateLogout
+			w.runClient(run.data, run)
+			if lateLogout.reads != 2 || published == revoked {
+				t.Fatalf("intact instance assignment with revoked=%t: reads=%d, socket published=%t", revoked, lateLogout.reads, published)
+			}
+		})
+	}
+}
+
+func authenticateResumeFixture(t *testing.T, client *whatsmeow.Client) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err == nil {
+			defer conn.CloseNow()
+			_, _, _ = conn.Read(r.Context())
+		}
+	}))
+	t.Cleanup(server.Close)
+	frame := socket.NewFrameSocket(waLog.Noop, server.Client())
+	frame.URL = "ws" + strings.TrimPrefix(server.URL, "http")
+	frame.HTTPHeaders.Del("Origin")
+	if err := frame.Connect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { frame.Close(0) })
+	noise := socket.NewNoiseHandshake()
+	noise.Start(socket.NoiseStartPattern, frame.Header)
+	sock, err := noise.Finish(frame, func(context.Context, []byte) {}, func(context.Context, *socket.NoiseSocket, bool) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Disconnect)
+	// Attach the loopback transport without emulating WhatsApp's certificate
+	// chain. The SDK still records authentication and reports socket liveness.
+	slot := reflect.ValueOf(client).Elem().FieldByName("socket")
+	*(**socket.NoiseSocket)(unsafe.Pointer(slot.UnsafeAddr())) = sock
+	login, cancel := context.WithCancel(t.Context())
+	cancel()
+	client.DangerousInternals().HandleConnectSuccess(login, &waBinary.Node{Tag: "success"})
+	if !client.IsLoggedIn() || !client.IsConnected() {
+		t.Fatal("fixture did not reach the authenticated live SDK state")
+	}
+}
+
+type onlineReuseRepository struct {
+	*resumeTestRepository
+	confirm func(*instance_model.Instance, func(*instance_model.Instance) error) error
+}
+
+func (r *onlineReuseRepository) ConfirmQRLegacySession(_ context.Context, instance *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+	return r.confirm(instance, verify)
+}
+
+func TestResumeRestoresOnlineStateForExactAuthenticatedLegacyWorker(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	run.resumeJID = ""
+	jid := instance.Jid
+	run.pairedJID.Store(&jid)
+	sdk := run.socket.Load()
+	authenticateResumeFixture(t, sdk)
+	run.connectFinished.Store(true)
+	runtime := &MyClient{run: run, WAClient: sdk, Instance: instance}
+	w.myClientPointer.Set(instance.Id, runtime)
+	w.clientPointer.Set(instance.Id, sdk)
+	w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(expected *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+		if err := verify(instance); err != nil {
+			return err
+		}
+		if expected.Id != instance.Id || expected.Jid != jid || expected.ClientName != instance.ClientName {
+			t.Fatal("confirmation was not scoped to the existing assignment")
+		}
+		instance.Connected = true
+		return nil
+	}}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, jid, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !instance.Connected {
+		t.Fatal("authenticated legacy socket was reused but its persisted online state was not reconciled")
+	}
+	if current, _ := w.starts.Load(instance.Id); current != run || !sdk.IsConnected() || w.clientPointer.Get(instance.Id) != sdk {
+		t.Fatal("the authenticated socket was replaced")
+	}
+
+	instance.Connected = false
+	w.instanceRepository.(*onlineReuseRepository).confirm = func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+		sdk.Disconnect()
+		return verify(instance)
+	}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, jid, ""); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("a socket closed before locked verification should leave the assignment pending: %v", err)
+	}
+	if instance.Connected {
+		t.Fatal("a closed socket changed persisted online state")
+	}
+}
+
+func TestResumeDoesNotConfirmOnlineFromTentativeWorker(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	sdk := run.socket.Load()
+	w.clientPointer.Set(instance.Id, sdk)
+	w.myClientPointer.Set(instance.Id, &MyClient{run: run, WAClient: sdk, Instance: instance})
+	w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(*instance_model.Instance, func(*instance_model.Instance) error) error {
+		t.Fatal("a worker pending authentication must not enter the online-state transaction")
+		return nil
+	}}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type resumeDisconnectProducer struct {
+	delivered chan string
+}
+
+func (p resumeDisconnectProducer) Produce(queue string, _ []byte, _, _ string) error {
+	p.delivered <- queue
+	return nil
+}
+
+func (resumeDisconnectProducer) CreateGlobalQueues() error { return nil }
+
+func TestResumeRetirementPreservesLateSDKDisconnected(t *testing.T) {
+	for _, receipt := range []bool{false, true} {
+		name := "legacy"
+		if receipt {
+			name = "receipt"
+		}
+		t.Run(name, func(t *testing.T) {
+			w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
+			run.connectFinished.Store(true)
+			if receipt {
+				run.receiptSession = &receiptSession{}
+			}
+			sdk := run.socket.Load()
+			delivered := make(chan string, 3)
+			w.webhookProducer = resumeDisconnectProducer{delivered: delivered}
+			runtime := &MyClient{service: w, run: run, ctx: run.ctx, userID: instance.Id, WAClient: sdk,
+				Instance: instance, instanceRepository: repo, loggerWrapper: w.loggerWrapper, config: w.config, userInfoCache: w.userInfoCache}
+			runtime.registerSocketHandlers()
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) || run.ctx.Err() == nil {
+				t.Fatalf("expected the old worker to start retirement: %v", err)
+			}
+
+			// Regular callbacks have drained. Deliver the queued SDK event
+			// while the old slot still belongs to the scoped offline writer.
+			runtime.removeSocketHandlers()
+			marked := 0
+			repo.markDisconnected = func() {
+				marked++
+				sdk.DangerousInternals().DispatchEvent(&events.Disconnected{})
+				sdk.DangerousInternals().DispatchEvent(&events.Disconnected{})
+			}
+			w.finishClientRun(instance.Id, run)
+			select {
+			case queue := <-delivered:
+				if queue != instance.Id+".disconnected" {
+					t.Fatalf("unexpected delivery %q", queue)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("the late SDK disconnect did not reach the subscriber")
+			}
+			if marked != 1 || run.autoReconnectPending.Load() || instance.DisconnectReason != "" {
+				t.Fatal("the late event scheduled another restart or bypassed the scoped retirement write")
+			}
+			// Even a retained old callback cannot emit after the slot changes.
+			w.starts.Store(instance.Id, &clientRun{})
+			runtime.myEventHandler(&events.Disconnected{})
+			select {
+			case queue := <-delivered:
+				t.Fatalf("unexpected duplicate or stale delivery %q", queue)
+			case <-time.After(40 * time.Millisecond):
+			}
+		})
+	}
+}
+
+func TestManualRetirementSuppressesStaleDisconnected(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
+	delivered := make(chan string, 1)
+	w.webhookProducer = resumeDisconnectProducer{delivered: delivered}
+	sdk := run.socket.Load()
+	runtime := &MyClient{service: w, run: run, ctx: run.ctx, userID: instance.Id, WAClient: sdk,
+		Instance: instance, instanceRepository: repo, loggerWrapper: w.loggerWrapper, config: w.config, userInfoCache: w.userInfoCache}
+	runtime.registerSocketHandlers()
+	run.cancel()
+	sdk.DangerousInternals().DispatchEvent(&events.Disconnected{})
+	runtime.removeSocketHandlers()
+	w.finishClientRun(instance.Id, run)
+	select {
+	case queue := <-delivered:
+		t.Fatalf("manual retirement emitted %q", queue)
+	case <-time.After(40 * time.Millisecond):
 	}
 }
