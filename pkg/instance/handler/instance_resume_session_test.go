@@ -54,12 +54,14 @@ func TestResumeQRSessionRequiresAdminAndExactTarget(t *testing.T) {
 	r := gin.New()
 	r.POST("/resume/:instanceId", auth_middleware.NewMiddleware(cfg, svc).AuthAdmin,
 		NewInstanceHandler(svc, cfg).ResumeQRSession)
+	var lastBody string
 	send := func(target, token, body string) int {
 		req := httptest.NewRequest(http.MethodPost, "/resume/"+target, strings.NewReader(body))
 		req.Header.Set("apikey", token)
 		req.Header.Set("content-type", "application/json")
 		result := httptest.NewRecorder()
 		r.ServeHTTP(result, req)
+		lastBody = result.Body.String()
 		return result.Code
 	}
 	if result := send(id, "ordinary-instance-token", payload); result != http.StatusUnauthorized || svc.id != "" {
@@ -76,8 +78,9 @@ func TestResumeQRSessionRequiresAdminAndExactTarget(t *testing.T) {
 		t.Fatalf("unexpected resumption result: %d", result)
 	}
 	svc.err = whatsmeow_service.ErrQRPairingPending
-	if result := send(id, cfg.GlobalApiKey, payload); result != http.StatusServiceUnavailable {
-		t.Fatalf("a pending worker should be polled: %d", result)
+	if result := send(id, cfg.GlobalApiKey, payload); result != http.StatusServiceUnavailable ||
+		!strings.Contains(lastBody, "EVOLUTION_GO_RESUME_NOT_ADMITTED") {
+		t.Fatalf("a request blocked before admission should return a retryable outcome: %d %s", result, lastBody)
 	}
 	svc.err = whatsmeow_service.ErrQRSessionUnavailable
 	if result := send(id, cfg.GlobalApiKey, payload); result != http.StatusConflict {

@@ -39,7 +39,7 @@ type InstanceService interface {
 	ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error)
 	Reconnect(instance *instance_model.Instance) error
 	ResumeQRSession(ctx context.Context, instanceID, webhook, jid, expectedProxy string) error
-	CheckQRSession(ctx context.Context, instanceID, expectedTarget string) (bool, error)
+	CheckQRSession(ctx context.Context, instanceID, expectedTarget, expectedProxy string) (bool, error)
 	Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error)
 	Logout(instance *instance_model.Instance) (*instance_model.Instance, error)
 	ResetRejectedPairing(context.Context, string) error
@@ -344,8 +344,8 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	return instance, instance.Jid, eventString, nil
 }
 
-func (i instances) CheckQRSession(ctx context.Context, instanceID, expectedTarget string) (bool, error) {
-	return i.whatsmeowService.CheckQRSession(ctx, instanceID, expectedTarget)
+func (i instances) CheckQRSession(ctx context.Context, instanceID, expectedTarget, expectedProxy string) (bool, error) {
+	return i.whatsmeowService.CheckQRSession(ctx, instanceID, expectedTarget, expectedProxy)
 }
 
 func (i instances) ResumeQRSession(ctx context.Context, instanceID, webhook, jid, expectedProxy string) error {

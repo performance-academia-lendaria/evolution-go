@@ -66,7 +66,7 @@ type WhatsmeowService interface {
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
 	ResumeQRSession(ctx context.Context, instanceID, webhook, jid, expectedProxy string) error
-	CheckQRSession(ctx context.Context, instanceID, expectedTarget string) (bool, error)
+	CheckQRSession(ctx context.Context, instanceID, expectedTarget, expectedProxy string) (bool, error)
 	ConfigureReceiptHistory(context.Context, *instance_model.Instance, bool) error
 	PairingClient(instanceID string) *whatsmeow.Client
 	CancelProvisionalQR(instanceID string, client *whatsmeow.Client) error
@@ -644,63 +644,14 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 		} else {
 			live = old.live()
 		}
-		if live {
-			if cd.resumeJID != "" {
-				defer cancel()
-				jid, client := old.pairedJID.Load(), old.socket.Load()
-				if old.resumeJID != cd.resumeJID &&
-					(jid == nil || *jid != cd.resumeJID || client == nil || !client.IsLoggedIn()) {
-					return ErrQRPairingPending
-				}
-				var workerFingerprint string
-				if binding := old.resumeBinding.Load(); binding != nil {
-					if binding.jid != cd.resumeJID {
-						return ErrQRSessionUnavailable
-					}
-					workerFingerprint = binding.fingerprint
-				} else if client != nil {
-					workerFingerprint = qrauth.Fingerprint(client.Store)
-				}
-				if workerFingerprint == "" {
-					return ErrQRPairingPending
-				}
-				if cd.resumeCredentialFingerprint != "" && cd.resumeCredentialFingerprint != workerFingerprint {
-					return ErrQRSessionUnavailable
-				}
-				cd.resumeCredentialFingerprint = workerFingerprint
-				if err := w.prepareSavedQRSession(admission, cd); err != nil {
-					return err
-				}
-				if cd.resumeWithMessages {
-					if !old.dataMu.TryLock() {
-						return ErrQRPairingPending
-					}
-					defer old.dataMu.Unlock()
-					live, observed := old.resumeLiveness(admission)
-					if !observed || !live {
-						return ErrQRPairingPending
-					}
-					if socket := old.socket.Load(); socket != nil &&
-						qrauth.Fingerprint(socket.Store) != cd.resumeCredentialFingerprint {
-						return ErrQRSessionUnavailable
-					}
-					if cd.resumeProxyFingerprint != "" {
-						activeProxy := old.socketProxyFingerprint.Load()
-						if activeProxy == nil || *activeProxy != cd.resumeProxyFingerprint {
-							return ErrQRPairingPending
-						}
-					}
-					old.resumeBinding.Store(&savedSessionBinding{
-						jid: cd.resumeJID, fingerprint: cd.resumeCredentialFingerprint, proxyFingerprint: cd.resumeProxyFingerprint,
-					})
-					if current := w.myClientPointer.Get(cd.Instance.Id); current != nil {
-						current.deliverySettings.Store(webhookDeliverySettings(cd.Instance))
-					} else {
-						old.data = cd
-					}
-				}
-				return nil
+		if live && cd.resumeJID != "" {
+			reused, err := w.reuseSavedQRWorker(admission, old, cd)
+			if err != nil || reused {
+				cancel()
+				return err
 			}
+		}
+		if live && cd.resumeJID == "" {
 			old.dataMu.Lock()
 			current := w.myClientPointer.Get(cd.Instance.Id)
 			if current == nil {
@@ -1615,7 +1566,14 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			}
 		}
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] events.Connected to Whatsapp for user '%s'", mycli.userID, mycli.WAClient.Store.PushName)
-		if len(mycli.WAClient.Store.PushName) > 0 || (authenticated && mycli.run != nil && mycli.run.pairingSaved.Load()) {
+		savedCredential := false
+		if authenticated && mycli.run != nil {
+			binding := mycli.run.resumeBinding.Load()
+			savedCredential = binding != nil && binding.jid == mycli.WAClient.Store.GetJID().String() &&
+				binding.fingerprint == qrauth.Fingerprint(mycli.WAClient.Store)
+		}
+		if len(mycli.WAClient.Store.PushName) > 0 || savedCredential ||
+			(authenticated && mycli.run != nil && mycli.run.pairingSaved.Load()) {
 			doWebhook = true
 			postMap["event"] = "Connected"
 

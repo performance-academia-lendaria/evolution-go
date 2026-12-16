@@ -25,15 +25,21 @@ import (
 
 var ErrQRSessionRoutingUnsupported = errors.New("saved session uses a broker that can block webhook delivery")
 
-func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expectedTarget string) (bool, error) {
+func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expectedTarget, expectedProxy string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	current, err := w.instanceRepository.GetInstanceByIDContext(ctx, instanceID)
 	if err != nil {
 		return false, err
 	}
+	if strings.TrimSpace(w.config.ClientName) == "" || current.ClientName != w.config.ClientName {
+		return false, gorm.ErrRecordNotFound
+	}
 	if qrResumeTarget(current.Jid, current.Webhook) != expectedTarget {
 		return false, instance_repository.ErrInstanceWebhookConflict
+	}
+	if !w.matchesSavedProxy(current, expectedProxy) {
+		return false, ErrQRSessionUnavailable
 	}
 	if enabledEventTransport(current.RabbitmqEnable) || enabledEventTransport(current.WebSocketEnable) {
 		return false, ErrQRSessionRoutingUnsupported
@@ -46,10 +52,22 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 	if !observed {
 		return false, ErrQRPairingPending
 	}
-	if fingerprint == "" || fingerprint != savedFingerprint {
+	if fingerprint == "" {
 		return false, nil
 	}
+	if fingerprint != savedFingerprint {
+		return false, ErrQRSessionUnavailable
+	}
 	if live := w.myClientPointer.Get(instanceID); live != nil {
+		if expectedProxy != "" {
+			if live.run == nil {
+				return false, ErrQRPairingPending
+			}
+			applied := live.run.socketProxyFingerprint.Load()
+			if applied == nil || *applied != expectedProxy {
+				return false, nil
+			}
+		}
 		settings := live.deliverySettings.Load()
 		if settings != nil && settings.Webhook == current.Webhook &&
 			hasQRMessageSubscription(settings) && w.hasQRWebhookDelivery(settings) &&
@@ -206,6 +224,65 @@ func (w *whatsmeowService) hasQRWebhookDelivery(instance *instance_model.Instanc
 
 func enabledEventTransport(value string) bool {
 	return value == "enabled" || value == "true"
+}
+
+// reuseSavedQRWorker leaves a verified worker on its existing socket unless
+// the qualified stored proxy needs a new socket on the same credential.
+func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRun, cd *ClientData) (bool, error) {
+	jid, socket := old.pairedJID.Load(), old.socket.Load()
+	if old.resumeJID != cd.resumeJID &&
+		(jid == nil || *jid != cd.resumeJID || socket == nil || !socket.IsLoggedIn()) {
+		return false, ErrQRPairingPending
+	}
+	var fingerprint string
+	if binding := old.resumeBinding.Load(); binding != nil {
+		if binding.jid != cd.resumeJID {
+			return false, ErrQRSessionUnavailable
+		}
+		fingerprint = binding.fingerprint
+	} else if socket != nil {
+		fingerprint = qrauth.Fingerprint(socket.Store)
+	}
+	if fingerprint == "" {
+		return false, ErrQRPairingPending
+	}
+	if cd.resumeCredentialFingerprint != "" && cd.resumeCredentialFingerprint != fingerprint {
+		return false, ErrQRSessionUnavailable
+	}
+	cd.resumeCredentialFingerprint = fingerprint
+	if err := w.prepareSavedQRSession(ctx, cd); err != nil {
+		return false, err
+	}
+	if !cd.resumeWithMessages {
+		return true, nil
+	}
+	if !old.dataMu.TryLock() {
+		return false, ErrQRPairingPending
+	}
+	defer old.dataMu.Unlock()
+	live, observed := old.resumeLiveness(ctx)
+	if !observed || !live {
+		return false, ErrQRPairingPending
+	}
+	if socket := old.socket.Load(); socket != nil &&
+		qrauth.Fingerprint(socket.Store) != cd.resumeCredentialFingerprint {
+		return false, ErrQRSessionUnavailable
+	}
+	if cd.resumeProxyFingerprint != "" {
+		activeProxy := old.socketProxyFingerprint.Load()
+		if activeProxy == nil || *activeProxy != cd.resumeProxyFingerprint {
+			return false, nil
+		}
+	}
+	old.resumeBinding.Store(&savedSessionBinding{
+		jid: cd.resumeJID, fingerprint: cd.resumeCredentialFingerprint, proxyFingerprint: cd.resumeProxyFingerprint,
+	})
+	if current := w.myClientPointer.Get(cd.Instance.Id); current != nil {
+		current.deliverySettings.Store(webhookDeliverySettings(cd.Instance))
+	} else {
+		old.data = cd
+	}
+	return true, nil
 }
 
 func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *ClientData) error {
