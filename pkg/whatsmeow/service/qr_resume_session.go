@@ -101,18 +101,17 @@ func (w *whatsmeowService) hasQRWebhookDelivery(instance *instance_model.Instanc
 			w.config.WebhookSigningPreviousSecret, instance.Id, callback)
 }
 
-func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *ClientData) (bool, error) {
+func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *ClientData) error {
 	current, err := w.qualifySavedQRSession(ctx, cd.Instance, cd.resumeJID, cd.resumeWithMessages)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return err
 	}
-	repair := cd.resumeWithMessages && current.Events == ""
-	if repair {
+	if cd.resumeWithMessages && current.Events == "" {
 		if err := w.instanceRepository.RestoreQRMessageSubscription(ctx, current); err != nil {
-			return false, err
+			return err
 		}
 		updated := *current
 		updated.Events = event_types.MESSAGE
@@ -120,5 +119,5 @@ func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *Client
 		cd.Subscriptions = []string{event_types.MESSAGE}
 	}
 	cd.Instance = current
-	return repair, ctx.Err()
+	return ctx.Err()
 }

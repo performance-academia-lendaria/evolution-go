@@ -15,6 +15,8 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
@@ -147,5 +149,100 @@ func TestResumeQRSessionRechecksRevocationBeforeStartingWorker(t *testing.T) {
 	}
 	if reads != 2 || w.HasQRWorker(observed.Id) {
 		t.Fatal("the saved credential was not requalified or a worker survived refusal")
+	}
+}
+
+type resumeSubscriptionRepository struct {
+	resumeTestRepository
+	restore func()
+}
+
+func (r *resumeSubscriptionRepository) RestoreQRMessageSubscription(context.Context, *instance_model.Instance) error {
+	r.restore()
+	return nil
+}
+
+func savedSessionWorker(t *testing.T, subscriptions string) (*whatsmeowService, *clientRun, *instance_model.Instance, *resumeSubscriptionRepository) {
+	t.Helper()
+	readyForReconnectTest(t)
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "auth.db")+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	devices, err := qrauth.NewDeviceStore(t.Context(), db, "sqlite", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid := types.NewADJID("15550001838", 0, 2)
+	device := devices.NewDevice()
+	device.ID = &jid
+	device.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details: []byte{1}, AccountSignature: make([]byte, 64),
+		AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64),
+	}
+	if err := device.Save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{ClientName: "test-host", LogDirectory: t.TempDir()}
+	instance := &instance_model.Instance{
+		Id: "resume", Jid: jid.String(), Events: subscriptions,
+		Webhook: "https://receiver.example.test/inbound", ClientName: cfg.ClientName,
+	}
+	repo := &resumeSubscriptionRepository{resumeTestRepository: resumeTestRepository{reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+		snapshot := *instance
+		return &snapshot, nil
+	}}}}
+	w := &whatsmeowService{
+		config: cfg, instanceRepository: repo, loggerWrapper: logger_wrapper.NewLoggerManager(cfg),
+		deviceStore:     deviceStoreInitializer{store: devices},
+		clientPointer:   new(runtime_registry.Map[*whatsmeow.Client]),
+		myClientPointer: new(runtime_registry.Map[*MyClient]),
+		userInfoCache:   cache.New(cache.NoExpiration, 0),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), resumeJID: instance.Jid}
+	run.socket.Store(whatsmeow.NewClient(device, nil))
+	w.starts.Store(instance.Id, run)
+	return w, run, instance, repo
+}
+
+func TestResumeQRSessionRetiresDisconnectedWorkerWithinAdmission(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	run.connectFinished.Store(true)
+	if err := w.CheckQRSession(t.Context(), instance.Id); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid)
+	if !errors.Is(err, ErrQRPairingPending) || run.ctx.Err() == nil {
+		t.Fatalf("disconnected worker must be asked to retire before reporting pending: %v", err)
+	}
+	if current, found := w.starts.Load(instance.Id); !found || current != run {
+		t.Fatal("the old worker still owns the slot until its cleanup completes")
+	}
+}
+
+func TestResumeQRSessionRefreshesSubscriptionCommittedBeforeCancellation(t *testing.T) {
+	w, _, instance, repo := savedSessionWorker(t, "")
+	runtimeInstance := *instance
+	live := &MyClient{Instance: &runtimeInstance}
+	w.myClientPointer.Set(instance.Id, live)
+	first, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	repo.restore = func() {
+		instance.Events = "MESSAGE"
+		cancel()
+	}
+	if err := w.ResumeQRSession(first, instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, context.Canceled) {
+		t.Fatalf("initial resume: %v", err)
+	}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if live.Instance.Events != "MESSAGE" || len(live.subscriptions) != 1 || live.subscriptions[0] != "MESSAGE" {
+		t.Fatal("resumed worker still has no MESSAGE subscription")
 	}
 }

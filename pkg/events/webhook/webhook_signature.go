@@ -182,11 +182,9 @@ func (s *webhookSigner) authorizedProvider(target *url.URL, instanceID string) s
 // AcceptsSavedCallback applies the producer's signing rules to a saved callback.
 // Unsigned legacy callbacks keep their existing delivery behavior.
 func AcceptsSavedCallback(origin, key, previousKey, instanceID string, target *url.URL) bool {
-	query, err := url.ParseQuery(target.RawQuery)
-	if err != nil {
-		return false
-	}
-	if !query.Has(webhookAuthorization) {
+	unsigned := *target
+	stripWebhookAuthorization(&unsigned)
+	if unsigned.RawQuery == target.RawQuery {
 		return true
 	}
 	signer, err := newWebhookSigner(origin, key)

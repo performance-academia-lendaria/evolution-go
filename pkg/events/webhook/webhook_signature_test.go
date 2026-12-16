@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -137,11 +138,25 @@ func TestWebhookSignerUsesTheCurrentKeyWithPreviousAuthorization(t *testing.T) {
 	}
 }
 
+func TestSavedUnsignedCallbackPreservesLegacyQuery(t *testing.T) {
+	destination := "https://receiver.example.test/inbound?topic=a;b"
+	target, err := url.Parse(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !AcceptsSavedCallback("", "", "", signingInstanceFixture, target) {
+		t.Fatal("an existing unsigned webhook with a legacy query should still be eligible")
+	}
+}
+
 func TestMalformedCallbackQueryDoesNotExposeAuthorization(t *testing.T) {
 	const destination = "https://api.example.test/whatsapp/webhook" + signingQueryFixture + "%zz"
 	req, err := http.NewRequest(http.MethodPost, destination, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if AcceptsSavedCallback("https://api.example.test", signingKeyFixture, "", signingInstanceFixture, req.URL) {
+		t.Fatal("a malformed signed callback should not be eligible")
 	}
 	var signer *webhookSigner
 	signer.sign(req, []byte(signingMessageFixture), signingInstanceFixture, time.Unix(1795000000, 0))

@@ -161,33 +161,34 @@ type MyClient struct {
 
 // clientRun is published before asynchronous store/connection initialization.
 type clientRun struct {
-	resumeJID       string // immutable after publication
-	qrEnding        atomic.Bool
-	connectFinished atomic.Bool
-	pairingCommit   atomic.Bool
-	pairingSaved    atomic.Bool
-	remoteLogout    atomic.Bool
-	pairedJID       atomic.Pointer[string]
-	pairSuccessJID  atomic.Pointer[string]
-	pendingPairing  atomic.Pointer[pendingQRPairing]
-	pairingRetry    atomic.Bool
-	connectedRetry  atomic.Bool
-	pairingGate     sync.Mutex
-	pairingWrite    sync.Mutex
-	pairingWriteJID string // protected by pairingWrite
-	restoredPairing bool   // set before publishing the runtime
-	pairingDevices  *qrauth.DeviceStore
-	receiptSession  *receiptSession
-	receiptAwaiting atomic.Bool
-	socket          atomic.Pointer[whatsmeow.Client]
-	socketEpoch     atomic.Uint64
-	socketProbe     sync.Mutex
-	writes          *instanceWrites
-	dataMu          sync.Mutex
-	data            *ClientData
-	ctx             context.Context
-	cancel          context.CancelFunc
-	stopped         chan struct{}
+	resumeJID         string // immutable after publication
+	acceptedResumeJID atomic.Pointer[string]
+	qrEnding          atomic.Bool
+	connectFinished   atomic.Bool
+	pairingCommit     atomic.Bool
+	pairingSaved      atomic.Bool
+	remoteLogout      atomic.Bool
+	pairedJID         atomic.Pointer[string]
+	pairSuccessJID    atomic.Pointer[string]
+	pendingPairing    atomic.Pointer[pendingQRPairing]
+	pairingRetry      atomic.Bool
+	connectedRetry    atomic.Bool
+	pairingGate       sync.Mutex
+	pairingWrite      sync.Mutex
+	pairingWriteJID   string // protected by pairingWrite
+	restoredPairing   bool   // set before publishing the runtime
+	pairingDevices    *qrauth.DeviceStore
+	receiptSession    *receiptSession
+	receiptAwaiting   atomic.Bool
+	socket            atomic.Pointer[whatsmeow.Client]
+	socketEpoch       atomic.Uint64
+	socketProbe       sync.Mutex
+	writes            *instanceWrites
+	dataMu            sync.Mutex
+	data              *ClientData
+	ctx               context.Context
+	cancel            context.CancelFunc
+	stopped           chan struct{}
 }
 
 type instanceWrites struct {
@@ -324,7 +325,11 @@ func (w *whatsmeowService) attemptReconnect(instanceID string, expected *whatsme
 	}
 	var resumeJID string
 	if value, found := w.starts.Load(instanceID); found {
-		resumeJID = value.(*clientRun).resumeJID
+		run := value.(*clientRun)
+		resumeJID = run.resumeJID
+		if accepted := run.acceptedResumeJID.Load(); accepted != nil {
+			resumeJID = *accepted
+		}
 	}
 	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID, resumeJID)
 }
@@ -616,17 +621,27 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 					(jid == nil || *jid != cd.resumeJID || client == nil || !client.IsLoggedIn()) {
 					return ErrQRPairingPending
 				}
-				repaired, err := w.prepareSavedQRSession(admission, cd)
-				if err != nil {
+				if err := w.prepareSavedQRSession(admission, cd); err != nil {
 					return err
 				}
-				if repaired {
+				if cd.resumeWithMessages {
 					old.dataMu.Lock()
-					old.data = cd
-					if client := w.myClientPointer.Get(cd.Instance.Id); client != nil {
-						w.applyClientSettings(client, cd)
+					defer old.dataMu.Unlock()
+					if err := admission.Err(); err != nil {
+						return err
 					}
-					old.dataMu.Unlock()
+					if !old.live() {
+						return ErrQRPairingPending
+					}
+					jid := cd.resumeJID
+					old.acceptedResumeJID.Store(&jid)
+					if old.data == nil || old.data.Instance.Events != cd.Instance.Events {
+						old.data = cd
+					}
+					if current := w.myClientPointer.Get(cd.Instance.Id); current != nil &&
+						current.Instance.Events != cd.Instance.Events {
+						w.applyClientSettings(current, cd)
+					}
 				}
 				return nil
 			}
@@ -643,13 +658,22 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			return nil
 		}
 		if cd.resumeWithMessages {
-			// The old worker owns its retirement. Let the caller retry once
-			// it releases the instance rather than blocking the HTTP command.
+			// A disconnected socket can leave a worker waiting for cancellation.
+			// Only that worker may release its runtime slot after cleanup.
+			if !old.pairingGate.TryLock() {
+				cancel()
+				return ErrQRPairingPending
+			}
+			if old.ctx.Err() == nil && !old.qrEnding.Load() &&
+				!old.pairingCommit.Load() && !old.remoteLogout.Load() && admission.Err() == nil {
+				old.cancel()
+			}
+			old.pairingGate.Unlock()
 			select {
 			case <-old.stopped:
 				w.starts.CompareAndDelete(cd.Instance.Id, old)
 				continue
-			default:
+			case <-admission.Done():
 				cancel()
 				return ErrQRPairingPending
 			}
@@ -693,7 +717,7 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 		}
 	}
 	if cd.resumeJID != "" {
-		if _, err := w.prepareSavedQRSession(admission, cd); err != nil {
+		if err := w.prepareSavedQRSession(admission, cd); err != nil {
 			cancel()
 			w.starts.CompareAndDelete(cd.Instance.Id, run)
 			close(run.stopped)
