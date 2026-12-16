@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -40,7 +42,8 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 	if live := w.myClientPointer.Get(instanceID); live != nil {
 		settings := live.deliverySettings.Load()
 		if settings != nil && settings.Webhook == current.Webhook &&
-			hasQRMessageSubscription(settings) && receiptDeliveryReady(live.run, current.HasQRAuthProof()) && stillCurrent() {
+			hasQRMessageSubscription(settings) && w.hasQRWebhookDelivery(settings) &&
+			receiptDeliveryReady(live.run, current.HasQRAuthProof()) && stillCurrent() {
 			return true, nil
 		}
 	}
@@ -93,6 +96,10 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 		if err == nil {
 			defer reader.Close()
 			device, err = w.readLegacyQRSessionDevice(ctx, reader, current, true)
+		} else if !strings.ContainsAny(w.exPath, "?#%") {
+			if _, statErr := os.Stat(filepath.Join(w.exPath, "dbdata", "main.db")); errors.Is(statErr, os.ErrNotExist) {
+				return nil, "", ErrQRSessionUnavailable
+			}
 		}
 	} else {
 		var container *qrauth.DeviceStore

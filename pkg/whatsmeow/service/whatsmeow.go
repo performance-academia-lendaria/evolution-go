@@ -914,7 +914,8 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		run.dataMu.Lock()
 		defer run.dataMu.Unlock()
 		cd = run.data
-		if run.resumeJID != "" && !canResumeQRSession(cd.Instance, run.resumeJID) {
+		if run.resumeJID != "" && (!canResumeQRSession(cd.Instance, run.resumeJID) ||
+			qrauth.Fingerprint(deviceStore) != cd.resumeCredentialFingerprint) {
 			return false
 		}
 		if cd.Instance.OsName == "" {

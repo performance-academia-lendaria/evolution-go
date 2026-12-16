@@ -350,3 +350,11 @@ func TestResumeQRSessionRefusesDifferentLiveCredentialWithSameJID(t *testing.T) 
 		t.Fatalf("a different companion credential must not be reused: %v", err)
 	}
 }
+
+func TestSavedSessionWithMissingSQLiteStoreReportsUnavailable(t *testing.T) {
+	w, _, instance, _ := savedSessionWorker(t, "MESSAGE")
+	w.exPath = t.TempDir()
+	if _, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook)); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("a missing saved database is an unavailable credential: %v", err)
+	}
+}
