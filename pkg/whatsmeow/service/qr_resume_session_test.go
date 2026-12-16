@@ -242,7 +242,63 @@ func TestResumeQRSessionRefreshesSubscriptionCommittedBeforeCancellation(t *test
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	if live.Instance.Events != "MESSAGE" || len(live.subscriptions) != 1 || live.subscriptions[0] != "MESSAGE" {
+	if live.webhookDeliveryInstance().Events != "MESSAGE" {
 		t.Fatal("resumed worker still has no MESSAGE subscription")
+	}
+	if live.Instance != &runtimeInstance || live.Instance.Events != "" {
+		t.Fatal("refreshing delivery must keep the socket's state reference")
+	}
+}
+
+func TestResumeQRSessionRefreshesLiveCallbackWhenEventsMatch(t *testing.T) {
+	w, _, instance, _ := savedSessionWorker(t, "MESSAGE")
+	runtimeInstance := *instance
+	runtimeInstance.Webhook = "https://old-receiver.example.test/inbound"
+	live := &MyClient{Instance: &runtimeInstance}
+	w.myClientPointer.Set(instance.Id, live)
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); err != nil {
+		t.Fatal(err)
+	}
+	if live.webhookDeliveryInstance().Webhook != instance.Webhook || live.Instance != &runtimeInstance {
+		t.Fatal("the worker must publish the qualified callback independently of socket state")
+	}
+}
+
+func TestResumeQRSessionLeavesLifecycleAvailableForConfirmedLogout(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	run.connectFinished.Store(true)
+	if !run.claimConfirmedLegacyLogout() {
+		t.Fatal("could not claim the logout")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("resume should defer to logout cleanup: %v", err)
+	}
+	if ctx.Err() != nil || run.ctx.Err() != nil {
+		t.Fatal("resume should release the lifecycle without waiting on or canceling logout")
+	}
+}
+
+func TestResumeQRSessionDefersWhenSocketCannotBeObserved(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	run.connectFinished.Store(true)
+	run.socketProbe.Lock()
+	defer run.socketProbe.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("resume should defer while liveness is uncertain: %v", err)
+	}
+	if run.ctx.Err() != nil {
+		t.Fatal("the worker should remain active while the socket's state is uncertain")
+	}
+}
+
+func TestSavedSessionRefusesWebhookBlockedByUnconfiguredRabbitMQ(t *testing.T) {
+	w, _, instance, _ := savedSessionWorker(t, "MESSAGE")
+	instance.RabbitmqEnable = "true"
+	if err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("readiness should reject a webhook blocked by RabbitMQ: %v", err)
 	}
 }

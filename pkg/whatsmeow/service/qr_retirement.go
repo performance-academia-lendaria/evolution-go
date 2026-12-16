@@ -47,9 +47,25 @@ func (mycli *MyClient) waitForQRRemoval() bool {
 	}
 }
 
+// Keep event routing settings independent from the instance state that the
+// socket handlers update. Writers publish a fresh, immutable snapshot.
+func webhookDeliverySettings(instance *instance_model.Instance) *instance_model.Instance {
+	return &instance_model.Instance{
+		Id: instance.Id, Token: instance.Token, Webhook: instance.Webhook, Events: instance.Events,
+		RabbitmqEnable: instance.RabbitmqEnable, NatsEnable: instance.NatsEnable, WebSocketEnable: instance.WebSocketEnable,
+	}
+}
+
+func (mycli *MyClient) webhookDeliveryInstance() *instance_model.Instance {
+	if settings := mycli.deliverySettings.Load(); settings != nil {
+		return settings
+	}
+	return mycli.Instance
+}
+
 func (mycli *MyClient) callQRGuardedWebhook(queue string, data []byte) {
 	if mycli.waitForQRRemoval() {
-		mycli.service.CallWebhook(mycli.Instance, queue, data)
+		mycli.service.CallWebhook(mycli.webhookDeliveryInstance(), queue, data)
 	}
 }
 
@@ -66,7 +82,7 @@ func (mycli *MyClient) dispatchReceiptLogoutFallback(queue string, data []byte) 
 			go mycli.service.SendToGlobalQueues("LoggedOut", data, mycli.userID)
 		}
 		accepted <- true
-		mycli.service.CallWebhook(mycli.Instance, queue, data)
+		mycli.service.CallWebhook(mycli.webhookDeliveryInstance(), queue, data)
 	}()
 	return <-accepted
 }

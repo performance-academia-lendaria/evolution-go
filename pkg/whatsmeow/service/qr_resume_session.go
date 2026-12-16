@@ -92,7 +92,24 @@ func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, contai
 	return device, err
 }
 
+func (run *clientRun) resumeLiveness(ctx context.Context) (live, observed bool) {
+	if ctx.Err() != nil {
+		return false, false
+	}
+	if run.ctx.Err() != nil || run.qrEnding.Load() || run.remoteLogout.Load() {
+		return false, true
+	}
+	if !run.connectFinished.Load() {
+		return true, true
+	}
+	return run.probeSocket(ctx, run.socket.Load())
+}
+
 func (w *whatsmeowService) hasQRWebhookDelivery(instance *instance_model.Instance) bool {
+	if (instance.RabbitmqEnable == "enabled" || instance.RabbitmqEnable == "true") &&
+		strings.TrimSpace(w.config.AmqpUrl) == "" {
+		return false
+	}
 	callback, err := url.Parse(instance.Webhook)
 	return err == nil && (callback.Scheme == "https" || callback.Scheme == "http") &&
 		callback.Hostname() != "" && callback.User == nil &&

@@ -134,6 +134,7 @@ type MyClient struct {
 	eventHandlerID     uint32
 	userID             string
 	Instance           *instance_model.Instance
+	deliverySettings   atomic.Pointer[instance_model.Instance]
 	token              string
 	subscriptions      []string
 	webhookUrl         string
@@ -613,7 +614,18 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			break
 		}
 		old := previous.(*clientRun)
-		if old.live() {
+		var live bool
+		if cd.resumeWithMessages {
+			var observed bool
+			live, observed = old.resumeLiveness(admission)
+			if !observed {
+				cancel()
+				return ErrQRPairingPending
+			}
+		} else {
+			live = old.live()
+		}
+		if live {
 			if cd.resumeJID != "" {
 				defer cancel()
 				jid, client := old.pairedJID.Load(), old.socket.Load()
@@ -625,22 +637,20 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 					return err
 				}
 				if cd.resumeWithMessages {
-					old.dataMu.Lock()
-					defer old.dataMu.Unlock()
-					if err := admission.Err(); err != nil {
-						return err
+					if !old.dataMu.TryLock() {
+						return ErrQRPairingPending
 					}
-					if !old.live() {
+					defer old.dataMu.Unlock()
+					live, observed := old.resumeLiveness(admission)
+					if !observed || !live {
 						return ErrQRPairingPending
 					}
 					jid := cd.resumeJID
 					old.acceptedResumeJID.Store(&jid)
-					if old.data == nil || old.data.Instance.Events != cd.Instance.Events {
+					if current := w.myClientPointer.Get(cd.Instance.Id); current != nil {
+						current.deliverySettings.Store(webhookDeliverySettings(cd.Instance))
+					} else {
 						old.data = cd
-					}
-					if current := w.myClientPointer.Get(cd.Instance.Id); current != nil &&
-						current.Instance.Events != cd.Instance.Events {
-						w.applyClientSettings(current, cd)
 					}
 				}
 				return nil
@@ -664,8 +674,12 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 				cancel()
 				return ErrQRPairingPending
 			}
-			if old.ctx.Err() == nil && !old.qrEnding.Load() &&
-				!old.pairingCommit.Load() && !old.remoteLogout.Load() && admission.Err() == nil {
+			if old.remoteLogout.Load() || old.pairingCommit.Load() {
+				old.pairingGate.Unlock()
+				cancel()
+				return ErrQRPairingPending
+			}
+			if old.ctx.Err() == nil && !old.qrEnding.Load() && admission.Err() == nil {
 				old.cancel()
 			}
 			old.pairingGate.Unlock()
@@ -3464,6 +3478,7 @@ func (w *whatsmeowService) UpdateInstanceSettings(instanceId string) error {
 
 func (w *whatsmeowService) applyClientSettings(myClient *MyClient, data *ClientData) {
 	instance := data.Instance
+	myClient.deliverySettings.Store(webhookDeliverySettings(instance))
 	myClient.Instance = instance
 	myClient.webhookUrl = instance.Webhook
 	myClient.rabbitmqEnable = instance.RabbitmqEnable
