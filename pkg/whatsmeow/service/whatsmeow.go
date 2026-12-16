@@ -1650,24 +1650,30 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 		if mycli.run != nil && mycli.run.receiptSession == nil && confirmedJID == "" {
 			binding := mycli.run.resumeBinding.Load()
 			if confirmedSaved != nil {
-				if binding == nil || *confirmedSaved.binding != *binding {
+				if !confirmedSaved.binding.sameSocket(binding) {
 					return
 				}
 				legacyConnection = confirmedSaved
 			} else if binding != nil && (authenticated || len(mycli.WAClient.Store.PushName) > 0) {
-				if !mycli.run.connectedRetry.CompareAndSwap(false, true) {
+				if authenticated {
+					if !mycli.run.connectedRetry.CompareAndSwap(false, true) {
+						return
+					}
+				} else if mycli.run.connectedRetry.Load() {
 					return
 				}
 				verified, err := mycli.confirmSavedLegacyConnected(binding)
 				switch {
 				case err == nil:
 					go func() {
-						defer mycli.run.connectedRetry.Store(false)
+						if authenticated {
+							defer mycli.run.connectedRetry.Store(false)
+						}
 						mycli.handleEventWithLegacyConfirmation(rawEvt, "", nil, verified)
 					}()
 				case authenticated && retryableSavedLegacyConfirmation(err):
 					go mycli.retrySavedLegacyConnected(binding, rawEvt.(*events.Connected))
-				default:
+				case authenticated:
 					mycli.run.connectedRetry.Store(false)
 				}
 				return
@@ -2914,10 +2920,11 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING WEBHOOK ===== Event: %s, Queue: %s, DataSize: %d bytes", mycli.userID, eventType, queueName, dataSize)
 
 		if legacyConnection != nil {
-			if !mycli.waitForSavedLegacyConnection(legacyConnection) {
+			delivery := mycli.savedLegacyConnectedDelivery(legacyConnection)
+			if delivery == nil {
 				return
 			}
-			go mycli.callQRGuardedWebhookWithSettings(queueName, values, legacyConnection.delivery)
+			go mycli.callQRGuardedWebhookWithSettings(queueName, values, delivery)
 		} else {
 			go mycli.callQRGuardedWebhook(queueName, values)
 		}

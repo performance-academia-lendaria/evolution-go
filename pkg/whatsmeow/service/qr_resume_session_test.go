@@ -47,6 +47,14 @@ func (r *resumeTestRepository) WithQRLegacyDevice(_ context.Context, current *in
 	return read(current)
 }
 
+func (r *resumeTestRepository) WithQRLegacyAssignment(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	current, err := r.GetInstanceByIDContext(ctx, expected.Id)
+	if err != nil {
+		return err
+	}
+	return read(current)
+}
+
 func (r *resumeTestRepository) UpdateDisconnectedContext(context.Context, string, bool) error {
 	if r.markDisconnected != nil {
 		r.markDisconnected()
@@ -807,7 +815,11 @@ func authenticateResumeFixture(t *testing.T, client *whatsmeow.Client) *socket.F
 		conn, err := websocket.Accept(w, r, nil)
 		if err == nil {
 			defer conn.CloseNow()
-			_, _, _ = conn.Read(r.Context())
+			for {
+				if _, _, err := conn.Read(r.Context()); err != nil {
+					return
+				}
+			}
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -1456,5 +1468,94 @@ func TestLiveProxyRetirementPreservesQueuedSDKRemoteDisconnect(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("the retiring proxy worker dropped the SDK's queued disconnect")
+	}
+}
+
+func TestSavedLegacyConnectedTakesPrecedenceOverPushName(t *testing.T) {
+	w, runtime, instance, repo, _, delivered := newSavedLegacyConnectedFixture(t)
+	sdk := runtime.WAClient
+	sdk.Store.PushName = "fixture"
+	var attempts atomic.Int32
+	pushConfirmed, releasePush, pushed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+		attempt := attempts.Add(1)
+		err := verify(instance)
+		if attempt == 1 {
+			close(pushConfirmed)
+			<-releasePush
+		}
+		return err
+	}}
+	go func() {
+		sdk.DangerousInternals().DispatchEvent(&events.PushNameSetting{})
+		close(pushed)
+	}()
+	<-pushConfirmed
+	sdk.DangerousInternals().DispatchEvent(&events.Connected{})
+	close(releasePush)
+	<-pushed
+	select {
+	case queue := <-delivered:
+		if queue != instance.Id+".connected" || attempts.Load() != 2 {
+			t.Fatalf("expected one authenticated notification, got %q after %d attempts", queue, attempts.Load())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the push-name confirmation suppressed the actual authenticated event")
+	}
+	select {
+	case queue := <-delivered:
+		t.Fatalf("superseded push-name confirmation also emitted %q", queue)
+	case <-time.After(40 * time.Millisecond):
+	}
+}
+
+func TestSavedLegacyConnectedSurvivesAdmissionPolicyUpgrade(t *testing.T) {
+	w, runtime, instance, repo, _, delivered := newSavedLegacyConnectedFixture(t)
+	auto := *runtime.run.resumeBinding.Load()
+	auto.requireMessages = false
+	runtime.run.resumeBinding.Store(&auto)
+	w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+		if err := verify(instance); err != nil {
+			return err
+		}
+		resumed := auto
+		resumed.requireMessages = true
+		runtime.run.resumeBinding.Store(&resumed)
+		return nil
+	}}
+	runtime.WAClient.DangerousInternals().DispatchEvent(&events.Connected{})
+	select {
+	case queue := <-delivered:
+		if queue != instance.Id+".connected" {
+			t.Fatalf("unexpected delivery %q", queue)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("changing only admission policy dropped Connected for the same socket")
+	}
+}
+
+func TestSavedLegacyConnectedRevalidatesWebhookAfterConfirmation(t *testing.T) {
+	w, runtime, instance, repo, _, delivered := newSavedLegacyConnectedFixture(t)
+	configured := *instance
+	repo.get = func(string) (*instance_model.Instance, error) { return &configured, nil }
+	w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+		if err := verify(&configured); err != nil {
+			return err
+		}
+		configured.Webhook = "https://receiver.example.test/replacement"
+		return nil
+	}}
+	target := make(chan string, 1)
+	producer := w.webhookProducer.(resumeDisconnectProducer)
+	producer.target = target
+	w.webhookProducer = producer
+	runtime.WAClient.DangerousInternals().DispatchEvent(&events.Connected{})
+	select {
+	case <-delivered:
+		if destination := <-target; destination != configured.Webhook {
+			t.Fatalf("Connected was delivered to the superseded callback %q", destination)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the current receiver did not get Connected")
 	}
 }

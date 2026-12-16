@@ -223,6 +223,15 @@ func TestSavedQRLegacyConfirmationRequiresCurrentAssignment(t *testing.T) {
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("credential read with a stale callback returned %v", err)
 	}
+	err = repository.WithQRLegacyAssignment(t.Context(), &instance, func(locked *instance_model.Instance) error {
+		if locked.Webhook != renewed || locked.Jid != instance.Jid || locked.ClientName != instance.ClientName {
+			t.Fatal("delivery proof did not use the current route of the exact assignment")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	err = repository.ConfirmQRLegacySession(t.Context(), &instance, func(locked *instance_model.Instance) error {
 		if locked.Id != id || locked.Jid != instance.Jid || locked.Webhook != renewed || locked.Connected {
 			t.Fatal("unexpected assignment under the lock")

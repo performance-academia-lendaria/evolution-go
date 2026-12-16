@@ -76,6 +76,7 @@ type InstanceRepository interface {
 	WithQRAuthStore(ctx context.Context, storeID, generation uuid.UUID, read func() error) error
 	WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
 	WithQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
+	WithQRLegacyAssignment(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
 	ConfirmQRRestoredSession(ctx context.Context, expected *instance_model.Instance, verify func() error) error
 	ConfirmQRLegacySession(ctx context.Context, expected *instance_model.Instance, verify func(*instance_model.Instance) error) error
 	ListQRPairingRollbacks(ctx context.Context, owner string) ([]instance_model.Instance, error)

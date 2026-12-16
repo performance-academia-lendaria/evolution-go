@@ -433,9 +433,13 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 }
 
 type savedLegacyConnection struct {
-	binding  *savedSessionBinding
-	current  func() bool
-	delivery *instance_model.Instance
+	binding *savedSessionBinding
+	current func() bool
+}
+
+func (binding *savedSessionBinding) sameSocket(other *savedSessionBinding) bool {
+	return other != nil && binding.jid == other.jid && binding.fingerprint == other.fingerprint &&
+		binding.proxyFingerprint == other.proxyFingerprint && binding.routing.proxy == other.routing.proxy
 }
 
 // The receipt-backed worker owns its own connected-state writer. The legacy
@@ -471,7 +475,7 @@ func (w *whatsmeowService) confirmSavedLegacySession(ctx context.Context, client
 		if fingerprint != binding.fingerprint {
 			return ErrQRSessionUnavailable
 		}
-		verified = &savedLegacyConnection{binding: binding, current: stillCurrent, delivery: webhookDeliverySettings(current)}
+		verified = &savedLegacyConnection{binding: binding, current: stillCurrent}
 		return nil
 	})
 	return verified, err
@@ -502,6 +506,49 @@ func (mycli *MyClient) waitForSavedLegacyConnection(verified *savedLegacyConnect
 	return false
 }
 
+// Requalify delivery after any notification wait, since configuration can
+// change independently of the authenticated socket or the online-state write.
+func (mycli *MyClient) savedLegacyConnectedDelivery(verified *savedLegacyConnection) *instance_model.Instance {
+	run := mycli.run
+	w := mycli.service.(*whatsmeowService)
+	assignment := &instance_model.Instance{Id: mycli.userID, ClientName: w.config.ClientName, Jid: verified.binding.jid}
+	currentSocket := func() bool { return verified.current() && verified.binding.sameSocket(run.resumeBinding.Load()) }
+	for currentSocket() {
+		var delivery *instance_model.Instance
+		ctx, cancel := context.WithTimeout(run.ctx, qrStateWriteTimeout)
+		err := w.instanceRepository.WithQRLegacyAssignment(ctx, assignment, func(current *instance_model.Instance) error {
+			if !currentSocket() || !canResumeQRSession(current, assignment.Jid) || current.Proxy != verified.binding.routing.proxy {
+				return ErrQRSessionUnavailable
+			}
+			connected, observed := run.probeSocket(ctx, mycli.WAClient)
+			if !observed {
+				return ErrQRPairingPending
+			}
+			if !connected || !currentSocket() {
+				return ErrQRSessionUnavailable
+			}
+			delivery = webhookDeliverySettings(current)
+			return nil
+		})
+		cancel()
+		if err == nil {
+			if currentSocket() {
+				return delivery
+			}
+			return nil
+		}
+		if !retryableSavedLegacyConfirmation(err) {
+			return nil
+		}
+		select {
+		case <-run.ctx.Done():
+			return nil
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
 func retryableSavedLegacyConfirmation(err error) bool {
 	return !terminalQRPairingError(err) && !errors.Is(err, ErrQRSessionUnavailable) &&
 		!errors.Is(err, instance_repository.ErrInstanceWebhookConflict) &&
@@ -519,7 +566,7 @@ func (mycli *MyClient) retrySavedLegacyConnected(binding *savedSessionBinding, e
 			return
 		case <-ticker.C:
 			current := run.resumeBinding.Load()
-			if current == nil || *current != *binding || run.remoteLogout.Load() || !mycli.WAClient.IsLoggedIn() {
+			if !binding.sameSocket(current) || run.remoteLogout.Load() || !mycli.WAClient.IsLoggedIn() {
 				return
 			}
 			connected, observed := run.probeSocket(run.ctx, mycli.WAClient)

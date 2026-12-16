@@ -115,6 +115,14 @@ func (i *instanceRepository) WithQRLegacyDevice(ctx context.Context, expected *i
 	})
 }
 
+// WithQRLegacyAssignment reads the current delivery settings for the exact
+// legacy companion without pinning a previous webhook.
+func (i *instanceRepository) WithQRLegacyAssignment(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	return i.withQRLegacyDevice(ctx, expected, "SHARE", false, func(_ *gorm.DB, current *instance_model.Instance) error {
+		return read(current)
+	})
+}
+
 func (i *instanceRepository) ConfirmQRLegacySession(ctx context.Context, expected *instance_model.Instance, verify func(*instance_model.Instance) error) error {
 	return i.withQRLegacyDevice(ctx, expected, "UPDATE", false, func(tx *gorm.DB, current *instance_model.Instance) error {
 		if err := verify(current); err != nil || (current.Connected && current.DisconnectReason == "" && current.Qrcode == "") {
