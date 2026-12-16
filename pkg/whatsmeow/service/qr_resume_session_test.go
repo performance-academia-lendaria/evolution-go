@@ -341,7 +341,8 @@ func TestSavedReceiptDeliveryRequiresOpenGate(t *testing.T) {
 }
 
 func TestResumeQRSessionRefusesDifferentLiveCredentialWithSameJID(t *testing.T) {
-	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	w, run, instance, repo := savedSessionWorker(t, "")
+	repo.restore = func() { t.Error("unqualified live credential must not restore MESSAGE") }
 	different := w.deviceStore.store.NewDevice()
 	jid := run.socket.Load().Store.GetJID()
 	different.ID = &jid

@@ -182,6 +182,9 @@ func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *Client
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if fingerprint == "" || (cd.resumeCredentialFingerprint != "" && fingerprint != cd.resumeCredentialFingerprint) {
+		return ErrQRSessionUnavailable
+	}
 	if cd.resumeWithMessages && current.Events == "" {
 		if err := w.instanceRepository.RestoreQRMessageSubscription(ctx, current); err != nil {
 			return err
@@ -190,9 +193,6 @@ func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *Client
 		updated.Events = event_types.MESSAGE
 		current = &updated
 		cd.Subscriptions = []string{event_types.MESSAGE}
-	}
-	if fingerprint == "" {
-		return ErrQRSessionUnavailable
 	}
 	cd.resumeCredentialFingerprint = fingerprint
 	cd.Instance = current

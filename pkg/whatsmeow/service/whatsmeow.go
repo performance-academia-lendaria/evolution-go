@@ -160,10 +160,15 @@ type MyClient struct {
 	passkeyCeremony    *ceremony.Store
 }
 
+type savedSessionBinding struct {
+	jid         string
+	fingerprint string
+}
+
 // clientRun is published before asynchronous store/connection initialization.
 type clientRun struct {
 	resumeJID            string // immutable after publication
-	acceptedResumeJID    atomic.Pointer[string]
+	resumeBinding        atomic.Pointer[savedSessionBinding]
 	autoReconnectPending atomic.Bool
 	qrEnding             atomic.Bool
 	connectFinished      atomic.Bool
@@ -326,18 +331,18 @@ func (w *whatsmeowService) attemptReconnect(instanceID string, expected *whatsme
 			return reconnectResult{}, ErrQRPairingPending
 		}
 	}
-	var resumeJID string
+	var resumeJID, fingerprint string
 	if value, found := w.starts.Load(instanceID); found {
 		run := value.(*clientRun)
 		resumeJID = run.resumeJID
-		if accepted := run.acceptedResumeJID.Load(); accepted != nil {
-			resumeJID = *accepted
+		if binding := run.resumeBinding.Load(); binding != nil {
+			resumeJID, fingerprint = binding.jid, binding.fingerprint
 		}
 	}
-	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID, resumeJID)
+	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID, resumeJID, fingerprint)
 }
 
-func (w *whatsmeowService) restartClient(instanceId, resumeJID string) error {
+func (w *whatsmeowService) restartClient(instanceId, resumeJID, fingerprint string) error {
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting reconnection process - simulating restart", instanceId)
 
 	if err := w.retireClientForRestart(instanceId); err != nil {
@@ -363,7 +368,7 @@ func (w *whatsmeowService) restartClient(instanceId, resumeJID string) error {
 			w.loggerWrapper.GetLogger(instanceId).LogWarn("Could not mark the saved session offline before reconnect")
 		}
 		for attempt := 0; ; attempt++ {
-			err := w.startInstance(instanceId, "", false, resumeJID)
+			err := w.startInstanceWithAdmission(context.Background(), instanceId, "", false, resumeJID, fingerprint)
 			if err == nil || attempt == 2 || errors.Is(err, ErrQRSessionUnavailable) ||
 				errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, instance_repository.ErrInstanceWebhookConflict) {
 				return err
@@ -635,6 +640,22 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 					(jid == nil || *jid != cd.resumeJID || client == nil || !client.IsLoggedIn()) {
 					return ErrQRPairingPending
 				}
+				var workerFingerprint string
+				if binding := old.resumeBinding.Load(); binding != nil {
+					if binding.jid != cd.resumeJID {
+						return ErrQRSessionUnavailable
+					}
+					workerFingerprint = binding.fingerprint
+				} else if client != nil {
+					workerFingerprint = qrauth.Fingerprint(client.Store)
+				}
+				if workerFingerprint == "" {
+					return ErrQRPairingPending
+				}
+				if cd.resumeCredentialFingerprint != "" && cd.resumeCredentialFingerprint != workerFingerprint {
+					return ErrQRSessionUnavailable
+				}
+				cd.resumeCredentialFingerprint = workerFingerprint
 				if err := w.prepareSavedQRSession(admission, cd); err != nil {
 					return err
 				}
@@ -651,8 +672,7 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 						qrauth.Fingerprint(socket.Store) != cd.resumeCredentialFingerprint {
 						return ErrQRSessionUnavailable
 					}
-					jid := cd.resumeJID
-					old.acceptedResumeJID.Store(&jid)
+					old.resumeBinding.Store(&savedSessionBinding{jid: cd.resumeJID, fingerprint: cd.resumeCredentialFingerprint})
 					if current := w.myClientPointer.Get(cd.Instance.Id); current != nil {
 						current.deliverySettings.Store(webhookDeliverySettings(cd.Instance))
 					} else {
@@ -743,6 +763,7 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			close(run.stopped)
 			return err
 		}
+		run.resumeBinding.Store(&savedSessionBinding{jid: cd.resumeJID, fingerprint: cd.resumeCredentialFingerprint})
 	}
 	go w.runClient(cd, run)
 	return nil
@@ -840,8 +861,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		deviceStore = container.NewDevice()
 	}
 
-	if run.resumeJID != "" && (deviceStore == nil || deviceStore.GetJID().String() != run.resumeJID ||
-		qrauth.Fingerprint(deviceStore) != cd.resumeCredentialFingerprint) {
+	binding := run.resumeBinding.Load()
+	if run.resumeJID != "" && (binding == nil || deviceStore == nil ||
+		deviceStore.GetJID().String() != binding.jid || qrauth.Fingerprint(deviceStore) != binding.fingerprint) {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("Saved device unavailable for session resumption")
 		return
 	}
@@ -915,7 +937,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		defer run.dataMu.Unlock()
 		cd = run.data
 		if run.resumeJID != "" && (!canResumeQRSession(cd.Instance, run.resumeJID) ||
-			qrauth.Fingerprint(deviceStore) != cd.resumeCredentialFingerprint) {
+			binding == nil || qrauth.Fingerprint(deviceStore) != binding.fingerprint) {
 			return false
 		}
 		if cd.Instance.OsName == "" {
@@ -3087,7 +3109,7 @@ func (w *whatsmeowService) ResumeQRSession(ctx context.Context, instanceID, webh
 		return err
 	}
 	defer w.lifecycles.Unlock(instanceID)
-	return w.startInstanceWithAdmission(ctx, instanceID, webhook, false, jid)
+	return w.startInstanceWithAdmission(ctx, instanceID, webhook, false, jid, "")
 }
 
 func canResumeQRSession(instance *instance_model.Instance, jid string) bool {
@@ -3116,10 +3138,10 @@ func (w *whatsmeowService) usesReceiptStore(instance *instance_model.Instance) b
 }
 
 func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, refreshPublished bool, resumeJID string) error {
-	return w.startInstanceWithAdmission(context.Background(), instanceId, expectedWebhook, refreshPublished, resumeJID)
+	return w.startInstanceWithAdmission(context.Background(), instanceId, expectedWebhook, refreshPublished, resumeJID, "")
 }
 
-func (w *whatsmeowService) startInstanceWithAdmission(admission context.Context, instanceId, expectedWebhook string, refreshPublished bool, resumeJID string) error {
+func (w *whatsmeowService) startInstanceWithAdmission(admission context.Context, instanceId, expectedWebhook string, refreshPublished bool, resumeJID, fingerprint string) error {
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
 	}
@@ -3229,12 +3251,13 @@ func (w *whatsmeowService) startInstanceWithAdmission(admission context.Context,
 	}
 
 	clientData := &ClientData{
-		resumeWithMessages: resumeWithMessages,
-		resumeJID:          resumeJID,
-		Instance:           instance,
-		Subscriptions:      subscribedEvents,
-		Phone:              "",
-		IsProxy:            w.config.ProxyHost != "",
+		resumeWithMessages:          resumeWithMessages,
+		resumeJID:                   resumeJID,
+		resumeCredentialFingerprint: fingerprint,
+		Instance:                    instance,
+		Subscriptions:               subscribedEvents,
+		Phone:                       "",
+		IsProxy:                     w.config.ProxyHost != "",
 	}
 
 	if instance.Proxy != "" {
