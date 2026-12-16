@@ -1184,3 +1184,130 @@ func TestLiveProxyRetirementDoesNotReportItsOwnSocketClose(t *testing.T) {
 	case <-time.After(40 * time.Millisecond):
 	}
 }
+
+func TestSavedLegacyConnectedRetriesTransientConfirmationOnSameSocket(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
+	sdk := run.socket.Load()
+	authenticateResumeFixture(t, sdk)
+	run.connectFinished.Store(true)
+	run.pairedJID.Store(&instance.Jid)
+	run.resumeBinding.Store((&ClientData{Instance: instance, resumeJID: instance.Jid,
+		resumeCredentialFingerprint: qrauth.Fingerprint(sdk.Store), resumeWithMessages: true}).savedQRBinding())
+	var attempts atomic.Int32
+	w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+		if attempts.Add(1) == 1 {
+			return context.DeadlineExceeded
+		}
+		return verify(instance)
+	}}
+	runtime := &MyClient{service: w, run: run, ctx: run.ctx, userID: instance.Id, WAClient: sdk,
+		Instance: instance, instanceRepository: w.instanceRepository, loggerWrapper: w.loggerWrapper, config: w.config, userInfoCache: w.userInfoCache}
+	w.myClientPointer.Set(instance.Id, runtime)
+	w.clientPointer.Set(instance.Id, sdk)
+	delivered := make(chan string, 2)
+	w.webhookProducer = resumeDisconnectProducer{delivered: delivered}
+	runtime.registerSocketHandlers()
+	defer sdk.RemoveEventHandlers()
+	sdk.DangerousInternals().DispatchEvent(&events.Connected{})
+	sdk.DangerousInternals().DispatchEvent(&events.Connected{})
+	select {
+	case queue := <-delivered:
+		if queue != instance.Id+".connected" || attempts.Load() != 2 {
+			t.Fatalf("unexpected recovered confirmation: %q after %d attempts", queue, attempts.Load())
+		}
+	case <-time.After(2500 * time.Millisecond):
+		t.Fatalf("online confirmation was not recovered, attempts=%d", attempts.Load())
+	}
+	if worker, _ := w.starts.Load(instance.Id); worker != run || !sdk.IsConnected() {
+		t.Fatal("transient confirmation replaced the socket")
+	}
+	select {
+	case queue := <-delivered:
+		t.Fatalf("retry published the same confirmation twice: %q", queue)
+	case <-time.After(40 * time.Millisecond):
+	}
+}
+
+type scopedOfflineRepository struct {
+	*resumeTestRepository
+	assignment *instance_model.Instance
+	unscoped   int
+	scoped     [][3]string
+}
+
+func (r *scopedOfflineRepository) UpdateDisconnectedContext(context.Context, string, bool) error {
+	r.unscoped++
+	r.assignment.Connected = false
+	return nil
+}
+
+func (r *scopedOfflineRepository) UpdateConnectedContext(_ context.Context, _ string, connected bool, reason string) error {
+	r.unscoped++
+	r.assignment.Connected = connected
+	r.assignment.DisconnectReason = reason
+	return nil
+}
+
+func (r *scopedOfflineRepository) MarkSavedQRDisconnected(_ context.Context, id, owner, jid string) error {
+	r.scoped = append(r.scoped, [3]string{id, owner, jid})
+	if [3]string{id, owner, jid} == ([3]string{r.assignment.Id, r.assignment.ClientName, r.assignment.Jid}) {
+		r.assignment.Connected = false
+	}
+	return nil
+}
+
+func TestSavedOfflineTransitionUsesRetiringCompanion(t *testing.T) {
+	for _, mode := range []string{"automatic reconnect", "resume fallback", "resume retirement"} {
+		t.Run(mode, func(t *testing.T) {
+			w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+			w.killChannel = new(runtime_registry.Map[chan bool])
+			previous := instance.Jid
+			instance.Jid = "15550001838:3@s.whatsapp.net"
+			instance.Connected = true
+			offline := &scopedOfflineRepository{resumeTestRepository: repo, assignment: instance}
+			w.instanceRepository = offline
+			switch mode {
+			case "automatic reconnect":
+				w.starts.Delete(instance.Id)
+				if err := w.restartClient(instance.Id, previous, ""); !errors.Is(err, ErrQRSessionUnavailable) {
+					t.Fatalf("reconnect should refuse the newer assignment: %v", err)
+				}
+			case "resume fallback":
+				run.cancel()
+				close(run.stopped)
+				if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {
+					t.Fatalf("fixture should have no saved auth for the new assignment: %v", err)
+				}
+			case "resume retirement":
+				run.connectFinished.Store(true)
+				admission, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				if err := w.ResumeQRSession(admission, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) {
+					t.Fatalf("expected the old generation to retire: %v", err)
+				}
+				w.finishClientRun(instance.Id, run)
+			}
+			if offline.unscoped != 0 || len(offline.scoped) != 1 || offline.scoped[0] != ([3]string{instance.Id, instance.ClientName, previous}) ||
+				!instance.Connected {
+				t.Fatalf("retirement changed the newer assignment: scoped=%v, unscoped=%d, online=%t", offline.scoped, offline.unscoped, instance.Connected)
+			}
+		})
+	}
+}
+
+func TestManualSavedDisconnectDoesNotRestoreStaleReason(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	cached := *instance
+	cached.DisconnectReason = "Reconnecting"
+	instance.Connected = true
+	run.resumeBinding.Store((&ClientData{Instance: &cached, resumeJID: cached.Jid}).savedQRBinding())
+	offline := &scopedOfflineRepository{resumeTestRepository: repo, assignment: instance}
+	w.instanceRepository = offline
+	if err := w.recordWorkerDisconnect(t.Context(), run, &cached); err != nil {
+		t.Fatal(err)
+	}
+	if instance.Connected || instance.DisconnectReason != "" || offline.unscoped != 0 {
+		t.Fatalf("manual stop restored the previous reason or bypassed assignment scope: connected=%t, reason=%q, unscoped=%d",
+			instance.Connected, instance.DisconnectReason, offline.unscoped)
+	}
+}

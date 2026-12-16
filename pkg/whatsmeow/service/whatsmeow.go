@@ -376,7 +376,7 @@ func (w *whatsmeowService) restartClient(instanceId, resumeJID, fingerprint stri
 		// A resumed worker still belongs to the same credential. Load its
 		// current connection settings without overwriting a logout reason.
 		writeCtx, cancel := context.WithTimeout(context.Background(), qrStateWriteTimeout)
-		err := w.instanceRepository.UpdateDisconnectedContext(writeCtx, instanceId, false)
+		err := w.instanceRepository.MarkSavedQRDisconnected(writeCtx, instanceId, w.config.ClientName, resumeJID)
 		cancel()
 		if err != nil {
 			w.loggerWrapper.GetLogger(instanceId).LogWarn("Could not mark the saved session offline before reconnect")
@@ -693,9 +693,10 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 				cancel()
 				return ErrQRPairingPending
 			}
+			retiringJID := old.assignedSavedJID()
 			if old.ctx.Err() == nil && !old.qrEnding.Load() && admission.Err() == nil {
-				retirement := &savedSessionRetirement{owner: cd.Instance.ClientName, jid: cd.resumeJID}
-				retirement.remoteDisconnect = w.observeResumeRemoteDisconnect(admission, old, cd.Instance.Id, cd.resumeJID, live)
+				retirement := &savedSessionRetirement{owner: w.config.ClientName, jid: retiringJID}
+				retirement.remoteDisconnect = w.observeResumeRemoteDisconnect(admission, old, cd.Instance.Id, retiringJID, live)
 				if old.ctx.Err() == nil && admission.Err() == nil {
 					old.resumeRetirement = retirement
 					old.cancel()
@@ -709,9 +710,9 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 					cancel()
 					return old.resumeRetirementErr
 				}
-				if !workerMarksOffline && (live || cd.Instance.Connected) {
+				if !workerMarksOffline && retiringJID != "" && (live || cd.Instance.Connected) {
 					writeCtx, release := context.WithTimeout(admission, qrStateWriteTimeout)
-					err := w.instanceRepository.UpdateDisconnectedContext(writeCtx, cd.Instance.Id, false)
+					err := w.instanceRepository.MarkSavedQRDisconnected(writeCtx, cd.Instance.Id, w.config.ClientName, retiringJID)
 					release()
 					if err != nil {
 						cancel()
@@ -782,12 +783,14 @@ func (w *whatsmeowService) finishClientRun(id string, run *clientRun) {
 	retirement := run.resumeRetirement
 	run.pairingGate.Unlock()
 	if retirement != nil {
-		// State-writing SDK handlers have drained, and this generation still owns the slot.
-		ctx, cancel := context.WithTimeout(context.Background(), qrStateWriteTimeout)
-		run.resumeRetirementErr = w.instanceRepository.MarkSavedQRDisconnected(ctx, id, retirement.owner, retirement.jid)
-		cancel()
-		if run.resumeRetirementErr != nil {
-			w.loggerWrapper.GetLogger(id).LogWarn("Could not mark the retired saved session offline")
+		if retirement.jid != "" {
+			// State-writing SDK handlers have drained, and this generation still owns the slot.
+			ctx, cancel := context.WithTimeout(context.Background(), qrStateWriteTimeout)
+			run.resumeRetirementErr = w.instanceRepository.MarkSavedQRDisconnected(ctx, id, retirement.owner, retirement.jid)
+			cancel()
+			if run.resumeRetirementErr != nil {
+				w.loggerWrapper.GetLogger(id).LogWarn("Could not mark the retired saved session offline")
+			}
 		}
 		// If the SDK's dispatch is still queued, hand off the observed
 		// remote close before releasing this generation's slot.
@@ -800,6 +803,13 @@ func (w *whatsmeowService) finishClientRun(id string, run *clientRun) {
 	}
 	w.starts.CompareAndDelete(id, run)
 	close(run.stopped)
+}
+
+func (w *whatsmeowService) recordWorkerDisconnect(ctx context.Context, run *clientRun, instance *instance_model.Instance) error {
+	if binding := run.resumeBinding.Load(); binding != nil {
+		return w.instanceRepository.MarkSavedQRDisconnected(ctx, instance.Id, w.config.ClientName, binding.jid)
+	}
+	return w.instanceRepository.UpdateConnectedContext(ctx, instance.Id, false, instance.DisconnectReason)
 }
 
 func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
@@ -1283,7 +1293,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			cd.Instance.Connected = false
 
 			writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(clientCtx), qrStateWriteTimeout)
-			err := w.instanceRepository.UpdateConnectedContext(writeCtx, cd.Instance.Id, false, cd.Instance.DisconnectReason)
+			err := w.recordWorkerDisconnect(writeCtx, run, cd.Instance)
 			cancelWrite()
 			if err != nil {
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Error updating instance: %s", cd.Instance.Id, err)
@@ -1591,6 +1601,10 @@ func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 }
 
 func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID string, logoutDispatched *bool) {
+	mycli.handleEventWithLegacyConfirmation(rawEvt, confirmedJID, logoutDispatched, nil)
+}
+
+func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJID string, logoutDispatched *bool, confirmedSaved *savedSessionBinding) {
 	if !mycli.waitForQRRemoval() {
 		return
 	}
@@ -1633,8 +1647,20 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] events.Connected to Whatsapp for user '%s'", mycli.userID, mycli.WAClient.Store.PushName)
 		savedCredential := false
 		if mycli.run != nil && mycli.run.receiptSession == nil && confirmedJID == "" {
-			if binding := mycli.run.resumeBinding.Load(); binding != nil && (authenticated || len(mycli.WAClient.Store.PushName) > 0) {
+			binding := mycli.run.resumeBinding.Load()
+			if confirmedSaved != nil {
+				if binding == nil || *confirmedSaved != *binding || mycli.run.ctx.Err() != nil {
+					return
+				}
+				savedCredential = true
+			} else if binding != nil && (authenticated || len(mycli.WAClient.Store.PushName) > 0) {
+				if mycli.run.connectedRetry.Load() {
+					return
+				}
 				if err := mycli.confirmSavedLegacyConnected(binding); err != nil {
+					if authenticated && retryableSavedLegacyConfirmation(err) && mycli.run.connectedRetry.CompareAndSwap(false, true) {
+						go mycli.retrySavedLegacyConnected(binding, rawEvt.(*events.Connected))
+					}
 					return
 				}
 				savedCredential = true

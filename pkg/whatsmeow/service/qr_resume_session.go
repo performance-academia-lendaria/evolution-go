@@ -443,7 +443,7 @@ func (w *whatsmeowService) confirmSavedLegacySession(ctx context.Context, client
 			return ErrQRSessionUnavailable
 		}
 		if binding.routing != savedQRRouting(current) {
-			return ErrQRPairingPending
+			return instance_repository.ErrInstanceWebhookConflict
 		}
 		run, _ := w.starts.Load(id)
 		if run != client.run || client.run.socket.Load() != client.WAClient ||
@@ -467,6 +467,55 @@ func (mycli *MyClient) confirmSavedLegacyConnected(binding *savedSessionBinding)
 		Id: mycli.userID, ClientName: w.config.ClientName, Jid: binding.jid, Webhook: binding.routing.webhook,
 	}
 	return w.confirmSavedLegacySession(mycli.run.ctx, mycli, assignment, binding)
+}
+
+func retryableSavedLegacyConfirmation(err error) bool {
+	return !terminalQRPairingError(err) && !errors.Is(err, ErrQRSessionUnavailable) &&
+		!errors.Is(err, instance_repository.ErrInstanceWebhookConflict) &&
+		!errors.Is(err, instance_repository.ErrQRDeviceUnlinkPending) && !errors.Is(err, context.Canceled)
+}
+
+func (mycli *MyClient) retrySavedLegacyConnected(binding *savedSessionBinding, evt *events.Connected) {
+	run := mycli.run
+	defer run.connectedRetry.Store(false)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-run.ctx.Done():
+			return
+		case <-ticker.C:
+			current := run.resumeBinding.Load()
+			if current == nil || *current != *binding || run.remoteLogout.Load() || !mycli.WAClient.IsLoggedIn() {
+				return
+			}
+			connected, observed := run.probeSocket(run.ctx, mycli.WAClient)
+			if !observed {
+				continue
+			}
+			if !connected {
+				return
+			}
+			err := mycli.confirmSavedLegacyConnected(binding)
+			if err == nil {
+				mycli.handleEventWithLegacyConfirmation(evt, "", nil, binding)
+				return
+			}
+			if !retryableSavedLegacyConfirmation(err) {
+				return
+			}
+		}
+	}
+}
+
+func (run *clientRun) assignedSavedJID() string {
+	if paired := run.pairedJID.Load(); paired != nil {
+		return *paired
+	}
+	if binding := run.resumeBinding.Load(); binding != nil {
+		return binding.jid
+	}
+	return run.resumeJID
 }
 
 func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *ClientData) error {
