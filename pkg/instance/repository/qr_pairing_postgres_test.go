@@ -493,7 +493,7 @@ func TestLegacyResumeRefusesAmbiguousCompanionOnPostgres(t *testing.T) {
 		}
 	}
 	reads := 0
-	read := func() error { reads++; return nil }
+	read := func(*instance_model.Instance) error { reads++; return nil }
 	if err := repo.WithQRLegacyDevice(t.Context(), &selected, read); err != nil {
 		t.Fatalf("unique assignment should qualify: %v", err)
 	}

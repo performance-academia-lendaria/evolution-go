@@ -224,7 +224,7 @@ func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qr
 	}
 	proof := qrauth.PairingAttempt{Identity: identity, JID: jid, Fingerprint: *instance.QRCredentialFingerprint}
 	var device *store.Device
-	err = w.instanceRepository.WithQRPromotedDevice(ctx, instance, func() error {
+	err = w.instanceRepository.WithQRPromotedDevice(ctx, instance, func(*instance_model.Instance) error {
 		var err error
 		device, err = devices.RecoverPromotedDevice(ctx, id, proof)
 		return err

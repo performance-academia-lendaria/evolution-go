@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
+	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,19 +17,21 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/runtime"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
+	"github.com/google/uuid"
 	"github.com/patrickmn/go-cache"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"gorm.io/gorm"
 )
 
 type resumeTestRepository struct {
 	reconnectTestRepository
 }
 
-func (*resumeTestRepository) WithQRLegacyDevice(_ context.Context, _ *instance_model.Instance, read func() error) error {
-	return read()
+func (*resumeTestRepository) WithQRLegacyDevice(_ context.Context, current *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	return read(current)
 }
 
 func (*resumeTestRepository) UpdateDisconnectedContext(context.Context, string, bool) error {
@@ -36,6 +40,52 @@ func (*resumeTestRepository) UpdateDisconnectedContext(context.Context, string, 
 
 func (r *reconnectTestRepository) GetInstanceByIDContext(_ context.Context, id string) (*instance_model.Instance, error) {
 	return r.GetInstanceByID(id)
+}
+
+type revokedBeforeResumePublication struct {
+	*resumeTestRepository
+}
+
+func (*revokedBeforeResumePublication) WithQRPromotedDevice(context.Context, *instance_model.Instance, func(*instance_model.Instance) error) error {
+	return instance_repository.ErrQRHistoryRevoked
+}
+
+func TestSavedSessionPublicationRequalifiesPromotedCredential(t *testing.T) {
+	w, _, instance, repo := savedSessionWorker(t, "MESSAGE")
+	storeID, generation := uuid.New(), uuid.New()
+	fingerprint := "proof"
+	instance.QRAuthStoreID = &storeID
+	instance.QRAuthGeneration = &generation
+	instance.QRCredentialFingerprint = &fingerprint
+	w.instanceRepository = &revokedBeforeResumePublication{repo}
+
+	published := w.publishSavedQRSession(t.Context(), instance, func(*instance_model.Instance) bool {
+		t.Error("a revoked credential reached socket publication")
+		return true
+	})
+	if published {
+		t.Fatal("a revoked credential must not be published")
+	}
+}
+
+type rotatedBeforeResumePublication struct {
+	*resumeTestRepository
+}
+
+func (*rotatedBeforeResumePublication) WithQRLegacyDevice(_ context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	current := *expected
+	current.Proxy = `{"required":true,"host":"other.example.test","port":"8080"}`
+	return read(&current)
+}
+
+func TestSavedSessionPublicationUsesLockedLegacyRouting(t *testing.T) {
+	w, _, instance, repo := savedSessionWorker(t, "MESSAGE")
+	w.instanceRepository = &rotatedBeforeResumePublication{repo}
+	if w.publishSavedQRSession(t.Context(), instance, func(current *instance_model.Instance) bool {
+		return sameSavedQRRouting(current, instance)
+	}) {
+		t.Fatal("the proxy rotated before the repository locked the assignment")
+	}
 }
 
 func TestResumeQRSessionRefusesRevocationAndDifferentIdentity(t *testing.T) {
@@ -237,6 +287,40 @@ func TestResumeQRSessionRetryPreservesPendingDeliveryBinding(t *testing.T) {
 	}
 	if got := run.resumeBinding.Load(); *got != *binding {
 		t.Fatal("the retry changed the binding used to qualify socket publication")
+	}
+}
+
+func TestUndecryptableMessageDoesNotRedialAuthenticatedClient(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	w.killChannel = new(runtime_registry.Map[chan bool])
+	old := run.socket.Load()
+	redialed := make(chan struct{}, 1)
+	old.SetProxy(func(*http.Request) (*url.URL, error) {
+		redialed <- struct{}{}
+		return nil, errors.New("test socket must not dial")
+	})
+	retired := make(chan struct{}, 1)
+	repo.get = func(string) (*instance_model.Instance, error) {
+		select {
+		case retired <- struct{}{}:
+		default:
+		}
+		return nil, gorm.ErrRecordNotFound
+	}
+	run.resumeBinding.Store(&savedSessionBinding{jid: instance.Jid, fingerprint: qrauth.Fingerprint(old.Store)})
+	close(run.stopped) // The fixture owns no background worker.
+	mycli := &MyClient{service: w, run: run, userID: instance.Id, WAClient: old, loggerWrapper: w.loggerWrapper}
+	mycli.handleEvent(&events.UndecryptableMessage{Info: types.MessageInfo{ID: "66000001"}}, "")
+
+	select {
+	case <-redialed:
+		t.Fatal("the old client may retain login state from a previous socket")
+	case <-retired:
+		if run.ctx.Err() == nil {
+			t.Fatal("the old worker kept its readiness after reconnect started")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the reconnect did not retire the old worker")
 	}
 }
 

@@ -164,7 +164,7 @@ func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, contai
 		return nil, ErrQRSessionUnavailable
 	}
 	var device *store.Device
-	err = w.instanceRepository.WithQRLegacyDevice(ctx, instance, func() error {
+	err = w.instanceRepository.WithQRLegacyDevice(ctx, instance, func(*instance_model.Instance) error {
 		var readErr error
 		if retryContention {
 			device, readErr = container.GetUnlinkDevice(ctx, address)
@@ -224,6 +224,26 @@ func (w *whatsmeowService) hasQRWebhookDelivery(instance *instance_model.Instanc
 
 func enabledEventTransport(value string) bool {
 	return value == "enabled" || value == "true"
+}
+
+func (w *whatsmeowService) publishSavedQRSession(ctx context.Context, expected *instance_model.Instance, publish func(*instance_model.Instance) bool) bool {
+	proofCtx, release := context.WithTimeout(ctx, qrStateWriteTimeout)
+	defer release()
+	if err := w.lockQRInstance(proofCtx, expected.Id); err != nil {
+		return false
+	}
+	defer w.lifecycles.Unlock(expected.Id)
+	accepted := false
+	use := func(current *instance_model.Instance) error {
+		accepted = current.ClientName == w.config.ClientName && publish(current)
+		return nil
+	}
+	withDevice := w.instanceRepository.WithQRLegacyDevice
+	if expected.HasQRAuthProof() {
+		withDevice = w.instanceRepository.WithQRPromotedDevice
+	}
+	err := withDevice(proofCtx, expected, use)
+	return err == nil && accepted
 }
 
 func (cd *ClientData) savedQRBinding() *savedSessionBinding {

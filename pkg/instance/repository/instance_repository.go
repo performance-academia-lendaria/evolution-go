@@ -73,8 +73,8 @@ type InstanceRepository interface {
 	BeginQRPairingReceipt(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint, reserve func(context.Context) error) error
 	CheckQRAuthStore(ctx context.Context, storeID, generation uuid.UUID) error
 	WithQRAuthStore(ctx context.Context, storeID, generation uuid.UUID, read func() error) error
-	WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func() error) error
-	WithQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, read func() error) error
+	WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
+	WithQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
 	ConfirmQRRestoredSession(ctx context.Context, expected *instance_model.Instance, verify func() error) error
 	ListQRPairingRollbacks(ctx context.Context, owner string) ([]instance_model.Instance, error)
 	RememberQRPairingRollback(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint) error

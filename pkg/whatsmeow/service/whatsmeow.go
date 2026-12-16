@@ -1127,25 +1127,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		if run.resumeJID == "" {
 			return publish(nil)
 		}
-		proofCtx, release := context.WithTimeout(clientCtx, qrStateWriteTimeout)
-		defer release()
-		if err := w.lockQRInstance(proofCtx, cd.Instance.Id); err != nil {
-			return false
-		}
-		defer w.lifecycles.Unlock(cd.Instance.Id)
-		latest, err := w.instanceRepository.GetInstanceByIDContext(proofCtx, cd.Instance.Id)
-		if err != nil || latest.ClientName != w.config.ClientName {
-			return false
-		}
-		if latest.HasQRAuthProof() {
-			return publish(latest)
-		}
-		accepted := false
-		err = w.instanceRepository.WithQRLegacyDevice(proofCtx, latest, func() error {
-			accepted = publish(latest)
-			return nil
-		})
-		return err == nil && accepted
+		return w.publishSavedQRSession(clientCtx, cd.Instance, publish)
 	}()
 	if !published {
 		return
@@ -2751,32 +2733,7 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 
-		// Trigger instance restart via websocket-capable service (non-blocking)
-		go func(instanceID string) {
-			if mycli.run != nil {
-				defer mycli.run.autoReconnectPending.Store(false)
-			}
-			mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Disconnected detected, restarting instance", instanceID)
-			var err error
-			if service, ok := mycli.service.(*whatsmeowService); ok {
-				for {
-					err = service.reconnectClient(instanceID, mycli.WAClient)
-					if !errors.Is(err, ErrQRPairingPending) {
-						break
-					}
-					select {
-					case <-mycli.contextDone():
-						return
-					case <-time.After(time.Second):
-					}
-				}
-			} else {
-				err = mycli.service.ReconnectClient(instanceID)
-			}
-			if err != nil {
-				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to restart instance: %v", instanceID, err)
-			}
-		}(mycli.userID)
+		go mycli.reconnectFromSocketEvent()
 	case *events.LabelEdit:
 		doWebhook = true
 		postMap["event"] = "LabelEdit"
@@ -2852,12 +2809,12 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 				// reconnect here can repeat forever on the same message.
 				return
 			}
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] ID 66 or 67 found, reconnecting client", mycli.userID)
-			mycli.WAClient.Disconnect()
-			err := mycli.WAClient.Connect()
-			if err != nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error reconnecting client: %s", mycli.userID, err)
+			// Whatsmeow retains IsLoggedIn across a manual Disconnect.
+			// A replacement client must authenticate on its own socket.
+			if mycli.run == nil || mycli.run.autoReconnectPending.CompareAndSwap(false, true) {
+				go mycli.reconnectFromSocketEvent()
 			}
+			return
 		} else {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] ID is not 66 or 67 or view_once, skipping", mycli.userID)
 		}
@@ -2902,6 +2859,31 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		}
 	} else {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] ===== WEBHOOK SKIPPED ===== doWebhook=false", mycli.userID)
+	}
+}
+
+func (mycli *MyClient) reconnectFromSocketEvent() {
+	if mycli.run != nil {
+		defer mycli.run.autoReconnectPending.Store(false)
+	}
+	var err error
+	if service, ok := mycli.service.(*whatsmeowService); ok {
+		for {
+			err = service.reconnectClient(mycli.userID, mycli.WAClient)
+			if !errors.Is(err, ErrQRPairingPending) {
+				break
+			}
+			select {
+			case <-mycli.contextDone():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	} else {
+		err = mycli.service.ReconnectClient(mycli.userID)
+	}
+	if err != nil {
+		mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to restart instance: %v", mycli.userID, err)
 	}
 }
 
