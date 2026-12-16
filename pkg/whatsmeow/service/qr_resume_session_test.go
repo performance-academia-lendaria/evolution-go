@@ -343,3 +343,14 @@ func TestResumeQRSessionRejectsProxyChangeBeforeAdmission(t *testing.T) {
 		t.Fatalf("entry must be refused when the verified proxy was replaced: %v", err)
 	}
 }
+
+func TestResumeDoesNotReuseSocketOnAnotherRequiredProxy(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080","username":"fixture","password":"fixture"}`
+	active := utils.QRProxyFingerprint(w.config.GlobalApiKey, "old-proxy.example.test", "8080", "fixture", "fixture", "http")
+	run.socketProxyFingerprint.Store(&active)
+	expected := utils.QRProxyFingerprint(w.config.GlobalApiKey, "new-proxy.example.test", "8080", "fixture", "fixture", "http")
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, expected); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("a socket on the previous proxy is not reusable: %v", err)
+	}
+}

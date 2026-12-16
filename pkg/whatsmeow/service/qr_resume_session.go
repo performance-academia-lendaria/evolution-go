@@ -42,7 +42,10 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 	if err != nil {
 		return false, err
 	}
-	fingerprint, stillCurrent := w.SnapshotAuthenticatedSession(ctx, instanceID, current.Jid)
+	fingerprint, stillCurrent, observed := w.snapshotAuthenticatedSession(ctx, instanceID, current.Jid)
+	if !observed {
+		return false, ErrQRPairingPending
+	}
 	if fingerprint == "" || fingerprint != savedFingerprint {
 		return false, nil
 	}
