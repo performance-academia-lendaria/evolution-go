@@ -229,11 +229,12 @@ func (mycli *MyClient) writeInstanceData(write func() error) error {
 }
 
 type ClientData struct {
-	resumeJID     string
-	Instance      *instance_model.Instance
-	Subscriptions []string
-	Phone         string
-	IsProxy       bool
+	resumeWithMessages bool
+	resumeJID          string
+	Instance           *instance_model.Instance
+	Subscriptions      []string
+	Phone              string
+	IsProxy            bool
 }
 
 type Values struct {
@@ -350,7 +351,15 @@ func (w *whatsmeowService) restartClient(instanceId, resumeJID string) error {
 		if err := w.instanceRepository.UpdateDisconnected(instanceId, false); err != nil {
 			return err
 		}
-		return w.startInstance(instanceId, "", false, resumeJID)
+		for attempt := 0; ; attempt++ {
+			err := w.startInstance(instanceId, "", false, resumeJID)
+			if err == nil || attempt == 2 || errors.Is(err, ErrQRSessionUnavailable) ||
+				errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, instance_repository.ErrInstanceWebhookConflict) {
+				return err
+			}
+			// The former worker's context was canceled during retirement.
+			time.Sleep(time.Second)
+		}
 	}
 
 	// Passo 3: Atualizar status no banco
@@ -655,7 +664,7 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 		}
 	}
 	if cd.resumeJID != "" {
-		current, err := w.qualifySavedQRSession(ctx, cd.Instance, cd.resumeJID)
+		current, err := w.qualifySavedQRSession(ctx, cd.Instance, cd.resumeJID, cd.resumeWithMessages)
 		if err != nil {
 			cancel()
 			w.starts.CompareAndDelete(cd.Instance.Id, run)
@@ -2994,8 +3003,7 @@ func (w *whatsmeowService) ResumeQRSession(instanceID, webhook, jid string) erro
 
 func canResumeQRSession(instance *instance_model.Instance, jid string) bool {
 	if jid == "" || instance.Jid != jid || instance.Webhook == "" ||
-		instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil ||
-		!slices.Contains(strings.Split(instance.Events, ","), event_types.MESSAGE) {
+		instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil {
 		return false
 	}
 	switch instance.DisconnectReason {
@@ -3008,6 +3016,11 @@ func canResumeQRSession(instance *instance_model.Instance, jid string) bool {
 	}
 }
 
+func hasQRMessageSubscription(instance *instance_model.Instance) bool {
+	events := strings.Split(instance.Events, ",")
+	return slices.Contains(events, event_types.MESSAGE) || slices.Contains(events, "ALL")
+}
+
 func (w *whatsmeowService) usesReceiptStore(instance *instance_model.Instance) bool {
 	return !instance.PendingPairingCheckpoint.IsLegacyWrite() &&
 		(instance.HasQRAuthProof() || (w.config.QRPairingReceipts && instance.Jid == ""))
@@ -3017,7 +3030,15 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
 	}
-	instance, err := w.instanceRepository.GetInstanceByID(instanceId)
+	var instance *instance_model.Instance
+	var err error
+	if resumeJID == "" {
+		instance, err = w.instanceRepository.GetInstanceByID(instanceId)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		instance, err = w.instanceRepository.GetInstanceByIDContext(ctx, instanceId)
+		cancel()
+	}
 	if err != nil {
 		return err
 	}
@@ -3036,8 +3057,10 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 			return instance_repository.ErrInstanceWebhookConflict
 		}
 	}
+	resumeWithMessages := resumeJID != "" && expectedWebhook != ""
 	if resumeJID != "" && (!canResumeQRSession(instance, resumeJID) ||
-		strings.TrimSpace(w.config.ClientName) == "" || instance.ClientName != w.config.ClientName) {
+		strings.TrimSpace(w.config.ClientName) == "" || instance.ClientName != w.config.ClientName ||
+		resumeWithMessages && !hasQRMessageSubscription(instance)) {
 		return ErrQRSessionUnavailable
 	}
 	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(instance) {
@@ -3113,11 +3136,12 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 	}
 
 	clientData := &ClientData{
-		resumeJID:     resumeJID,
-		Instance:      instance,
-		Subscriptions: subscribedEvents,
-		Phone:         "",
-		IsProxy:       w.config.ProxyHost != "",
+		resumeWithMessages: resumeWithMessages,
+		resumeJID:          resumeJID,
+		Instance:           instance,
+		Subscriptions:      subscribedEvents,
+		Phone:              "",
+		IsProxy:            w.config.ProxyHost != "",
 	}
 
 	if instance.Proxy != "" {

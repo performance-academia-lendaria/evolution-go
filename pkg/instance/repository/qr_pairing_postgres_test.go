@@ -477,7 +477,7 @@ func TestForceDeletionOfReservationDoesNotScheduleCredentialRemoval(t *testing.T
 }
 
 func TestLegacyResumeRefusesAmbiguousCompanionOnPostgres(t *testing.T) {
-	repo := NewInstanceRepository(newQRPostgresTestDB(t))
+	repo := NewInstanceRepository(openQRPostgresTestDB(t, "resume_"+strings.ReplaceAll(uuid.NewString(), "-", "")))
 	const jid = "15550001838:2@s.whatsapp.net"
 	selected := instance_model.Instance{
 		Id: uuid.NewString(), Name: "selected", Token: uuid.NewString(),

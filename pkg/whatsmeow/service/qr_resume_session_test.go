@@ -26,7 +26,7 @@ func (*resumeTestRepository) WithQRLegacyDevice(_ context.Context, _ *instance_m
 	return read()
 }
 
-func (r *resumeTestRepository) GetInstanceByIDContext(_ context.Context, id string) (*instance_model.Instance, error) {
+func (r *reconnectTestRepository) GetInstanceByIDContext(_ context.Context, id string) (*instance_model.Instance, error) {
 	return r.GetInstanceByID(id)
 }
 
@@ -52,6 +52,15 @@ func TestResumeQRSessionRefusesRevocationAndDifferentIdentity(t *testing.T) {
 	instance.PendingPairingJID = new(string)
 	if err := w.ResumeQRSession(instance.Id, callback, jid); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("pending replacement: %v", err)
+	}
+}
+
+func TestQRMessageSubscriptionIncludesAll(t *testing.T) {
+	if !hasQRMessageSubscription(&instance_model.Instance{Events: "CONNECTION,ALL"}) {
+		t.Fatal("ALL delivers messages")
+	}
+	if hasQRMessageSubscription(&instance_model.Instance{Events: "CONNECTION"}) {
+		t.Fatal("connection events alone do not deliver messages")
 	}
 }
 

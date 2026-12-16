@@ -21,19 +21,21 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID string
 	if err != nil {
 		return err
 	}
-	_, err = w.qualifySavedQRSession(ctx, current, current.Jid)
+	_, err = w.qualifySavedQRSession(ctx, current, current.Jid, true)
 	return err
 }
 
 // qualifySavedQRSession runs after any previous worker has retired. At that
 // point its late logout writes are visible and the caller still holds lifecycle.
-func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *instance_model.Instance, jid string) (*instance_model.Instance, error) {
-	current, err := w.instanceRepository.GetInstanceByID(expected.Id)
+func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *instance_model.Instance, jid string, requireMessages bool) (*instance_model.Instance, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	current, err := w.instanceRepository.GetInstanceByIDContext(ctx, expected.Id)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(w.config.ClientName) == "" || current.ClientName != w.config.ClientName ||
-		!canResumeQRSession(current, jid) {
+		!canResumeQRSession(current, jid) || requireMessages && !hasQRMessageSubscription(current) {
 		return nil, ErrQRSessionUnavailable
 	}
 	if current.Webhook != expected.Webhook {
@@ -42,8 +44,6 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 	if current.Events != expected.Events || current.Proxy != expected.Proxy {
 		return nil, ErrQRPairingPending
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
 	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(current) {
 		return nil, ErrQRPairingPending
 	}
