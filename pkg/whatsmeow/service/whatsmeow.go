@@ -164,6 +164,9 @@ type savedSessionBinding struct {
 	jid              string
 	fingerprint      string
 	proxyFingerprint string
+	webhook          string
+	events           string
+	requireMessages  bool
 }
 
 // clientRun is published before asynchronous store/connection initialization.
@@ -692,6 +695,15 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			old.pairingGate.Unlock()
 			select {
 			case <-old.stopped:
+				if !live && cd.Instance.Connected {
+					writeCtx, release := context.WithTimeout(admission, qrStateWriteTimeout)
+					err := w.instanceRepository.UpdateDisconnectedContext(writeCtx, cd.Instance.Id, false)
+					release()
+					if err != nil {
+						cancel()
+						return err
+					}
+				}
 				w.starts.CompareAndDelete(cd.Instance.Id, old)
 				continue
 			case <-admission.Done():
@@ -746,6 +758,7 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 		}
 		run.resumeBinding.Store(&savedSessionBinding{
 			jid: cd.resumeJID, fingerprint: cd.resumeCredentialFingerprint, proxyFingerprint: cd.resumeProxyFingerprint,
+			webhook: cd.Instance.Webhook, events: cd.Instance.Events, requireMessages: cd.resumeWithMessages,
 		})
 	}
 	go w.runClient(cd, run)
@@ -915,28 +928,15 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			w.myClientPointer.DeleteIf(cd.Instance.Id, mycli)
 		}
 	}()
-	published := func() bool {
-		var latest *instance_model.Instance
-		if run.resumeJID != "" {
-			proofCtx, release := context.WithTimeout(clientCtx, qrStateWriteTimeout)
-			defer release()
-			if err := w.lockQRInstance(proofCtx, cd.Instance.Id); err != nil {
-				return false
-			}
-			defer w.lifecycles.Unlock(cd.Instance.Id)
-			var err error
-			latest, err = w.instanceRepository.GetInstanceByIDContext(proofCtx, cd.Instance.Id)
-			if err != nil || latest.ClientName != w.config.ClientName {
-				return false
-			}
-		}
+	publish := func(latest *instance_model.Instance) bool {
 		run.dataMu.Lock()
 		defer run.dataMu.Unlock()
 		cd = run.data
 		if latest != nil && (!canResumeQRSession(latest, run.resumeJID) ||
 			binding == nil || qrauth.Fingerprint(deviceStore) != binding.fingerprint ||
 			!w.matchesSavedProxy(latest, binding.proxyFingerprint) ||
-			(cd.resumeWithMessages && !w.hasQRWebhookDelivery(latest)) ||
+			(binding.requireMessages && !w.hasQRWebhookDelivery(latest)) ||
+			latest.Webhook != binding.webhook || latest.Events != binding.events ||
 			latest.Webhook != cd.Instance.Webhook || latest.Events != cd.Instance.Events ||
 			latest.Proxy != cd.Instance.Proxy || latest.RabbitmqEnable != cd.Instance.RabbitmqEnable ||
 			latest.NatsEnable != cd.Instance.NatsEnable || latest.WebSocketEnable != cd.Instance.WebSocketEnable) {
@@ -1127,6 +1127,30 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		w.myClientPointer.Set(cd.Instance.Id, mycli)
 
 		return true
+	}
+	published := func() bool {
+		if run.resumeJID == "" {
+			return publish(nil)
+		}
+		proofCtx, release := context.WithTimeout(clientCtx, qrStateWriteTimeout)
+		defer release()
+		if err := w.lockQRInstance(proofCtx, cd.Instance.Id); err != nil {
+			return false
+		}
+		defer w.lifecycles.Unlock(cd.Instance.Id)
+		latest, err := w.instanceRepository.GetInstanceByIDContext(proofCtx, cd.Instance.Id)
+		if err != nil || latest.ClientName != w.config.ClientName {
+			return false
+		}
+		if latest.HasQRAuthProof() {
+			return publish(latest)
+		}
+		accepted := false
+		err = w.instanceRepository.WithQRLegacyDevice(proofCtx, latest, func() error {
+			accepted = publish(latest)
+			return nil
+		})
+		return err == nil && accepted
 	}()
 	if !published {
 		return
