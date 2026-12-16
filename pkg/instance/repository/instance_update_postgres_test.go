@@ -212,8 +212,19 @@ func TestSavedQRLegacyConfirmationRequiresCurrentAssignment(t *testing.T) {
 		t.Fatalf("rejected confirmation changed online state: %v", err)
 	}
 
+	renewed := "https://receiver.example.test/new-callback"
+	if err := db.Model(&instance_model.Instance{}).Where("id = ?", id).Update("webhook", renewed).Error; err != nil {
+		t.Fatal(err)
+	}
+	err = repository.WithQRLegacyDevice(t.Context(), &instance, func(*instance_model.Instance) error {
+		t.Fatal("a credential read with the old callback passed verification")
+		return nil
+	})
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("credential read with a stale callback returned %v", err)
+	}
 	err = repository.ConfirmQRLegacySession(t.Context(), &instance, func(locked *instance_model.Instance) error {
-		if locked.Id != id || locked.Jid != instance.Jid || locked.Webhook != instance.Webhook || locked.Connected {
+		if locked.Id != id || locked.Jid != instance.Jid || locked.Webhook != renewed || locked.Connected {
 			t.Fatal("unexpected assignment under the lock")
 		}
 		return nil
@@ -223,7 +234,7 @@ func TestSavedQRLegacyConfirmationRequiresCurrentAssignment(t *testing.T) {
 	}
 	current, err = repository.GetInstanceByID(id)
 	if err != nil || !current.Connected || current.DisconnectReason != "" || current.Jid != instance.Jid ||
-		current.Webhook != instance.Webhook || current.Events != instance.Events || current.HasQRAuthProof() {
+		current.Webhook != renewed || current.Events != instance.Events || current.HasQRAuthProof() {
 		t.Fatalf("confirmation failed or changed the scoped assignment: %v", err)
 	}
 }

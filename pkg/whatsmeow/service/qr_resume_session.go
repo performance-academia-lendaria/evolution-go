@@ -411,7 +411,7 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 	}
 	if current.run == old && current.WAClient == socket && socket.IsLoggedIn() &&
 		old.receiptSession == nil && !cd.Instance.HasQRAuthProof() && !cd.Instance.Connected {
-		if err := w.confirmSavedLegacySession(ctx, current, cd.Instance, binding); err != nil {
+		if _, err := w.confirmSavedLegacySession(ctx, current, cd.Instance, binding, false); err != nil {
 			return false, err
 		}
 	}
@@ -432,17 +432,31 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 	return err == nil, err
 }
 
+type savedLegacyConnection struct {
+	binding  *savedSessionBinding
+	current  func() bool
+	delivery *instance_model.Instance
+}
+
 // The receipt-backed worker owns its own connected-state writer. The legacy
 // writer verifies the runtime again while the exact assignment is locked.
-func (w *whatsmeowService) confirmSavedLegacySession(ctx context.Context, client *MyClient, assignment *instance_model.Instance, binding *savedSessionBinding) error {
+func (w *whatsmeowService) confirmSavedLegacySession(ctx context.Context, client *MyClient, assignment *instance_model.Instance, binding *savedSessionBinding, currentDelivery bool) (*savedLegacyConnection, error) {
 	ctx, cancel := context.WithTimeout(ctx, qrStateWriteTimeout)
 	defer cancel()
 	id := assignment.Id
-	return w.instanceRepository.ConfirmQRLegacySession(ctx, assignment, func(current *instance_model.Instance) error {
+	var verified *savedLegacyConnection
+	err := w.instanceRepository.ConfirmQRLegacySession(ctx, assignment, func(current *instance_model.Instance) error {
 		if !canResumeQRSession(current, binding.jid) {
 			return ErrQRSessionUnavailable
 		}
-		if binding.routing != savedQRRouting(current) {
+		routing := savedQRRouting(current)
+		if currentDelivery {
+			// A settings change can replace delivery for the same companion
+			// while it authenticates. It cannot change the live socket's proxy.
+			if routing.proxy != binding.routing.proxy {
+				return ErrQRSessionUnavailable
+			}
+		} else if routing != binding.routing {
 			return instance_repository.ErrInstanceWebhookConflict
 		}
 		run, _ := w.starts.Load(id)
@@ -457,16 +471,26 @@ func (w *whatsmeowService) confirmSavedLegacySession(ctx context.Context, client
 		if fingerprint != binding.fingerprint {
 			return ErrQRSessionUnavailable
 		}
+		verified = &savedLegacyConnection{binding: binding, current: stillCurrent, delivery: webhookDeliverySettings(current)}
 		return nil
 	})
+	return verified, err
 }
 
-func (mycli *MyClient) confirmSavedLegacyConnected(binding *savedSessionBinding) error {
+func (mycli *MyClient) confirmSavedLegacyConnected(binding *savedSessionBinding) (*savedLegacyConnection, error) {
 	w := mycli.service.(*whatsmeowService)
 	assignment := &instance_model.Instance{
-		Id: mycli.userID, ClientName: w.config.ClientName, Jid: binding.jid, Webhook: binding.routing.webhook,
+		Id: mycli.userID, ClientName: w.config.ClientName, Jid: binding.jid,
 	}
-	return w.confirmSavedLegacySession(mycli.run.ctx, mycli, assignment, binding)
+	return w.confirmSavedLegacySession(mycli.run.ctx, mycli, assignment, binding, true)
+}
+
+func (mycli *MyClient) savedLegacyConnectionLive(verified *savedLegacyConnection) bool {
+	if !verified.current() {
+		return false
+	}
+	connected, observed := mycli.run.probeSocket(mycli.run.ctx, mycli.WAClient)
+	return observed && connected && verified.current()
 }
 
 func retryableSavedLegacyConfirmation(err error) bool {
@@ -496,9 +520,9 @@ func (mycli *MyClient) retrySavedLegacyConnected(binding *savedSessionBinding, e
 			if !connected {
 				return
 			}
-			err := mycli.confirmSavedLegacyConnected(binding)
+			verified, err := mycli.confirmSavedLegacyConnected(binding)
 			if err == nil {
-				mycli.handleEventWithLegacyConfirmation(evt, "", nil, binding)
+				mycli.handleEventWithLegacyConfirmation(evt, "", nil, verified)
 				return
 			}
 			if !retryableSavedLegacyConfirmation(err) {

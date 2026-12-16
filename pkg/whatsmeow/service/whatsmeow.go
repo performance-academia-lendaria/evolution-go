@@ -1604,7 +1604,7 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 	mycli.handleEventWithLegacyConfirmation(rawEvt, confirmedJID, logoutDispatched, nil)
 }
 
-func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJID string, logoutDispatched *bool, confirmedSaved *savedSessionBinding) {
+func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJID string, logoutDispatched *bool, confirmedSaved *savedLegacyConnection) {
 	if !mycli.waitForQRRemoval() {
 		return
 	}
@@ -1615,6 +1615,7 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 	postMap := make(map[string]interface{})
 	postMap["data"] = rawEvt
 	doWebhook := false
+	var legacyConnection *savedLegacyConnection
 
 	switch evt := rawEvt.(type) {
 	case *events.QR:
@@ -1645,28 +1646,31 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 			}
 		}
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] events.Connected to Whatsapp for user '%s'", mycli.userID, mycli.WAClient.Store.PushName)
-		savedCredential := false
 		if mycli.run != nil && mycli.run.receiptSession == nil && confirmedJID == "" {
 			binding := mycli.run.resumeBinding.Load()
 			if confirmedSaved != nil {
-				if binding == nil || *confirmedSaved != *binding || mycli.run.ctx.Err() != nil {
+				if binding == nil || *confirmedSaved.binding != *binding {
 					return
 				}
-				savedCredential = true
+				legacyConnection = confirmedSaved
 			} else if binding != nil && (authenticated || len(mycli.WAClient.Store.PushName) > 0) {
 				if mycli.run.connectedRetry.Load() {
 					return
 				}
-				if err := mycli.confirmSavedLegacyConnected(binding); err != nil {
+				verified, err := mycli.confirmSavedLegacyConnected(binding)
+				if err != nil {
 					if authenticated && retryableSavedLegacyConfirmation(err) && mycli.run.connectedRetry.CompareAndSwap(false, true) {
 						go mycli.retrySavedLegacyConnected(binding, rawEvt.(*events.Connected))
 					}
 					return
 				}
-				savedCredential = true
+				legacyConnection = verified
 			}
 		}
-		if len(mycli.WAClient.Store.PushName) > 0 || savedCredential ||
+		if legacyConnection != nil && !mycli.savedLegacyConnectionLive(legacyConnection) {
+			return
+		}
+		if len(mycli.WAClient.Store.PushName) > 0 || legacyConnection != nil ||
 			(authenticated && mycli.run != nil && mycli.run.pairingSaved.Load()) {
 			doWebhook = true
 			postMap["event"] = "Connected"
@@ -1736,7 +1740,7 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 
 			if confirmedJID != "" {
 				mycli.updateCachedPairingJID(confirmedJID)
-			} else if !savedCredential {
+			} else if legacyConnection == nil {
 				mycli.Instance.Connected = true
 				mycli.Instance.DisconnectReason = ""
 				err = mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)
@@ -2903,7 +2907,14 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 		dataSize := len(values)
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING WEBHOOK ===== Event: %s, Queue: %s, DataSize: %d bytes", mycli.userID, eventType, queueName, dataSize)
 
-		go mycli.callQRGuardedWebhook(queueName, values)
+		if legacyConnection != nil {
+			if !mycli.savedLegacyConnectionLive(legacyConnection) {
+				return
+			}
+			go mycli.callQRGuardedWebhookWithSettings(queueName, values, legacyConnection.delivery)
+		} else {
+			go mycli.callQRGuardedWebhook(queueName, values)
+		}
 
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending to global queues - Event: %s, AMQP: %v, NATS: %v", mycli.userID, eventType, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)

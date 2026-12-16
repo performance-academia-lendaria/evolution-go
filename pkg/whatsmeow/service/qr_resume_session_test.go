@@ -913,9 +913,13 @@ func TestResumeDoesNotConfirmOnlineFromTentativeWorker(t *testing.T) {
 
 type resumeDisconnectProducer struct {
 	delivered chan string
+	target    chan string
 }
 
-func (p resumeDisconnectProducer) Produce(queue string, _ []byte, _, _ string) error {
+func (p resumeDisconnectProducer) Produce(queue string, _ []byte, target, _ string) error {
+	if p.target != nil {
+		p.target <- target
+	}
 	p.delivered <- queue
 	return nil
 }
@@ -1185,14 +1189,29 @@ func TestLiveProxyRetirementDoesNotReportItsOwnSocketClose(t *testing.T) {
 	}
 }
 
-func TestSavedLegacyConnectedRetriesTransientConfirmationOnSameSocket(t *testing.T) {
+func newSavedLegacyConnectedFixture(t *testing.T) (*whatsmeowService, *MyClient, *instance_model.Instance, *resumeTestRepository, *socket.FrameSocket, <-chan string) {
+	t.Helper()
 	w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
 	sdk := run.socket.Load()
-	authenticateResumeFixture(t, sdk)
+	frame := authenticateResumeFixture(t, sdk)
 	run.connectFinished.Store(true)
-	run.pairedJID.Store(&instance.Jid)
-	run.resumeBinding.Store((&ClientData{Instance: instance, resumeJID: instance.Jid,
+	jid := instance.Jid
+	run.pairedJID.Store(&jid)
+	run.resumeBinding.Store((&ClientData{Instance: instance, resumeJID: jid,
 		resumeCredentialFingerprint: qrauth.Fingerprint(sdk.Store), resumeWithMessages: true}).savedQRBinding())
+	runtime := &MyClient{service: w, run: run, ctx: run.ctx, userID: instance.Id, WAClient: sdk,
+		Instance: instance, instanceRepository: repo, loggerWrapper: w.loggerWrapper, config: w.config, userInfoCache: w.userInfoCache}
+	w.myClientPointer.Set(instance.Id, runtime)
+	w.clientPointer.Set(instance.Id, sdk)
+	delivered := make(chan string, 2)
+	w.webhookProducer = resumeDisconnectProducer{delivered: delivered}
+	runtime.registerSocketHandlers()
+	t.Cleanup(sdk.RemoveEventHandlers)
+	return w, runtime, instance, repo, frame, delivered
+}
+
+func TestSavedLegacyConnectedRetriesTransientConfirmationOnSameSocket(t *testing.T) {
+	w, runtime, instance, repo, _, delivered := newSavedLegacyConnectedFixture(t)
 	var attempts atomic.Int32
 	w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
 		if attempts.Add(1) == 1 {
@@ -1200,14 +1219,7 @@ func TestSavedLegacyConnectedRetriesTransientConfirmationOnSameSocket(t *testing
 		}
 		return verify(instance)
 	}}
-	runtime := &MyClient{service: w, run: run, ctx: run.ctx, userID: instance.Id, WAClient: sdk,
-		Instance: instance, instanceRepository: w.instanceRepository, loggerWrapper: w.loggerWrapper, config: w.config, userInfoCache: w.userInfoCache}
-	w.myClientPointer.Set(instance.Id, runtime)
-	w.clientPointer.Set(instance.Id, sdk)
-	delivered := make(chan string, 2)
-	w.webhookProducer = resumeDisconnectProducer{delivered: delivered}
-	runtime.registerSocketHandlers()
-	defer sdk.RemoveEventHandlers()
+	sdk := runtime.WAClient
 	sdk.DangerousInternals().DispatchEvent(&events.Connected{})
 	sdk.DangerousInternals().DispatchEvent(&events.Connected{})
 	select {
@@ -1218,13 +1230,86 @@ func TestSavedLegacyConnectedRetriesTransientConfirmationOnSameSocket(t *testing
 	case <-time.After(2500 * time.Millisecond):
 		t.Fatalf("online confirmation was not recovered, attempts=%d", attempts.Load())
 	}
-	if worker, _ := w.starts.Load(instance.Id); worker != run || !sdk.IsConnected() {
+	if worker, _ := w.starts.Load(instance.Id); worker != runtime.run || !sdk.IsConnected() {
 		t.Fatal("transient confirmation replaced the socket")
 	}
 	select {
 	case queue := <-delivered:
 		t.Fatalf("retry published the same confirmation twice: %q", queue)
 	case <-time.After(40 * time.Millisecond):
+	}
+}
+
+func TestSavedLegacyConnectedUsesSettingsUpdatedBeforeSDKEvent(t *testing.T) {
+	for _, apply := range []bool{false, true} {
+		name := "committed before runtime refresh"
+		if apply {
+			name = "already applied"
+		}
+		t.Run(name, func(t *testing.T) {
+			w, runtime, instance, repo, _, delivered := newSavedLegacyConnectedFixture(t)
+			configured := *instance
+			configured.Webhook = "https://receiver.example.test/renewed"
+			configured.Events = "ALL"
+			repo.get = func(string) (*instance_model.Instance, error) { return &configured, nil }
+			w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+				if err := verify(&configured); err != nil {
+					return err
+				}
+				configured.Connected = true
+				return nil
+			}}
+			target := make(chan string, 1)
+			producer := w.webhookProducer.(resumeDisconnectProducer)
+			producer.target = target
+			w.webhookProducer = producer
+			if apply {
+				if err := w.StartConfiguredInstance(instance.Id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runtime.WAClient.DangerousInternals().DispatchEvent(&events.Connected{})
+			if !configured.Connected {
+				t.Fatal("authoritative delivery settings changed while the existing legacy socket was authenticating")
+			}
+			select {
+			case queue := <-delivered:
+				destination := <-target
+				if queue != instance.Id+".connected" || destination != configured.Webhook {
+					t.Fatalf("unexpected notification %q to %q", queue, destination)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("the same socket failed to publish Connected after updating settings")
+			}
+		})
+	}
+}
+
+func TestSavedLegacyConnectedRetrySuppressesSocketClosedBeforeCommitReturns(t *testing.T) {
+	w, runtime, instance, repo, frame, delivered := newSavedLegacyConnectedFixture(t)
+	var attempts atomic.Int32
+	closed := make(chan struct{})
+	w.instanceRepository = &onlineReuseRepository{resumeTestRepository: repo, confirm: func(_ *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+		if attempts.Add(1) == 1 {
+			return context.DeadlineExceeded
+		}
+		if err := verify(instance); err != nil {
+			return err
+		}
+		frame.Close(0)
+		close(closed)
+		return nil
+	}}
+	runtime.WAClient.DangerousInternals().DispatchEvent(&events.Connected{})
+	select {
+	case <-closed:
+	case <-time.After(2500 * time.Millisecond):
+		t.Fatal("fixture did not close the socket after scoped verification")
+	}
+	select {
+	case queue := <-delivered:
+		t.Fatalf("a closed socket published %q after retry", queue)
+	case <-time.After(60 * time.Millisecond):
 	}
 }
 

@@ -64,8 +64,15 @@ func (mycli *MyClient) webhookDeliveryInstance() *instance_model.Instance {
 }
 
 func (mycli *MyClient) callQRGuardedWebhook(queue string, data []byte) {
+	mycli.callQRGuardedWebhookWithSettings(queue, data, nil)
+}
+
+func (mycli *MyClient) callQRGuardedWebhookWithSettings(queue string, data []byte, settings *instance_model.Instance) {
 	if mycli.waitForQRRemoval() {
-		mycli.service.CallWebhook(mycli.webhookDeliveryInstance(), queue, data)
+		if settings == nil {
+			settings = mycli.webhookDeliveryInstance()
+		}
+		mycli.service.CallWebhook(settings, queue, data)
 	}
 }
 
