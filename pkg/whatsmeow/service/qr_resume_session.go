@@ -4,22 +4,26 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
-	event_types "github.com/evolution-foundation/evolution-go/pkg/internal/event_types"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	"github.com/evolution-foundation/evolution-go/pkg/utils"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"gorm.io/gorm"
 )
+
+var ErrQRSessionRoutingUnsupported = errors.New("saved session uses a broker that can block webhook delivery")
 
 func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expectedTarget string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -30,6 +34,9 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 	}
 	if qrResumeTarget(current.Jid, current.Webhook) != expectedTarget {
 		return false, instance_repository.ErrInstanceWebhookConflict
+	}
+	if enabledEventTransport(current.RabbitmqEnable) || enabledEventTransport(current.WebSocketEnable) {
+		return false, ErrQRSessionRoutingUnsupported
 	}
 	current, savedFingerprint, err := w.qualifySavedQRSession(ctx, current, current.Jid, true)
 	if err != nil {
@@ -161,17 +168,41 @@ func (run *clientRun) resumeLiveness(ctx context.Context) (live, observed bool) 
 	return run.probeSocket(ctx, run.socket.Load())
 }
 
+func (w *whatsmeowService) matchesSavedProxy(instance *instance_model.Instance, fingerprint string) bool {
+	if fingerprint == "" {
+		return true
+	}
+	var proxy ProxyConfig
+	if json.Unmarshal([]byte(instance.Proxy), &proxy) != nil || !proxy.Required {
+		return false
+	}
+	return utils.QRProxyFingerprint(w.config.GlobalApiKey, proxy.Host, proxy.Port,
+		proxy.Username, proxy.Password, proxy.Protocol) == fingerprint
+}
+
 func (w *whatsmeowService) hasQRWebhookDelivery(instance *instance_model.Instance) bool {
-	if (instance.RabbitmqEnable == "enabled" || instance.RabbitmqEnable == "true") &&
-		strings.TrimSpace(w.config.AmqpUrl) == "" {
+	// Queue failures can stop the legacy publisher before the webhook.
+	if enabledEventTransport(instance.RabbitmqEnable) || enabledEventTransport(instance.WebSocketEnable) {
 		return false
 	}
 	callback, err := url.Parse(instance.Webhook)
-	return err == nil && (callback.Scheme == "https" || callback.Scheme == "http") &&
-		callback.Hostname() != "" && callback.User == nil &&
-		(instance.Events == "" || hasQRMessageSubscription(instance)) &&
+	if err != nil || (callback.Scheme != "http" && callback.Scheme != "https") ||
+		callback.Hostname() == "" || callback.User != nil {
+		return false
+	}
+	if port := callback.Port(); port != "" {
+		value, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || value == 0 {
+			return false
+		}
+	}
+	return hasQRMessageSubscription(instance) &&
 		webhook_producer.AcceptsSavedCallback(w.config.WebhookSigningOrigin, w.config.WebhookSigningSecret,
 			w.config.WebhookSigningPreviousSecret, instance.Id, callback)
+}
+
+func enabledEventTransport(value string) bool {
+	return value == "enabled" || value == "true"
 }
 
 func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *ClientData) error {
@@ -185,15 +216,7 @@ func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *Client
 	if fingerprint == "" || (cd.resumeCredentialFingerprint != "" && fingerprint != cd.resumeCredentialFingerprint) {
 		return ErrQRSessionUnavailable
 	}
-	if cd.resumeWithMessages && current.Events == "" {
-		if err := w.instanceRepository.RestoreQRMessageSubscription(ctx, current); err != nil {
-			return err
-		}
-		updated := *current
-		updated.Events = event_types.MESSAGE
-		current = &updated
-		cd.Subscriptions = []string{event_types.MESSAGE}
-	}
+
 	cd.resumeCredentialFingerprint = fingerprint
 	cd.Instance = current
 	return ctx.Err()

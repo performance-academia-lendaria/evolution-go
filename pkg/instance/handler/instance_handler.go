@@ -1,6 +1,7 @@
 package instance_handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -252,14 +253,15 @@ func (i *instanceHandler) CheckQRSession(ctx *gin.Context) {
 func (i *instanceHandler) ResumeQRSession(ctx *gin.Context) {
 	id, err := uuid.Parse(ctx.Param("instanceId"))
 	var request struct {
-		WebhookURL string `json:"webhookUrl" binding:"required"`
-		JID        string `json:"jid" binding:"required"`
+		WebhookURL       string `json:"webhookUrl" binding:"required"`
+		JID              string `json:"jid" binding:"required"`
+		ProxyFingerprint string `json:"proxyFingerprint" binding:"omitempty,len=64,hexadecimal"`
 	}
 	if err != nil || ctx.ShouldBindJSON(&request) != nil {
 		ctx.Status(http.StatusBadRequest)
 		return
 	}
-	err = i.instanceService.ResumeQRSession(ctx.Request.Context(), id.String(), request.WebhookURL, request.JID)
+	err = i.instanceService.ResumeQRSession(ctx.Request.Context(), id.String(), request.WebhookURL, request.JID, request.ProxyFingerprint)
 	qrSessionResponse(ctx, err, http.StatusAccepted)
 }
 
@@ -272,7 +274,9 @@ func qrSessionResponse(ctx *gin.Context, err error, success int) {
 	case errors.Is(err, whatsmeow_service.ErrQRSessionUnavailable),
 		errors.Is(err, instance_service.ErrInstanceWebhookConflict):
 		ctx.Status(http.StatusConflict)
-	case errors.Is(err, whatsmeow_service.ErrQRPairingPending):
+	case errors.Is(err, whatsmeow_service.ErrQRSessionRoutingUnsupported):
+		ctx.Status(http.StatusUnprocessableEntity)
+	case errors.Is(err, whatsmeow_service.ErrQRPairingPending), errors.Is(err, context.DeadlineExceeded):
 		ctx.Status(http.StatusServiceUnavailable)
 	default:
 		ctx.Status(instanceErrorStatus(err, http.StatusInternalServerError))
