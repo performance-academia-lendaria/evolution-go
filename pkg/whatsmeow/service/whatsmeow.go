@@ -171,6 +171,7 @@ type savedSessionBinding struct {
 type savedSessionRetirement struct {
 	owner              string
 	jid                string
+	remoteDisconnect   *MyClient
 	disconnectNotified bool // protected by the run's pairingGate
 }
 
@@ -693,8 +694,12 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 				return ErrQRPairingPending
 			}
 			if old.ctx.Err() == nil && !old.qrEnding.Load() && admission.Err() == nil {
-				old.resumeRetirement = &savedSessionRetirement{owner: cd.Instance.ClientName, jid: cd.resumeJID}
-				old.cancel()
+				retirement := &savedSessionRetirement{owner: cd.Instance.ClientName, jid: cd.resumeJID}
+				retirement.remoteDisconnect = w.observeResumeRemoteDisconnect(admission, old, cd.Instance.Id, cd.resumeJID, live)
+				if old.ctx.Err() == nil && admission.Err() == nil {
+					old.resumeRetirement = retirement
+					old.cancel()
+				}
 			}
 			workerMarksOffline := old.resumeRetirement != nil
 			old.pairingGate.Unlock()
@@ -777,14 +782,18 @@ func (w *whatsmeowService) finishClientRun(id string, run *clientRun) {
 	retirement := run.resumeRetirement
 	run.pairingGate.Unlock()
 	if retirement != nil {
-		// The SDK handlers have drained and this generation still owns the slot.
+		// State-writing SDK handlers have drained, and this generation still owns the slot.
 		ctx, cancel := context.WithTimeout(context.Background(), qrStateWriteTimeout)
 		run.resumeRetirementErr = w.instanceRepository.MarkSavedQRDisconnected(ctx, id, retirement.owner, retirement.jid)
 		cancel()
 		if run.resumeRetirementErr != nil {
 			w.loggerWrapper.GetLogger(id).LogWarn("Could not mark the retired saved session offline")
 		}
-		// Drain the socket's final disconnect callback before handing off the slot.
+		// If the SDK's dispatch is still queued, hand off the observed
+		// remote close before releasing this generation's slot.
+		if retirement.remoteDisconnect != nil {
+			retirement.remoteDisconnect.dispatchSocketEvent(&events.Disconnected{})
+		}
 		if socket := run.socket.Load(); socket != nil {
 			socket.RemoveEventHandlers()
 		}
@@ -945,10 +954,10 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			w.clientPointer.DeleteIf(cd.Instance.Id, client)
 			w.killChannel.DeleteIf(cd.Instance.Id, killChan)
 			run.dataMu.Unlock()
-			client.Disconnect()
 			if mycli != nil {
-				mycli.removeSocketHandlers()
+				mycli.disconnectSocket()
 			} else {
+				client.Disconnect()
 				client.RemoveEventHandlers()
 			}
 		}
@@ -1623,10 +1632,13 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		}
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] events.Connected to Whatsapp for user '%s'", mycli.userID, mycli.WAClient.Store.PushName)
 		savedCredential := false
-		if authenticated && mycli.run != nil {
-			binding := mycli.run.resumeBinding.Load()
-			savedCredential = binding != nil && binding.jid == mycli.WAClient.Store.GetJID().String() &&
-				binding.fingerprint == qrauth.Fingerprint(mycli.WAClient.Store)
+		if mycli.run != nil && mycli.run.receiptSession == nil && confirmedJID == "" {
+			if binding := mycli.run.resumeBinding.Load(); binding != nil && (authenticated || len(mycli.WAClient.Store.PushName) > 0) {
+				if err := mycli.confirmSavedLegacyConnected(binding); err != nil {
+					return
+				}
+				savedCredential = true
+			}
 		}
 		if len(mycli.WAClient.Store.PushName) > 0 || savedCredential ||
 			(authenticated && mycli.run != nil && mycli.run.pairingSaved.Load()) {
@@ -1698,7 +1710,7 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 
 			if confirmedJID != "" {
 				mycli.updateCachedPairingJID(confirmedJID)
-			} else {
+			} else if !savedCredential {
 				mycli.Instance.Connected = true
 				mycli.Instance.DisconnectReason = ""
 				err = mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)

@@ -74,7 +74,7 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 		settings := live.deliverySettings.Load()
 		if settings != nil && settings.Webhook == current.Webhook &&
 			hasQRMessageSubscription(settings) && w.hasQRWebhookDelivery(settings) &&
-			receiptDeliveryReady(live.run, current.HasQRAuthProof()) && stillCurrent() {
+			current.Connected && receiptDeliveryReady(live.run, current.HasQRAuthProof()) && stillCurrent() {
 			return true, nil
 		}
 	}
@@ -282,24 +282,35 @@ func (w *whatsmeowService) publishSavedQRSession(ctx context.Context, expected *
 	}
 	defer w.lifecycles.Unlock(expected.Id)
 	accepted := false
-	use := func(current *instance_model.Instance) error {
-		if current.ClientName != w.config.ClientName {
-			return ErrQRSessionUnavailable
-		}
-		if expected.HasQRAuthProof() {
-			if _, err := recoverPromotedQRDevice(proofCtx, devices, current); err != nil {
-				return err
-			}
-		}
+	err := w.withSavedQRPublication(proofCtx, expected, devices, func(current *instance_model.Instance) error {
 		accepted = publish(current)
 		return nil
-	}
+	})
+	return err == nil && accepted
+}
+
+func (w *whatsmeowService) withSavedQRPublication(ctx context.Context, expected *instance_model.Instance, devices *qrauth.DeviceStore, use func(*instance_model.Instance) error) error {
 	withDevice := w.instanceRepository.WithQRLegacyDevice
 	if expected.HasQRAuthProof() {
 		withDevice = w.instanceRepository.WithQRPromotedDevice
 	}
-	err := withDevice(proofCtx, expected, use)
-	return err == nil && accepted
+	return withDevice(ctx, expected, func(current *instance_model.Instance) error {
+		if current.ClientName != w.config.ClientName {
+			return ErrQRSessionUnavailable
+		}
+		if expected.HasQRAuthProof() {
+			if devices == nil {
+				return ErrQRSessionUnavailable
+			}
+			if _, err := recoverPromotedQRDevice(ctx, devices, current); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return use(current)
+	})
 }
 
 func (cd *ClientData) savedQRBinding() *savedSessionBinding {
@@ -392,44 +403,70 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 			return false, nil
 		}
 	}
-	if current != nil && current.run == old && current.WAClient == socket && socket.IsLoggedIn() &&
+	binding := cd.savedQRBinding()
+	if current == nil {
+		old.resumeBinding.Store(binding)
+		old.data = cd
+		return true, nil
+	}
+	if current.run == old && current.WAClient == socket && socket.IsLoggedIn() &&
 		old.receiptSession == nil && !cd.Instance.HasQRAuthProof() && !cd.Instance.Connected {
-		if err := w.confirmReusedLegacySession(ctx, current, cd); err != nil {
+		if err := w.confirmSavedLegacySession(ctx, current, cd.Instance, binding); err != nil {
 			return false, err
 		}
 	}
-	old.resumeBinding.Store(cd.savedQRBinding())
-	if current != nil {
-		current.deliverySettings.Store(webhookDeliverySettings(cd.Instance))
-	} else {
-		old.data = cd
-	}
-	return true, nil
-}
-
-// The receipt-backed worker owns its own connected-state writer. For a legacy
-// worker already online, verify the exact runtime again under the row lock.
-func (w *whatsmeowService) confirmReusedLegacySession(ctx context.Context, client *MyClient, cd *ClientData) error {
-	ctx, cancel := context.WithTimeout(ctx, qrStateWriteTimeout)
+	proofCtx, cancel := context.WithTimeout(ctx, qrStateWriteTimeout)
 	defer cancel()
-	id := cd.Instance.Id
-	return w.instanceRepository.ConfirmQRLegacySession(ctx, cd.Instance, func(current *instance_model.Instance) error {
-		if err := checkSavedQRAssignment(current, cd.Instance); err != nil {
+	err := w.withSavedQRPublication(proofCtx, cd.Instance, old.pairingDevices, func(locked *instance_model.Instance) error {
+		if err := checkSavedQRAssignment(locked, cd.Instance); err != nil {
 			return err
 		}
-		run, _ := w.starts.Load(id)
-		if run != client.run || w.myClientPointer.Get(id) != client || w.clientPointer.Get(id) != client.WAClient {
+		worker, _ := w.starts.Load(cd.Instance.Id)
+		if worker != old || old.ctx.Err() != nil || old.qrEnding.Load() || old.remoteLogout.Load() {
 			return ErrQRPairingPending
 		}
-		fingerprint, stillCurrent, observed := w.snapshotAuthenticatedSession(ctx, id, cd.resumeJID)
+		old.resumeBinding.Store(binding)
+		current.deliverySettings.Store(webhookDeliverySettings(locked))
+		return nil
+	})
+	return err == nil, err
+}
+
+// The receipt-backed worker owns its own connected-state writer. The legacy
+// writer verifies the runtime again while the exact assignment is locked.
+func (w *whatsmeowService) confirmSavedLegacySession(ctx context.Context, client *MyClient, assignment *instance_model.Instance, binding *savedSessionBinding) error {
+	ctx, cancel := context.WithTimeout(ctx, qrStateWriteTimeout)
+	defer cancel()
+	id := assignment.Id
+	return w.instanceRepository.ConfirmQRLegacySession(ctx, assignment, func(current *instance_model.Instance) error {
+		if !canResumeQRSession(current, binding.jid) {
+			return ErrQRSessionUnavailable
+		}
+		if binding.routing != savedQRRouting(current) {
+			return ErrQRPairingPending
+		}
+		run, _ := w.starts.Load(id)
+		if run != client.run || client.run.socket.Load() != client.WAClient ||
+			w.myClientPointer.Get(id) != client || w.clientPointer.Get(id) != client.WAClient {
+			return ErrQRPairingPending
+		}
+		fingerprint, stillCurrent, observed := w.snapshotAuthenticatedSession(ctx, id, binding.jid)
 		if !observed || fingerprint == "" || !stillCurrent() {
 			return ErrQRPairingPending
 		}
-		if fingerprint != cd.resumeCredentialFingerprint {
+		if fingerprint != binding.fingerprint {
 			return ErrQRSessionUnavailable
 		}
 		return nil
 	})
+}
+
+func (mycli *MyClient) confirmSavedLegacyConnected(binding *savedSessionBinding) error {
+	w := mycli.service.(*whatsmeowService)
+	assignment := &instance_model.Instance{
+		Id: mycli.userID, ClientName: w.config.ClientName, Jid: binding.jid, Webhook: binding.routing.webhook,
+	}
+	return w.confirmSavedLegacySession(mycli.run.ctx, mycli, assignment, binding)
 }
 
 func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *ClientData) error {
@@ -452,17 +489,9 @@ func (w *whatsmeowService) prepareSavedQRSession(ctx context.Context, cd *Client
 // Keep Disconnected subscribed while resume retirement drains normal events
 // and saves the old assignment offline. The SDK emits it asynchronously.
 func (mycli *MyClient) registerSocketHandlers() {
-	dispatch := func(event any) bool {
-		mycli.run.observeSocketEvent(event)
-		if mycli.run.receiptSession != nil {
-			return mycli.handleReceiptEvent(event)
-		}
-		mycli.myEventHandler(event)
-		return true
-	}
 	mycli.WAClient.AddEventHandlerWithSuccessStatus(func(event any) bool {
 		if _, disconnected := event.(*events.Disconnected); disconnected {
-			return dispatch(event)
+			return mycli.dispatchSocketEvent(event)
 		}
 		return true
 	})
@@ -470,20 +499,54 @@ func (mycli *MyClient) registerSocketHandlers() {
 		if _, disconnected := event.(*events.Disconnected); disconnected {
 			return true
 		}
-		return dispatch(event)
+		return mycli.dispatchSocketEvent(event)
 	})
 }
 
-func (mycli *MyClient) removeSocketHandlers() {
-	run := mycli.run
-	run.pairingGate.Lock()
-	resuming := run.resumeRetirement != nil
-	run.pairingGate.Unlock()
-	if resuming {
-		mycli.WAClient.RemoveEventHandler(mycli.eventHandlerID)
-	} else {
-		mycli.WAClient.RemoveEventHandlers()
+func (mycli *MyClient) dispatchSocketEvent(event any) bool {
+	mycli.run.observeSocketEvent(event)
+	if mycli.run.receiptSession != nil {
+		return mycli.handleReceiptEvent(event)
 	}
+	mycli.myEventHandler(event)
+	return true
+}
+
+func (mycli *MyClient) disconnectSocket() {
+	run, client := mycli.run, mycli.WAClient
+	run.pairingGate.Lock()
+	retirement := run.resumeRetirement
+	run.pairingGate.Unlock()
+
+	client.Disconnect()
+	if retirement != nil {
+		client.RemoveEventHandler(mycli.eventHandlerID)
+	} else {
+		client.RemoveEventHandlers()
+	}
+}
+
+// The SDK can close the transport as a result of cancelling its context.
+// Identify an already-closed, unexpected socket before we cancel that context.
+func (w *whatsmeowService) observeResumeRemoteDisconnect(ctx context.Context, run *clientRun, id, jid string, live bool) *MyClient {
+	paired, socket := run.pairedJID.Load(), run.socket.Load()
+	if !run.connectFinished.Load() || paired == nil || *paired != jid || socket == nil {
+		return nil
+	}
+	current := w.myClientPointer.Get(id)
+	if current == nil || current.run != run || current.WAClient != socket {
+		return nil
+	}
+	if live {
+		connected, observed := run.probeSocket(ctx, socket)
+		if !observed || connected {
+			return nil
+		}
+	}
+	if socket.DangerousInternals().IsExpectedDisconnect() {
+		return nil
+	}
+	return current
 }
 
 func (mycli *MyClient) claimSocketDisconnect() (notify, reconnect bool) {
@@ -499,7 +562,7 @@ func (mycli *MyClient) claimSocketDisconnect() (notify, reconnect bool) {
 		return claimed, claimed
 	}
 	retirement := run.resumeRetirement
-	if retirement == nil || retirement.disconnectNotified || run.socket.Load() != mycli.WAClient {
+	if retirement == nil || retirement.remoteDisconnect != mycli || retirement.disconnectNotified || run.socket.Load() != mycli.WAClient {
 		return false, false
 	}
 	w, ok := mycli.service.(*whatsmeowService)

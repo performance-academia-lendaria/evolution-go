@@ -117,11 +117,11 @@ func (i *instanceRepository) WithQRLegacyDevice(ctx context.Context, expected *i
 
 func (i *instanceRepository) ConfirmQRLegacySession(ctx context.Context, expected *instance_model.Instance, verify func(*instance_model.Instance) error) error {
 	return i.withQRLegacyDevice(ctx, expected, "UPDATE", func(tx *gorm.DB, current *instance_model.Instance) error {
-		if err := verify(current); err != nil || current.Connected {
+		if err := verify(current); err != nil || (current.Connected && current.DisconnectReason == "" && current.Qrcode == "") {
 			return err
 		}
 		return updateExistingInstance(tx.Model(&instance_model.Instance{}).Where("id = ?", current.Id).
-			Updates(map[string]any{"connected": true, "disconnect_reason": ""}))
+			Updates(map[string]any{"connected": true, "disconnect_reason": "", "qrcode": ""}))
 	})
 }
 
