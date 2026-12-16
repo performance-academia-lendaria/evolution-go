@@ -28,9 +28,13 @@ import (
 
 type resumeTestRepository struct {
 	reconnectTestRepository
+	legacyRead func(*instance_model.Instance, func(*instance_model.Instance) error) error
 }
 
-func (*resumeTestRepository) WithQRLegacyDevice(_ context.Context, current *instance_model.Instance, read func(*instance_model.Instance) error) error {
+func (r *resumeTestRepository) WithQRLegacyDevice(_ context.Context, current *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	if r.legacyRead != nil {
+		return r.legacyRead(current, read)
+	}
 	return read(current)
 }
 
@@ -85,6 +89,34 @@ func TestSavedSessionPublicationUsesLockedLegacyRouting(t *testing.T) {
 		return sameSavedQRRouting(current, instance)
 	}) {
 		t.Fatal("the proxy rotated before the repository locked the assignment")
+	}
+}
+
+func TestSavedSessionPublishesLatestAdvancedSettings(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	w.killChannel = new(runtime_registry.Map[chan bool])
+	run.data = &ClientData{Instance: instance, resumeJID: instance.Jid, resumeWithMessages: true,
+		resumeCredentialFingerprint: qrauth.Fingerprint(run.socket.Load().Store)}
+	run.resumeBinding.Store(run.data.savedQRBinding())
+	var reads int
+	repo.legacyRead = func(expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+		reads++
+		current := *expected
+		current.IgnoreGroups = true
+		err := read(&current)
+		if reads == 2 {
+			// The publication callback has run, but the socket has not dialed.
+			run.cancel()
+			published := w.myClientPointer.Get(instance.Id)
+			if published == nil || !published.Instance.IgnoreGroups {
+				t.Error("the resumed client did not use the settings read under the assignment lock")
+			}
+		}
+		return err
+	}
+	w.runClient(run.data, run)
+	if reads != 2 {
+		t.Fatalf("expected credential read and publication check, got %d reads", reads)
 	}
 }
 
@@ -144,7 +176,7 @@ func TestResumeQRSessionWithMissingSavedDeviceDoesNotStartPairing(t *testing.T) 
 		clientPointer: new(runtime_registry.Map[*whatsmeow.Client]),
 		userInfoCache: cache.New(cache.NoExpiration, 0),
 	}
-	w.instanceRepository = &resumeTestRepository{reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+	w.instanceRepository = &resumeTestRepository{reconnectTestRepository: reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 		return instance, nil
 	}}}
 	instance.Webhook = "disabled"
@@ -235,7 +267,7 @@ func savedSessionWorker(t *testing.T, subscriptions string) (*whatsmeowService, 
 		Id: "resume", Jid: jid.String(), Events: subscriptions,
 		Webhook: "https://receiver.example.test/inbound", ClientName: cfg.ClientName,
 	}
-	repo := &resumeTestRepository{reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
+	repo := &resumeTestRepository{reconnectTestRepository: reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 		snapshot := *instance
 		return &snapshot, nil
 	}}}
@@ -321,6 +353,14 @@ func TestUndecryptableMessageDoesNotRedialAuthenticatedClient(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("the reconnect did not retire the old worker")
+	}
+	deadline := time.After(time.Second)
+	for run.autoReconnectPending.Load() {
+		select {
+		case <-deadline:
+			t.Fatal("the event's reconnect did not finish")
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 

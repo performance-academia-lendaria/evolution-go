@@ -77,10 +77,12 @@ func TestResumeQRSessionRequiresAdminAndExactTarget(t *testing.T) {
 		svc.id != id || svc.callback != callback || svc.jid != jid {
 		t.Fatalf("unexpected resumption result: %d", result)
 	}
-	svc.err = whatsmeow_service.ErrQRPairingPending
-	if result := send(id, cfg.GlobalApiKey, payload); result != http.StatusServiceUnavailable ||
-		!strings.Contains(lastBody, "EVOLUTION_GO_RESUME_NOT_ADMITTED") {
-		t.Fatalf("a request blocked before admission should return a retryable outcome: %d %s", result, lastBody)
+	for _, failure := range []error{whatsmeow_service.ErrQRPairingPending, whatsmeow_service.ErrWAVersionNotReady} {
+		svc.err = failure
+		if result := send(id, cfg.GlobalApiKey, payload); result != http.StatusServiceUnavailable ||
+			!strings.Contains(lastBody, "EVOLUTION_GO_RESUME_NOT_ADMITTED") {
+			t.Fatalf("%v before admission should return a retryable outcome: %d %s", failure, result, lastBody)
+		}
 	}
 	svc.err = whatsmeow_service.ErrQRSessionUnavailable
 	if result := send(id, cfg.GlobalApiKey, payload); result != http.StatusConflict {

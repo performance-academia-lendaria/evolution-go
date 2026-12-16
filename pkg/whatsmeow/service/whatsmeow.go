@@ -937,6 +937,12 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			!sameSavedQRRouting(latest, cd.Instance)) {
 			return false
 		}
+		if latest != nil {
+			qualified := *cd
+			qualified.Instance = latest
+			cd = &qualified
+			run.data = cd
+		}
 		if cd.Instance.OsName == "" {
 			cd.Instance.OsName = utils.WhatsAppGetUserOS()
 		}

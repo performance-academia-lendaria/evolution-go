@@ -262,7 +262,8 @@ func (i *instanceHandler) ResumeQRSession(ctx *gin.Context) {
 		return
 	}
 	err = i.instanceService.ResumeQRSession(ctx.Request.Context(), id.String(), request.WebhookURL, request.JID, request.ProxyFingerprint)
-	if errors.Is(err, whatsmeow_service.ErrQRPairingPending) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, whatsmeow_service.ErrQRPairingPending) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, whatsmeow_service.ErrWAVersionNotReady) {
 		ctx.JSON(http.StatusServiceUnavailable, gin.H{"code": "EVOLUTION_GO_RESUME_NOT_ADMITTED"})
 		return
 	}
