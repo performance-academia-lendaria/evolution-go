@@ -1652,3 +1652,86 @@ func TestSavedLegacyConnectedRechecksRouteAfterRemovalFence(t *testing.T) {
 		t.Fatal("the valid current receiver did not get Connected")
 	}
 }
+
+func TestSavedSessionHandshakeInvalidatesPreviousSocketEpoch(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	w.killChannel = new(runtime_registry.Map[chan bool])
+	run.data = &ClientData{Instance: instance, resumeJID: instance.Jid, resumeWithMessages: true,
+		resumeCredentialFingerprint: qrauth.Fingerprint(run.socket.Load().Store)}
+	run.resumeBinding.Store(run.data.savedQRBinding())
+	reads := 0
+	repo.legacyRead = func(expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+		reads++
+		err := read(expected)
+		if reads == 2 {
+			run.cancel() // Exercise the actual SDK hook without dialing WhatsApp.
+			published := w.myClientPointer.Get(instance.Id)
+			if published == nil {
+				t.Fatal("worker did not reach the SDK configuration")
+			}
+			before := run.socketEpoch.Load()
+			if payload := published.WAClient.GetClientPayload(); payload == nil || run.socketEpoch.Load() <= before {
+				t.Error("a new Noise handshake kept the previous socket proof current")
+			}
+		}
+		return err
+	}
+	w.runClient(run.data, run)
+	if reads != 2 {
+		t.Fatalf("expected exact publication, saw %d reads", reads)
+	}
+}
+
+type savedRetirementFailureRepository struct {
+	*resumeTestRepository
+	writeOffline func(string, string, string) error
+}
+
+func (r *savedRetirementFailureRepository) MarkSavedQRDisconnected(_ context.Context, id, owner, jid string) error {
+	return r.writeOffline(id, owner, jid)
+}
+
+func TestResumeRetriesFailedRetirementBeforeReplacingWorker(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
+	previousProxy := "old-proxy"
+	run.socketProxyFingerprint.Store(&previousProxy)
+	instance.Connected = true
+	attempts := 0
+	w.instanceRepository = &savedRetirementFailureRepository{resumeTestRepository: repo, writeOffline: func(id, owner, jid string) error {
+		attempts++
+		if id != instance.Id || owner != instance.ClientName || jid != instance.Jid {
+			t.Fatal("the retry did not preserve the retiring assignment")
+		}
+		if attempts == 1 {
+			return context.DeadlineExceeded
+		}
+		instance.Connected = false
+		return nil
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("expected the previous worker to retire first: %v", err)
+	}
+	w.finishClientRun(instance.Id, run)
+	if attempts != 1 || !instance.Connected {
+		t.Fatal("fixture did not leave a failed offline write")
+	}
+	reads := 0
+	repo.get = func(string) (*instance_model.Instance, error) {
+		reads++
+		snapshot := *instance
+		if reads > 1 {
+			// The replacement proof becomes unavailable after admission.
+			snapshot.DisconnectReason = events.ConnectFailureMainDeviceGone.String()
+		}
+		return &snapshot, nil
+	}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("the replacement must refuse the unavailable credential: %v", err)
+	}
+	if attempts != 2 || instance.Connected {
+		t.Fatalf("failed replacement left the retired assignment online after %d offline writes", attempts)
+	}
+}

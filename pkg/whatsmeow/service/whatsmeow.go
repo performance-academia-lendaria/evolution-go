@@ -648,6 +648,20 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			break
 		}
 		old := previous.(*clientRun)
+		select {
+		case <-old.stopped:
+			if old.resumeRetirementErr != nil {
+				// A stopped generation can still own a failed scoped offline
+				// write. No replacement may dial until it has been retried.
+				if err := w.markRetiredSavedQROffline(admission, cd.Instance.Id, old.resumeRetirement); err != nil {
+					cancel()
+					return err
+				}
+				w.starts.CompareAndDelete(cd.Instance.Id, old)
+				continue
+			}
+		default:
+		}
 		var live bool
 		if cd.resumeWithMessages {
 			var observed bool
@@ -711,8 +725,7 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			select {
 			case <-old.stopped:
 				if old.resumeRetirementErr != nil {
-					cancel()
-					return old.resumeRetirementErr
+					continue
 				}
 				if !workerMarksOffline && retiringJID != "" && (live || cd.Instance.Connected) {
 					writeCtx, release := context.WithTimeout(admission, qrStateWriteTimeout)
@@ -789,9 +802,7 @@ func (w *whatsmeowService) finishClientRun(id string, run *clientRun) {
 	if retirement != nil {
 		if retirement.jid != "" {
 			// State-writing SDK handlers have drained, and this generation still owns the slot.
-			ctx, cancel := context.WithTimeout(context.Background(), qrStateWriteTimeout)
-			run.resumeRetirementErr = w.instanceRepository.MarkSavedQRDisconnected(ctx, id, retirement.owner, retirement.jid)
-			cancel()
+			run.resumeRetirementErr = w.markRetiredSavedQROffline(context.Background(), id, retirement)
 			if run.resumeRetirementErr != nil {
 				w.loggerWrapper.GetLogger(id).LogWarn("Could not mark the retired saved session offline")
 			}
@@ -805,8 +816,16 @@ func (w *whatsmeowService) finishClientRun(id string, run *clientRun) {
 			socket.RemoveEventHandlers()
 		}
 	}
-	w.starts.CompareAndDelete(id, run)
+	if run.resumeRetirementErr == nil {
+		w.starts.CompareAndDelete(id, run)
+	}
 	close(run.stopped)
+}
+
+func (w *whatsmeowService) markRetiredSavedQROffline(ctx context.Context, id string, retirement *savedSessionRetirement) error {
+	ctx, cancel := context.WithTimeout(ctx, qrStateWriteTimeout)
+	defer cancel()
+	return w.instanceRepository.MarkSavedQRDisconnected(ctx, id, retirement.owner, retirement.jid)
 }
 
 func (w *whatsmeowService) recordWorkerDisconnect(ctx context.Context, run *clientRun, instance *instance_model.Instance) error {
@@ -1064,6 +1083,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		// set the instance-specific name without mutating shared state.
 		osName := cd.Instance.OsName
 		client.GetClientPayload = func() *waWa6.ClientPayload {
+			// The SDK invokes this during every Noise handshake, including
+			// a 515 login reconnect that does not emit Disconnected.
+			run.socketEpoch.Add(1)
 			return payloadWithDeviceOS(deviceStore.GetClientPayload(), osName)
 		}
 
