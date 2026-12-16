@@ -64,6 +64,7 @@ type InstanceRepository interface {
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
 	UpdateDisconnectedContext(ctx context.Context, id string, clearEvents bool) error
+	MarkSavedQRDisconnected(ctx context.Context, id, owner, jid string) error
 	UpdateLoggedOut(id, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) (string, error)
 	ResetRejectedPairing(ctx context.Context, instanceID, owner string) error
 	UpdateConnectionSettings(context.Context, *instance_model.Instance, bool) error
@@ -219,6 +220,12 @@ func (i *instanceRepository) UpdateDisconnectedContext(ctx context.Context, id s
 		updates["events"] = ""
 	}
 	return updateExistingInstance(i.db.WithContext(ctx).Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
+}
+
+func (i *instanceRepository) MarkSavedQRDisconnected(ctx context.Context, id, owner, jid string) error {
+	return i.db.WithContext(ctx).Model(&instance_model.Instance{}).
+		Where("id = ? AND client_name = ? AND jid = ? AND pending_pairing_jid IS NULL AND connected", id, owner, jid).
+		Update("connected", false).Error
 }
 
 func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) (string, error) {

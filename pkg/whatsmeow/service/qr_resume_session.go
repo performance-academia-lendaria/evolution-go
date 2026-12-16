@@ -296,14 +296,24 @@ func (w *whatsmeowService) publishSavedQRSession(ctx context.Context, expected *
 func (cd *ClientData) savedQRBinding() *savedSessionBinding {
 	return &savedSessionBinding{
 		jid: cd.resumeJID, fingerprint: cd.resumeCredentialFingerprint, proxyFingerprint: cd.resumeProxyFingerprint,
-		webhook: cd.Instance.Webhook, events: cd.Instance.Events, requireMessages: cd.resumeWithMessages,
+		routing: savedQRRouting(cd.Instance), requireMessages: cd.resumeWithMessages,
+	}
+}
+
+type savedSessionRouting struct {
+	webhook, events, proxy    string
+	rabbitmq, nats, websocket string
+}
+
+func savedQRRouting(instance *instance_model.Instance) savedSessionRouting {
+	return savedSessionRouting{
+		webhook: instance.Webhook, events: instance.Events, proxy: instance.Proxy,
+		rabbitmq: instance.RabbitmqEnable, nats: instance.NatsEnable, websocket: instance.WebSocketEnable,
 	}
 }
 
 func sameSavedQRRouting(current, admitted *instance_model.Instance) bool {
-	return current.Webhook == admitted.Webhook && current.Events == admitted.Events &&
-		current.Proxy == admitted.Proxy && current.RabbitmqEnable == admitted.RabbitmqEnable &&
-		current.NatsEnable == admitted.NatsEnable && current.WebSocketEnable == admitted.WebSocketEnable
+	return savedQRRouting(current) == savedQRRouting(admitted)
 }
 
 func checkSavedQRAssignment(current, admitted *instance_model.Instance) error {
@@ -362,7 +372,7 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 	if binding := old.resumeBinding.Load(); current == nil && binding != nil {
 		// The worker may already have read this binding. Join its original
 		// admission without changing the settings it is about to publish.
-		if !binding.requireMessages || old.data == nil || !sameSavedQRRouting(cd.Instance, old.data.Instance) {
+		if !binding.requireMessages || binding.routing != savedQRRouting(cd.Instance) {
 			return false, ErrQRPairingPending
 		}
 		return true, nil

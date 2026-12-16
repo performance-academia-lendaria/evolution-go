@@ -44,6 +44,10 @@ func (r *resumeTestRepository) UpdateDisconnectedContext(context.Context, string
 	return nil
 }
 
+func (r *resumeTestRepository) MarkSavedQRDisconnected(ctx context.Context, id, _, _ string) error {
+	return r.UpdateDisconnectedContext(ctx, id, false)
+}
+
 func (r *reconnectTestRepository) GetInstanceByIDContext(_ context.Context, id string) (*instance_model.Instance, error) {
 	return r.GetInstanceByID(id)
 }
@@ -332,7 +336,7 @@ func TestResumeQRSessionRetryPreservesPendingDeliveryBinding(t *testing.T) {
 	w, run, instance, _ := savedSessionWorker(t, "MESSAGE,CONNECTION")
 	binding := &savedSessionBinding{
 		jid: instance.Jid, fingerprint: qrauth.Fingerprint(run.socket.Load().Store),
-		webhook: instance.Webhook, events: instance.Events, requireMessages: true,
+		routing: savedQRRouting(instance), requireMessages: true,
 	}
 	run.data = &ClientData{Instance: instance}
 	run.resumeBinding.Store(binding)
@@ -359,6 +363,21 @@ func TestUndecryptableMessageLeavesRetryHandlingToWhatsmeow(t *testing.T) {
 	case <-capture.reconnect:
 		t.Fatal("a message retry must preserve the client's socket and outgoing retry cache")
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestResumeRetryCannotAdoptUpdatedPendingCallback(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	admitted := *instance
+	run.data = &ClientData{Instance: &admitted, resumeJID: instance.Jid, resumeWithMessages: true,
+		resumeCredentialFingerprint: qrauth.Fingerprint(run.socket.Load().Store)}
+	run.resumeBinding.Store(run.data.savedQRBinding())
+	instance.Webhook = "https://replacement.example.test/inbound"
+	if err := w.UpdateInstanceSettings(instance.Id); !errors.Is(err, ErrInstanceRuntimeUnavailable) {
+		t.Fatalf("the new settings are stored but the socket is still pending: %v", err)
+	}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("a retry with a new callback must not join an incompatible worker: %v", err)
 	}
 }
 
@@ -594,13 +613,38 @@ func TestProxyReplacementMarksStoppedWorkerOffline(t *testing.T) {
 		// A Connected handler that had already written while retiring.
 		connected.Store(true)
 		retired.Store(true)
-		close(run.stopped)
+		w.finishClientRun(instance.Id, run)
 	}()
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("replacement must refuse the late logout: %v", err)
 	}
 	if connected.Load() {
 		t.Fatal("the drained worker left the instance marked connected")
+	}
+}
+
+func TestProxyReplacementPersistsOfflineAfterAdmissionTimesOut(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
+	previous := "previous-proxy"
+	run.socketProxyFingerprint.Store(&previous)
+	var connected atomic.Bool
+	connected.Store(true)
+	repo.markDisconnected = func() { connected.Store(false) }
+	admission, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	if err := w.ResumeQRSession(admission, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("retirement should outlive admission: %v", err)
+	}
+	if run.ctx.Err() == nil {
+		t.Fatal("the retiring worker should have been canceled")
+	}
+	// The real worker may drain a Connected handler after the request has left.
+	connected.Store(true)
+	w.finishClientRun(instance.Id, run)
+	if connected.Load() {
+		t.Fatal("worker retirement left stale connectivity after admission timed out")
 	}
 }
 

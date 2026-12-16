@@ -164,9 +164,13 @@ type savedSessionBinding struct {
 	jid              string
 	fingerprint      string
 	proxyFingerprint string
-	webhook          string
-	events           string
+	routing          savedSessionRouting
 	requireMessages  bool
+}
+
+type savedSessionRetirement struct {
+	owner string
+	jid   string
 }
 
 // clientRun is published before asynchronous store/connection initialization.
@@ -185,6 +189,8 @@ type clientRun struct {
 	pairingRetry           atomic.Bool
 	connectedRetry         atomic.Bool
 	pairingGate            sync.Mutex
+	resumeRetirement       *savedSessionRetirement // protected by pairingGate
+	resumeRetirementErr    error                   // read only after stopped closes
 	pairingWrite           sync.Mutex
 	pairingWriteJID        string // protected by pairingWrite
 	restoredPairing        bool   // set before publishing the runtime
@@ -659,9 +665,9 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			current := w.myClientPointer.Get(cd.Instance.Id)
 			var err error
 			if current == nil {
-				if old.resumeBinding.Load() == nil {
+				if binding := old.resumeBinding.Load(); binding == nil {
 					old.data = cd
-				} else if old.data == nil || !sameSavedQRRouting(cd.Instance, old.data.Instance) {
+				} else if binding.routing != savedQRRouting(cd.Instance) {
 					err = ErrQRPairingPending
 				}
 			} else if refreshPublished && (current.ctx == nil || current.ctx.Err() == nil) {
@@ -686,22 +692,18 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 				return ErrQRPairingPending
 			}
 			if old.ctx.Err() == nil && !old.qrEnding.Load() && admission.Err() == nil {
-				if live {
-					writeCtx, release := context.WithTimeout(admission, qrStateWriteTimeout)
-					err := w.instanceRepository.UpdateDisconnectedContext(writeCtx, cd.Instance.Id, false)
-					release()
-					if err != nil {
-						old.pairingGate.Unlock()
-						cancel()
-						return err
-					}
-				}
+				old.resumeRetirement = &savedSessionRetirement{owner: cd.Instance.ClientName, jid: cd.resumeJID}
 				old.cancel()
 			}
+			workerMarksOffline := old.resumeRetirement != nil
 			old.pairingGate.Unlock()
 			select {
 			case <-old.stopped:
-				if live || cd.Instance.Connected {
+				if old.resumeRetirementErr != nil {
+					cancel()
+					return old.resumeRetirementErr
+				}
+				if !workerMarksOffline && (live || cd.Instance.Connected) {
 					writeCtx, release := context.WithTimeout(admission, qrStateWriteTimeout)
 					err := w.instanceRepository.UpdateDisconnectedContext(writeCtx, cd.Instance.Id, false)
 					release()
@@ -768,13 +770,27 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 	return nil
 }
 
+func (w *whatsmeowService) finishClientRun(id string, run *clientRun) {
+	run.cancel()
+	run.pairingGate.Lock()
+	retirement := run.resumeRetirement
+	run.pairingGate.Unlock()
+	if retirement != nil {
+		// The SDK handlers have drained and this generation still owns the slot.
+		ctx, cancel := context.WithTimeout(context.Background(), qrStateWriteTimeout)
+		run.resumeRetirementErr = w.instanceRepository.MarkSavedQRDisconnected(ctx, id, retirement.owner, retirement.jid)
+		cancel()
+		if run.resumeRetirementErr != nil {
+			w.loggerWrapper.GetLogger(id).LogWarn("Could not mark the retired saved session offline")
+		}
+	}
+	w.starts.CompareAndDelete(id, run)
+	close(run.stopped)
+}
+
 func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	clientCtx, cancelClient, stopped := run.ctx, run.cancel, run.stopped
-	defer func() {
-		cancelClient()
-		w.starts.CompareAndDelete(cd.Instance.Id, run)
-		close(stopped)
-	}()
+	defer func() { w.finishClientRun(cd.Instance.Id, run) }()
 
 	w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Starting websocket connection to Whatsapp for user '%s'", cd.Instance.Id)
 
@@ -939,7 +955,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			binding == nil || qrauth.Fingerprint(deviceStore) != binding.fingerprint ||
 			!w.matchesSavedProxy(latest, binding.proxyFingerprint) ||
 			(binding.requireMessages && !w.hasQRWebhookDelivery(latest)) ||
-			latest.Webhook != binding.webhook || latest.Events != binding.events ||
+			binding.routing != savedQRRouting(latest) ||
 			!sameSavedQRRouting(latest, cd.Instance)) {
 			return false
 		}

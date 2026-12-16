@@ -145,3 +145,35 @@ func TestExactConnectionSettingsOnPostgres(t *testing.T) {
 		t.Fatalf("a stale update must not reinsert the deleted instance: %v", err)
 	}
 }
+
+func TestSavedQRRetirementOnlyMarksItsOwnCompanionOffline(t *testing.T) {
+	id := uuid.NewString()
+	db := openQRPostgresTestDB(t, "qr_"+strings.ReplaceAll(id, "-", ""))
+	repository := NewInstanceRepository(db)
+	instance := instance_model.Instance{
+		Id: id, Name: id, Token: id, ClientName: "fixture-host",
+		Jid: "15550001838:2@s.whatsapp.net", Connected: true, Events: "MESSAGE",
+	}
+	if _, err := repository.Create(instance); err != nil {
+		t.Fatal(err)
+	}
+	for _, assignment := range [][2]string{
+		{"other-host", instance.Jid},
+		{instance.ClientName, "15550001838:3@s.whatsapp.net"},
+	} {
+		if err := repository.MarkSavedQRDisconnected(t.Context(), id, assignment[0], assignment[1]); err != nil {
+			t.Fatal(err)
+		}
+		current, err := repository.GetInstanceByID(id)
+		if err != nil || !current.Connected {
+			t.Fatalf("a stale retirement changed another assignment: %v", err)
+		}
+	}
+	if err := repository.MarkSavedQRDisconnected(t.Context(), id, instance.ClientName, instance.Jid); err != nil {
+		t.Fatal(err)
+	}
+	current, err := repository.GetInstanceByID(id)
+	if err != nil || current.Connected || current.Jid != instance.Jid || current.Events != "MESSAGE" {
+		t.Fatalf("retirement must change only the connected state: %v", err)
+	}
+}
