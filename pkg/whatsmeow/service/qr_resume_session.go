@@ -164,7 +164,13 @@ func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, contai
 		return nil, ErrQRSessionUnavailable
 	}
 	var device *store.Device
-	err = w.instanceRepository.WithQRLegacyDevice(ctx, instance, func(*instance_model.Instance) error {
+	err = w.instanceRepository.WithQRLegacyDevice(ctx, instance, func(current *instance_model.Instance) error {
+		if !canResumeQRSession(current, instance.Jid) {
+			return ErrQRSessionUnavailable
+		}
+		if !sameSavedQRRouting(current, instance) {
+			return ErrQRPairingPending
+		}
 		var readErr error
 		if retryContention {
 			device, readErr = container.GetUnlinkDevice(ctx, address)

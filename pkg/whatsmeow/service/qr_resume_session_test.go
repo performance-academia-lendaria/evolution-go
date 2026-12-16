@@ -364,6 +364,42 @@ func TestUndecryptableMessageDoesNotRedialAuthenticatedClient(t *testing.T) {
 	}
 }
 
+func TestStartConfiguredInstanceDoesNotReplacePendingResumeData(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	admitted := *instance
+	run.data = &ClientData{Instance: &admitted, resumeJID: instance.Jid, resumeWithMessages: true,
+		resumeCredentialFingerprint: qrauth.Fingerprint(run.socket.Load().Store)}
+	run.resumeBinding.Store(run.data.savedQRBinding())
+	first := run.data
+	if err := w.StartConfiguredInstance(instance.Id); err != nil {
+		t.Fatalf("identical configuration may join the pending resume: %v", err)
+	}
+	if run.data != first {
+		t.Error("joining the saved worker replaced the data it already admitted")
+	}
+
+	instance.Events = "MESSAGE,CONNECTION"
+	if err := w.StartConfiguredInstance(instance.Id); !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("a different route cannot join the pending worker: %v", err)
+	}
+	if run.data != first {
+		t.Fatal("the conflicting connect changed the first worker's inputs")
+	}
+}
+
+func TestCheckQRSessionRejectsRevocationInLockedLegacyAssignment(t *testing.T) {
+	w, _, instance, repo := savedSessionWorker(t, "MESSAGE")
+	repo.legacyRead = func(expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+		locked := *expected
+		locked.DisconnectReason = events.ConnectFailureMainDeviceGone.String()
+		return read(&locked)
+	}
+	_, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook), "")
+	if !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("the latest locked assignment has been revoked: %v", err)
+	}
+}
+
 func TestResumeQRSessionDoesNotEnableUnknownMessageSubscription(t *testing.T) {
 	w, _, instance, _ := savedSessionWorker(t, "")
 	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {

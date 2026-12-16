@@ -657,15 +657,20 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 		if live && cd.resumeJID == "" {
 			old.dataMu.Lock()
 			current := w.myClientPointer.Get(cd.Instance.Id)
+			var err error
 			if current == nil {
-				old.data = cd
+				if old.resumeBinding.Load() == nil {
+					old.data = cd
+				} else if old.data == nil || !sameSavedQRRouting(cd.Instance, old.data.Instance) {
+					err = ErrQRPairingPending
+				}
 			} else if refreshPublished && (current.ctx == nil || current.ctx.Err() == nil) {
 				old.data = cd
 				w.applyClientSettings(current, cd)
 			}
 			old.dataMu.Unlock()
 			cancel()
-			return nil
+			return err
 		}
 		if cd.resumeWithMessages {
 			// A disconnected socket can leave a worker waiting for cancellation.
