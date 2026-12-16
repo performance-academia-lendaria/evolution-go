@@ -831,7 +831,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			run.restoredPairing = true
 		}
 	} else if cd.Instance.HasQRAuthProof() {
-		deviceStore, err = w.restoreReceiptDevice(clientCtx, container, cd.Instance)
+		deviceStore, err = w.restoreReceiptDevice(clientCtx, container, cd.Instance, nil)
 		if err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Could not verify the saved device credential: %v", cd.Instance.Id, err)
 			return
@@ -3217,8 +3217,11 @@ func (w *whatsmeowService) startInstanceWithAdmission(admission context.Context,
 			return instance_repository.ErrInstanceWebhookConflict
 		}
 	}
-	if !w.matchesSavedProxy(instance, expectedProxy) {
-		return ErrQRSessionUnavailable
+	if resumeJID != "" {
+		expectedProxy, err = w.savedQRProxyFingerprint(instance, expectedProxy)
+		if err != nil {
+			return err
+		}
 	}
 	resumeWithMessages := resumeJID != "" && expectedWebhook != ""
 	if resumeJID != "" && (!canResumeQRSession(instance, resumeJID) ||

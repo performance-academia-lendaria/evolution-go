@@ -120,6 +120,29 @@ func TestSavedSessionPublishesLatestAdvancedSettings(t *testing.T) {
 	}
 }
 
+type renewedBeforeReceiptRead struct {
+	*resumeTestRepository
+}
+
+func (*renewedBeforeReceiptRead) WithQRPromotedDevice(_ context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	locked := *expected
+	locked.Webhook = "https://receiver.example.test/new-authorization"
+	return read(&locked)
+}
+
+func TestCheckQRSessionRejectsRouteChangeInLockedPromotedAssignment(t *testing.T) {
+	w, _, instance, repo := savedSessionWorker(t, "MESSAGE")
+	instance.Id = uuid.NewString()
+	storeID, generation, fingerprint := uuid.New(), uuid.New(), "fixture-proof"
+	instance.QRAuthStoreID, instance.QRAuthGeneration, instance.QRCredentialFingerprint = &storeID, &generation, &fingerprint
+	w.deviceStore.receipt = w.deviceStore.store
+	w.instanceRepository = &renewedBeforeReceiptRead{repo}
+	_, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook), "")
+	if !errors.Is(err, ErrQRPairingPending) {
+		t.Fatalf("the saved callback changed before the receipt device read: %v", err)
+	}
+}
+
 func TestResumeQRSessionRefusesRevocationAndDifferentIdentity(t *testing.T) {
 	readyForReconnectTest(t)
 	const jid = "15550001838:2@s.whatsapp.net"
@@ -515,6 +538,17 @@ func TestSavedSessionWithMissingSQLiteStoreReportsUnavailable(t *testing.T) {
 	w.exPath = t.TempDir()
 	if _, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook), ""); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("a missing saved database is an unavailable credential: %v", err)
+	}
+}
+
+func TestSavedSessionRejectsMissingRequiredProxyEvenWithoutPin(t *testing.T) {
+	w, _, instance, _ := savedSessionWorker(t, "MESSAGE")
+	instance.Proxy = `{"required":true,"port":"8080"}`
+	if _, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook), ""); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Errorf("the saved session requires an effective proxy: %v", err)
+	}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Errorf("an unpinned resume must still refuse a missing required proxy: %v", err)
 	}
 }
 

@@ -38,8 +38,9 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 	if qrResumeTarget(current.Jid, current.Webhook) != expectedTarget {
 		return false, instance_repository.ErrInstanceWebhookConflict
 	}
-	if !w.matchesSavedProxy(current, expectedProxy) {
-		return false, ErrQRSessionUnavailable
+	expectedProxy, err = w.savedQRProxyFingerprint(current, expectedProxy)
+	if err != nil {
+		return false, err
 	}
 	if enabledEventTransport(current.RabbitmqEnable) || enabledEventTransport(current.WebSocketEnable) {
 		return false, ErrQRSessionRoutingUnsupported
@@ -134,7 +135,9 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 		container, err = w.openCredentialStore(ctx, w.usesReceiptStore(current))
 		if err == nil {
 			if current.HasQRAuthProof() {
-				device, err = w.restoreReceiptDevice(ctx, container, current)
+				device, err = w.restoreReceiptDevice(ctx, container, current, func(locked *instance_model.Instance) error {
+					return checkSavedQRAssignment(locked, current)
+				})
 			} else {
 				device, err = w.readLegacyQRSessionDevice(ctx, container, current, false)
 			}
@@ -165,11 +168,8 @@ func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, contai
 	}
 	var device *store.Device
 	err = w.instanceRepository.WithQRLegacyDevice(ctx, instance, func(current *instance_model.Instance) error {
-		if !canResumeQRSession(current, instance.Jid) {
-			return ErrQRSessionUnavailable
-		}
-		if !sameSavedQRRouting(current, instance) {
-			return ErrQRPairingPending
+		if err := checkSavedQRAssignment(current, instance); err != nil {
+			return err
 		}
 		var readErr error
 		if retryContention {
@@ -195,16 +195,33 @@ func (run *clientRun) resumeLiveness(ctx context.Context) (live, observed bool) 
 	return run.probeSocket(ctx, run.socket.Load())
 }
 
-func (w *whatsmeowService) matchesSavedProxy(instance *instance_model.Instance, fingerprint string) bool {
-	if fingerprint == "" {
-		return true
-	}
+// A required stored route remains pinned when callers omit the optional fingerprint.
+func (w *whatsmeowService) savedQRProxyFingerprint(instance *instance_model.Instance, requested string) (string, error) {
 	var proxy ProxyConfig
-	if json.Unmarshal([]byte(instance.Proxy), &proxy) != nil || !proxy.Required {
-		return false
+	if instance.Proxy != "" && json.Unmarshal([]byte(instance.Proxy), &proxy) != nil {
+		return "", ErrQRSessionUnavailable
 	}
-	return utils.QRProxyFingerprint(w.config.GlobalApiKey, proxy.Host, proxy.Port,
-		proxy.Username, proxy.Password, proxy.Protocol) == fingerprint
+	if !proxy.Required {
+		if requested != "" {
+			return "", ErrQRSessionUnavailable
+		}
+		return "", nil
+	}
+	proxy = w.effectiveProxy(proxy)
+	if _, err := utils.BuildProxyAddress(proxy.Protocol, proxy.Host, proxy.Port, proxy.Username, proxy.Password); err != nil {
+		return "", ErrQRSessionUnavailable
+	}
+	fingerprint := utils.QRProxyFingerprint(w.config.GlobalApiKey, proxy.Host, proxy.Port,
+		proxy.Username, proxy.Password, proxy.Protocol)
+	if requested != "" && requested != fingerprint {
+		return "", ErrQRSessionUnavailable
+	}
+	return fingerprint, nil
+}
+
+func (w *whatsmeowService) matchesSavedProxy(instance *instance_model.Instance, expected string) bool {
+	_, err := w.savedQRProxyFingerprint(instance, expected)
+	return err == nil
 }
 
 func (w *whatsmeowService) hasQRWebhookDelivery(instance *instance_model.Instance) bool {
@@ -263,6 +280,16 @@ func sameSavedQRRouting(current, admitted *instance_model.Instance) bool {
 	return current.Webhook == admitted.Webhook && current.Events == admitted.Events &&
 		current.Proxy == admitted.Proxy && current.RabbitmqEnable == admitted.RabbitmqEnable &&
 		current.NatsEnable == admitted.NatsEnable && current.WebSocketEnable == admitted.WebSocketEnable
+}
+
+func checkSavedQRAssignment(current, admitted *instance_model.Instance) error {
+	if !canResumeQRSession(current, admitted.Jid) {
+		return ErrQRSessionUnavailable
+	}
+	if !sameSavedQRRouting(current, admitted) {
+		return ErrQRPairingPending
+	}
+	return nil
 }
 
 // reuseSavedQRWorker leaves a verified worker on its existing socket unless

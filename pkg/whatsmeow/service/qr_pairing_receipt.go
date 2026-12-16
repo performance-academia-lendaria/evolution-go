@@ -206,7 +206,7 @@ func (w *whatsmeowService) authorizeReceiptStore(ctx context.Context, devices *q
 	return identity, err
 }
 
-func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qrauth.DeviceStore, instance *instance_model.Instance) (*store.Device, error) {
+func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qrauth.DeviceStore, instance *instance_model.Instance, qualify func(*instance_model.Instance) error) (*store.Device, error) {
 	if strings.TrimSpace(w.config.ClientName) == "" || instance.ClientName != w.config.ClientName ||
 		instance.QRAuthStoreID == nil || instance.QRAuthGeneration == nil || instance.QRCredentialFingerprint == nil {
 		return nil, ErrQRPairingPending
@@ -224,7 +224,12 @@ func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qr
 	}
 	proof := qrauth.PairingAttempt{Identity: identity, JID: jid, Fingerprint: *instance.QRCredentialFingerprint}
 	var device *store.Device
-	err = w.instanceRepository.WithQRPromotedDevice(ctx, instance, func(*instance_model.Instance) error {
+	err = w.instanceRepository.WithQRPromotedDevice(ctx, instance, func(current *instance_model.Instance) error {
+		if qualify != nil {
+			if err := qualify(current); err != nil {
+				return err
+			}
+		}
 		var err error
 		device, err = devices.RecoverPromotedDevice(ctx, id, proof)
 		return err

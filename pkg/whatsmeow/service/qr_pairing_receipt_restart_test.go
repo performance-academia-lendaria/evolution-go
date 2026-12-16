@@ -435,14 +435,14 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	service := whatsmeowService{instanceRepository: repo, config: &config.Config{ClientName: receiptTestOwner}}
 	for _, foreignHost := range []string{"", "foreign-host"} {
 		foreign := whatsmeowService{instanceRepository: repo, config: &config.Config{ClientName: foreignHost}}
-		if restored, err := foreign.restoreReceiptDevice(ctx, devices, promoted); restored != nil || !errors.Is(err, ErrQRPairingPending) {
+		if restored, err := foreign.restoreReceiptDevice(ctx, devices, promoted, nil); restored != nil || !errors.Is(err, ErrQRPairingPending) {
 			t.Fatalf("foreign or unnamed host %q restored the promoted companion: %v", foreignHost, err)
 		}
 	}
 	if err := db.Model(&legacy).Update("jid", jid).Error; err != nil {
 		t.Fatal(err)
 	}
-	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); restored != nil || !errors.Is(err, instance_repository.ErrQRCommandConflict) {
+	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted, nil); restored != nil || !errors.Is(err, instance_repository.ErrQRCommandConflict) {
 		t.Fatalf("promoted recovery returned a companion assigned to another instance: %v", err)
 	}
 	if err := db.Model(&legacy).Update("jid", "").Error; err != nil {
@@ -462,7 +462,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 			t.Fatal(err)
 		}
 	}
-	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
+	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted, nil); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
 		t.Fatalf("startup did not recover the exact promoted device: %v", err)
 	}
 	if _, err := raw.ExecContext(ctx, "ALTER TABLE qr_auth_history_notifications RENAME TO fixture_history_uninstalled"); err != nil {
@@ -471,7 +471,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 	if _, err := service.authorizeReceiptStore(ctx, devices); err == nil {
 		t.Fatal("new pairing accepted an auth schema without the history queue")
 	}
-	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
+	if restored, err := service.restoreReceiptDevice(ctx, devices, promoted, nil); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
 		t.Fatalf("an existing credential could not restore before the new history migration: %v", err)
 	}
 	if _, err := raw.ExecContext(ctx, "ALTER TABLE fixture_history_uninstalled RENAME TO qr_auth_history_notifications"); err != nil {
@@ -498,7 +498,7 @@ func checkReceiptAfterRestart(t *testing.T, db *gorm.DB, repo instance_repositor
 		if err := raw.QueryRowContext(ctx, "SELECT count(*) FROM "+fallback+".qr_auth_history_notifications").Scan(&fallbackRows); err != nil || fallbackRows != 0 {
 			t.Fatalf("fallback schema acquired history: %d, error=%v", fallbackRows, err)
 		}
-		if restored, err := service.restoreReceiptDevice(ctx, devices, promoted); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
+		if restored, err := service.restoreReceiptDevice(ctx, devices, promoted, nil); err != nil || qrauth.Fingerprint(restored) != cp.CredentialFingerprint {
 			t.Fatalf("fallback history schema prevented a saved session from restoring: %v", err)
 		}
 		if _, err := raw.ExecContext(ctx, "ALTER TABLE "+fallback+".qr_auth_history_notifications SET SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
