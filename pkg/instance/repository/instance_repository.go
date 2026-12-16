@@ -63,9 +63,11 @@ type InstanceRepository interface {
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
+	UpdateDisconnectedContext(ctx context.Context, id string, clearEvents bool) error
 	UpdateLoggedOut(id, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) (string, error)
 	ResetRejectedPairing(ctx context.Context, instanceID, owner string) error
 	UpdateConnectionSettings(context.Context, *instance_model.Instance, bool) error
+	RestoreQRMessageSubscription(context.Context, *instance_model.Instance) error
 	RenewWebhookAuthorization(ctx context.Context, instanceID, owner, previous, next string) error
 	ReserveQRPairing(ctx context.Context, id, owner, expectedJID, jid, attemptID string) error
 	BeginQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
@@ -209,11 +211,15 @@ func (i *instanceRepository) GetConnectedInstanceByID(instanceId string) (*insta
 }
 
 func (i *instanceRepository) UpdateDisconnected(id string, clearEvents bool) error {
+	return i.UpdateDisconnectedContext(context.Background(), id, clearEvents)
+}
+
+func (i *instanceRepository) UpdateDisconnectedContext(ctx context.Context, id string, clearEvents bool) error {
 	updates := map[string]interface{}{"connected": false}
 	if clearEvents {
 		updates["events"] = ""
 	}
-	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
+	return updateExistingInstance(i.db.WithContext(ctx).Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
 }
 
 func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) (string, error) {
@@ -267,6 +273,14 @@ func updateExistingInstance(result *gorm.DB) error {
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+// RestoreQRMessageSubscription repairs a cleared subscription from older disconnects.
+func (i *instanceRepository) RestoreQRMessageSubscription(ctx context.Context, expected *instance_model.Instance) error {
+	return updateExistingInstance(i.db.WithContext(ctx).Model(&instance_model.Instance{}).
+		Where("id = ? AND client_name = ? AND jid = ? AND webhook = ? AND COALESCE(events, '') = '' AND pending_pairing_jid IS NULL",
+			expected.Id, expected.ClientName, expected.Jid, expected.Webhook).
+		Update("events", "MESSAGE"))
 }
 
 func (i *instanceRepository) UpdateConnectionSettings(ctx context.Context, instance *instance_model.Instance, preserveWebhook bool) error {

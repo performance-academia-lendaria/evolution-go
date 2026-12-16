@@ -41,16 +41,16 @@ func TestResumeQRSessionRefusesRevocationAndDifferentIdentity(t *testing.T) {
 			return instance, nil
 		}},
 	}
-	if err := w.ResumeQRSession(instance.Id, callback, "15550008378:2@s.whatsapp.net"); !errors.Is(err, ErrQRSessionUnavailable) {
+	if err := w.ResumeQRSession(t.Context(), instance.Id, callback, "15550008378:2@s.whatsapp.net"); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("different identity: %v", err)
 	}
 	instance.DisconnectReason = events.ConnectFailureLoggedOut.String()
-	if err := w.ResumeQRSession(instance.Id, callback, jid); !errors.Is(err, ErrQRSessionUnavailable) {
+	if err := w.ResumeQRSession(t.Context(), instance.Id, callback, jid); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("revoked credential: %v", err)
 	}
 	instance.DisconnectReason = ""
 	instance.PendingPairingJID = new(string)
-	if err := w.ResumeQRSession(instance.Id, callback, jid); !errors.Is(err, ErrQRSessionUnavailable) {
+	if err := w.ResumeQRSession(t.Context(), instance.Id, callback, jid); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("pending replacement: %v", err)
 	}
 }
@@ -89,10 +89,18 @@ func TestResumeQRSessionWithMissingSavedDeviceDoesNotStartPairing(t *testing.T) 
 	w.instanceRepository = &resumeTestRepository{reconnectTestRepository{get: func(string) (*instance_model.Instance, error) {
 		return instance, nil
 	}}}
+	instance.Webhook = "disabled"
+	if err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("a disabled callback should be ineligible: %v", err)
+	}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Fatalf("a disabled callback should not resume: %v", err)
+	}
+	instance.Webhook = "https://example.test/whatsapp/webhook"
 	if err := w.CheckQRSession(t.Context(), instance.Id); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("the readiness probe should report an absent device: %v", err)
 	}
-	if err := w.ResumeQRSession(instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("missing device should be reported before accepting: %v", err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -134,7 +142,7 @@ func TestResumeQRSessionRechecksRevocationBeforeStartingWorker(t *testing.T) {
 		clientPointer: new(runtime_registry.Map[*whatsmeow.Client]),
 		userInfoCache: cache.New(cache.NoExpiration, 0),
 	}
-	if err := w.ResumeQRSession(observed.Id, observed.Webhook, observed.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
+	if err := w.ResumeQRSession(t.Context(), observed.Id, observed.Webhook, observed.Jid); !errors.Is(err, ErrQRSessionUnavailable) {
 		t.Fatalf("late revocation should be refused before dialing: %v", err)
 	}
 	if reads != 2 || w.HasQRWorker(observed.Id) {

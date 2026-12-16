@@ -3,6 +3,7 @@ package whatsmeow_service
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strings"
 	"time"
 
@@ -35,7 +36,7 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 		return nil, err
 	}
 	if strings.TrimSpace(w.config.ClientName) == "" || current.ClientName != w.config.ClientName ||
-		!canResumeQRSession(current, jid) || requireMessages && !hasQRMessageSubscription(current) {
+		!canResumeQRSession(current, jid) || requireMessages && !hasQRWebhookDelivery(current) {
 		return nil, ErrQRSessionUnavailable
 	}
 	if current.Webhook != expected.Webhook {
@@ -74,6 +75,8 @@ func (w *whatsmeowService) qualifySavedQRSession(ctx context.Context, expected *
 }
 
 func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, container *qrauth.DeviceStore, instance *instance_model.Instance) (*store.Device, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	address, err := types.ParseJID(instance.Jid)
 	if err != nil || address.IsEmpty() || address.Device == 0 {
 		return nil, ErrQRSessionUnavailable
@@ -85,4 +88,11 @@ func (w *whatsmeowService) readLegacyQRSessionDevice(ctx context.Context, contai
 		return readErr
 	})
 	return device, err
+}
+
+func hasQRWebhookDelivery(instance *instance_model.Instance) bool {
+	callback, err := url.Parse(instance.Webhook)
+	return err == nil && (callback.Scheme == "https" || callback.Scheme == "http") &&
+		callback.Hostname() != "" && callback.User == nil &&
+		(instance.Events == "" || hasQRMessageSubscription(instance))
 }

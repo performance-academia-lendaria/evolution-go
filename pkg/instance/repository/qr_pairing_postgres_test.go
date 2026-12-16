@@ -507,3 +507,33 @@ func TestLegacyResumeRefusesAmbiguousCompanionOnPostgres(t *testing.T) {
 		t.Fatalf("ambiguous assignment allowed a credential lookup: %d reads", reads)
 	}
 }
+
+func TestResumeRestoresOnlyClearedMessageSubscriptionOnPostgres(t *testing.T) {
+	repo := NewInstanceRepository(openQRPostgresTestDB(t, "resume_"+strings.ReplaceAll(uuid.NewString(), "-", "")))
+	instance := instance_model.Instance{
+		Id: uuid.NewString(), Name: "saved-session", Token: uuid.NewString(),
+		ClientName: "qa-host", Jid: "15550001838:2@s.whatsapp.net", Webhook: "https://example.test/original",
+	}
+	if _, err := repo.Create(instance); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := instance
+	unrelated.Webhook = "https://example.test/unrelated"
+	if err := repo.RestoreQRMessageSubscription(t.Context(), &unrelated); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("wrong callback should be refused: %v", err)
+	}
+	if err := repo.RestoreQRMessageSubscription(t.Context(), &instance); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := repo.GetInstanceByID(instance.Id)
+	if err != nil || stored.Events != "MESSAGE" || stored.Jid != instance.Jid || stored.Webhook != instance.Webhook {
+		t.Fatalf("only MESSAGE should have been restored: %v", err)
+	}
+	stored.Events = "CONNECTION"
+	if err := repo.UpdateConnectionSettings(t.Context(), stored, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RestoreQRMessageSubscription(t.Context(), &instance); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("an explicit subscription should remain in place: %v", err)
+	}
+}

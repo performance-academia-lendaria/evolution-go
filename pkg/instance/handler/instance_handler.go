@@ -249,7 +249,7 @@ func (i *instanceHandler) ResumeQRSession(ctx *gin.Context) {
 		ctx.Status(http.StatusBadRequest)
 		return
 	}
-	err = i.instanceService.ResumeQRSession(id.String(), request.WebhookURL, request.JID)
+	err = i.instanceService.ResumeQRSession(ctx.Request.Context(), id.String(), request.WebhookURL, request.JID)
 	qrSessionResponse(ctx, err, http.StatusAccepted)
 }
 

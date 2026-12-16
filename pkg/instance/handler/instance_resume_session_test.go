@@ -1,6 +1,7 @@
 package instance_handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -38,7 +39,7 @@ type resumeSessionService struct {
 	err               error
 }
 
-func (s *resumeSessionService) ResumeQRSession(id, callback, jid string) error {
+func (s *resumeSessionService) ResumeQRSession(_ context.Context, id, callback, jid string) error {
 	s.id, s.callback, s.jid = id, callback, jid
 	return s.err
 }

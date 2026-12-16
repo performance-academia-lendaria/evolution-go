@@ -38,7 +38,7 @@ type InstanceService interface {
 	Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error)
 	ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error)
 	Reconnect(instance *instance_model.Instance) error
-	ResumeQRSession(instanceID, webhook, jid string) error
+	ResumeQRSession(ctx context.Context, instanceID, webhook, jid string) error
 	CheckQRSession(ctx context.Context, instanceID string) error
 	Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error)
 	Logout(instance *instance_model.Instance) (*instance_model.Instance, error)
@@ -348,8 +348,8 @@ func (i instances) CheckQRSession(ctx context.Context, instanceID string) error 
 	return i.whatsmeowService.CheckQRSession(ctx, instanceID)
 }
 
-func (i instances) ResumeQRSession(instanceID, webhook, jid string) error {
-	return i.whatsmeowService.ResumeQRSession(instanceID, webhook, jid)
+func (i instances) ResumeQRSession(ctx context.Context, instanceID, webhook, jid string) error {
+	return i.whatsmeowService.ResumeQRSession(ctx, instanceID, webhook, jid)
 }
 
 func (i instances) Reconnect(instance *instance_model.Instance) error {
