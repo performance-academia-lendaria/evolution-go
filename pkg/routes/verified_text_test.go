@@ -156,7 +156,7 @@ func TestVerifiedTextRoutePreservesExactInputAndResponse(t *testing.T) {
 	}{
 		{"success", nil, http.StatusOK, `"message":"success"`},
 		{"mismatch", send_service.ErrVerifiedTextMismatch, http.StatusConflict, `"code":"EVOLUTION_GO_RECIPIENT_MISMATCH"`},
-		{"unproven", send_service.ErrVerifiedTextUnproven, http.StatusServiceUnavailable, "verification unavailable"},
+		{"unproven", send_service.ErrVerifiedTextUnproven, http.StatusServiceUnavailable, `"code":"EVOLUTION_GO_RECIPIENT_UNAVAILABLE"`},
 		{"uncertain send", errors.New("private send detail"), http.StatusInternalServerError, "verified text send failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -58,7 +58,10 @@ func (s *sendHandler) SendVerifiedText(ctx *gin.Context) {
 			"error": err.Error(),
 		})
 	case errors.Is(err, send_service.ErrVerifiedTextUnproven):
-		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{
+			"code":  "EVOLUTION_GO_RECIPIENT_UNAVAILABLE",
+			"error": err.Error(),
+		})
 	default:
 		// A send may have reached the provider. Preserve a generic send error
 		// distinct from a pre-dispatch refusal, and never invoke SendText.
