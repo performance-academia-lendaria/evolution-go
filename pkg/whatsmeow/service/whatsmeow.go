@@ -58,6 +58,7 @@ type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
 	HasQRWorker(instanceID string) bool
 	SnapshotAuthenticatedSession(ctx context.Context, instanceID, jid string) (fingerprint string, current func() bool)
+	SnapshotVerifiedSendSession(ctx context.Context, instanceID string, client *whatsmeow.Client) (sender types.JID, current func() bool)
 	ConnectOnStartup(clientName string)
 	ResumeQRUnlinks(context.Context, string)
 	ResumeQRPairingRollbacks(context.Context)

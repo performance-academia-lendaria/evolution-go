@@ -2370,7 +2370,7 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 	if sender.IsEmpty() {
 		return nil, errors.New("no active session found")
 	}
-	return s.sendMessageTo(context.Background(), instance, msg, messageType, data, client, sender, recipient, nil)
+	return s.sendMessageTo(context.Background(), instance, msg, messageType, data, client, sender, recipient, nil, nil)
 }
 
 type messageClient interface {
@@ -2382,9 +2382,9 @@ type messageClient interface {
 }
 
 // sendMessageTo shares message construction, dispatch and publication after the
-// caller has selected a recipient and client. Check verified sessions again at
-// dispatch because presence and the caller's delay can precede the text send.
-func (s *sendService) sendMessageTo(ctx context.Context, instance *instance_model.Instance, msg *waE2E.Message, messageType string, data *SendDataStruct, client messageClient, sender, recipient types.JID, checkSession func() error) (*MessageSendStruct, error) {
+// caller has selected a recipient and client. Verified sends check the session
+// for typing presence and qualify the recipient again at dispatch.
+func (s *sendService) sendMessageTo(ctx context.Context, instance *instance_model.Instance, msg *waE2E.Message, messageType string, data *SendDataStruct, client messageClient, sender, recipient types.JID, checkSession, beforeDispatch func() error) (*MessageSendStruct, error) {
 	var message string
 	if data.Id == "" {
 		message = client.GenerateMessageID()
@@ -2818,8 +2818,8 @@ func (s *sendService) sendMessageTo(ctx context.Context, instance *instance_mode
 		sendExtra.AdditionalNodes = data.AdditionalNodes
 	}
 
-	if checkSession != nil {
-		if err := checkSession(); err != nil {
+	if beforeDispatch != nil {
+		if err := beforeDispatch(); err != nil {
 			return nil, err
 		}
 	}

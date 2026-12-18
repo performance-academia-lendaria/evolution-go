@@ -36,15 +36,12 @@ func (s *sendService) SendVerifiedText(ctx context.Context, data *VerifiedTextSt
 	// Use the already authenticated session of the instance selected by Auth.
 	// In particular, do not start/reconnect a session or substitute its client.
 	client := s.clientPointer.Get(instance.Id)
-	if client == nil || !client.IsConnected() || !client.IsLoggedIn() || client.Store == nil {
+	if client == nil {
 		return nil, ErrVerifiedTextUnproven
 	}
-	sender := client.Store.GetJID()
-	if sender.IsEmpty() {
+	sender, isCurrent := s.whatsmeowService.SnapshotVerifiedSendSession(ctx, instance.Id, client)
+	if isCurrent == nil {
 		return nil, ErrVerifiedTextUnproven
-	}
-	isCurrent := func() bool {
-		return s.clientPointer.Get(instance.Id) == client && client.IsConnected() && client.IsLoggedIn() && client.Store.GetJID() == sender
 	}
 	return s.sendVerifiedText(ctx, data, instance, client, sender, expected, isCurrent)
 }
@@ -56,28 +53,36 @@ func (s *sendService) sendVerifiedText(ctx context.Context, data *VerifiedTextSt
 		}
 		return nil
 	}
-	if err := checkSession(); err != nil {
-		return nil, err
+	verifyRecipient := func() error {
+		if err := checkSession(); err != nil {
+			return err
+		}
+
+		lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		// The SDK expects an international number with a "+" prefix. Preserve
+		// every submitted digit, and require direct evidence for both identities.
+		rows, err := client.IsOnWhatsApp(lookupCtx, []string{"+" + data.Number})
+		expired := lookupCtx.Err() != nil
+		cancel()
+		if err != nil || expired || len(rows) != 1 {
+			return ErrVerifiedTextUnproven
+		}
+		if err := checkSession(); err != nil {
+			return err
+		}
+		return compareVerifiedRecipient(rows[0], data.Number, expected)
 	}
 
-	lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	// The SDK expects an international number with a "+" prefix. Preserve
-	// every submitted digit, and require direct evidence for both identities.
-	rows, err := client.IsOnWhatsApp(lookupCtx, []string{"+" + data.Number})
-	expired := lookupCtx.Err() != nil
-	cancel()
-	if err != nil || expired || len(rows) != 1 {
-		return nil, ErrVerifiedTextUnproven
-	}
-	if err := checkSession(); err != nil {
-		return nil, err
-	}
-	if err := compareVerifiedRecipient(rows[0], data.Number, expected); err != nil {
-		return nil, err
+	// Qualify the pair before typing presence. The final dispatch hook performs
+	// a new lookup after any caller delay, or the only lookup when there is none.
+	if data.Delay > 0 {
+		if err := verifyRecipient(); err != nil {
+			return nil, err
+		}
 	}
 
 	msg, args := textMessage(&data.TextStruct)
-	return s.sendMessageTo(ctx, instance, msg, "ExtendedTextMessage", args, client, sender, expected, checkSession)
+	return s.sendMessageTo(ctx, instance, msg, "ExtendedTextMessage", args, client, sender, expected, checkSession, verifyRecipient)
 }
 
 func compareVerifiedRecipient(row types.IsOnWhatsAppResponse, number string, expected types.JID) error {
