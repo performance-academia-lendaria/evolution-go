@@ -669,9 +669,11 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			live = old.live()
 		}
 		if live && cd.resumeJID != "" {
-			err := w.reuseSavedQRWorker(admission, old, cd)
-			cancel()
-			return err
+			reused, err := w.reuseSavedQRWorker(admission, old, cd)
+			if err != nil || reused {
+				cancel()
+				return err
+			}
 		}
 		if live && cd.resumeJID == "" {
 			old.dataMu.Lock()
@@ -1121,11 +1123,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			proxyConfig = w.effectiveProxy(proxyConfig)
 			proxyAddress, err := utils.BuildProxyAddress(proxyConfig.Protocol, proxyConfig.Host, proxyConfig.Port, proxyConfig.Username, proxyConfig.Password)
 			if err == nil {
-				if deviceStore.GetJID().IsEmpty() {
-					err = client.SetProxyAddress(proxyAddress)
-				} else {
-					err = setSavedQRClientProxy(client, proxyAddress, savedQRProxyDialTimeout)
-				}
+				err = client.SetProxyAddress(proxyAddress)
 			}
 			if err != nil {
 				if proxyRequired {
@@ -1208,13 +1206,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 	if client.Store.ID != nil {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Already logged in with JID: %s", cd.Instance.Id, client.Store.ID.String())
-		connect := client.ConnectContext
-		if run.socketProxyFingerprint.Load() != nil {
-			connect = func(ctx context.Context) error {
-				return connectSavedQRWithProxyDeadline(ctx, cancelClient, client.ConnectContext, savedQRProxyStartupTimeout)
-			}
-		}
-		err = connect(clientCtx)
+		err = client.ConnectContext(clientCtx)
 		if run.resumeJID != "" {
 			for _, delay := range []time.Duration{time.Second, 2 * time.Second} {
 				if err == nil || strings.Contains(err.Error(), "EOF") ||
@@ -1226,7 +1218,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 					return
 				case <-time.After(delay):
 				}
-				err = connect(clientCtx)
+				err = client.ConnectContext(clientCtx)
 			}
 		}
 		if err != nil {
@@ -1237,7 +1229,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 					return
 				case <-time.After(5 * time.Second):
 				}
-				err = connect(clientCtx)
+				err = client.ConnectContext(clientCtx)
 				if err != nil {
 					w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Falha na segunda tentativa de conexão: %v", cd.Instance.Id, err)
 					return
@@ -3346,13 +3338,18 @@ func (w *whatsmeowService) startInstanceWithAdmission(admission context.Context,
 			return instance_repository.ErrInstanceWebhookConflict
 		}
 	}
+	resumeWithMessages := resumeJID != "" && expectedWebhook != ""
 	if resumeJID != "" {
 		expectedProxy, err = w.savedQRProxyFingerprint(instance, expectedProxy)
 		if err != nil {
 			return err
 		}
+		// Defer exact-session resume on required proxies until the SDK can
+		// preserve pending transport events during a live proxy change.
+		if resumeWithMessages && expectedProxy != "" {
+			return ErrQRSessionRoutingUnsupported
+		}
 	}
-	resumeWithMessages := resumeJID != "" && expectedWebhook != ""
 	if resumeJID != "" && (!canResumeQRSession(instance, resumeJID) ||
 		strings.TrimSpace(w.config.ClientName) == "" || instance.ClientName != w.config.ClientName ||
 		resumeWithMessages && !w.hasQRWebhookDelivery(instance)) {
