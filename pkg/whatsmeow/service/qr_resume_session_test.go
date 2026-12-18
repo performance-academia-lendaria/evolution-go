@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -617,6 +619,73 @@ func TestSavedSessionRejectsInvalidRequiredProxyAddress(t *testing.T) {
 	}
 }
 
+func TestSavedQRProxyDialClosesStalledSOCKSNegotiation(t *testing.T) {
+	_, run, _, _ := savedSessionWorker(t, "MESSAGE")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	negotiation := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			negotiation <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		var greeting [3]byte
+		if _, err := io.ReadFull(conn, greeting[:]); err != nil {
+			negotiation <- err
+			return
+		}
+		var data [1]byte
+		_, err = conn.Read(data[:])
+		negotiation <- err
+	}()
+	client := run.socket.Load()
+	if err := setSavedQRClientProxy(client, "socks5://"+listener.Addr().String(), 200*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.ConnectContext(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("the proxy negotiation must fail before the outer request expires: %v (outer: %v)", err, ctx.Err())
+	}
+	if err := <-negotiation; !errors.Is(err, io.EOF) {
+		t.Fatalf("the proxy TCP connection must close when the negotiation expires: %v", err)
+	}
+}
+
+func TestSavedQRProxyStartupDeadlineOnlyAppliesDuringConnect(t *testing.T) {
+	const timeout = 50 * time.Millisecond
+	t.Run("stalled connection", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := connectSavedQRWithProxyDeadline(ctx, cancel, func(connection context.Context) error {
+			<-connection.Done()
+			return connection.Err()
+		}, timeout)
+		if !errors.Is(err, context.Canceled) || ctx.Err() == nil {
+			t.Fatalf("a stalled startup must cancel the worker: %v", err)
+		}
+	})
+	t.Run("successful connection", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := connectSavedQRWithProxyDeadline(ctx, cancel, func(context.Context) error { return nil }, timeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the startup timeout canceled an established connection")
+		case <-time.After(2 * timeout):
+		}
+	})
+}
+
 func TestProxyReplacementMarksStoppedWorkerOffline(t *testing.T) {
 	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
 	run.connectFinished.Store(true)
@@ -700,6 +769,10 @@ func TestResumeLeavesWorkerStartingOnDifferentProxyAlone(t *testing.T) {
 	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
 	previous := "previous-proxy"
 	run.socketProxyFingerprint.Store(&previous)
+	target := qrResumeTarget(instance.Jid, instance.Webhook)
+	if connected, err := w.CheckQRSession(t.Context(), instance.Id, target, ""); connected || !errors.Is(err, ErrQRPairingPending) {
+		t.Errorf("the incompatible startup cannot accept resume: connected=%t, err=%v", connected, err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) {
@@ -707,6 +780,10 @@ func TestResumeLeavesWorkerStartingOnDifferentProxyAlone(t *testing.T) {
 	}
 	if run.ctx.Err() != nil {
 		t.Fatal("deferring resume must preserve the worker still starting")
+	}
+	run.connectFinished.Store(true)
+	if connected, err := w.CheckQRSession(t.Context(), instance.Id, target, ""); connected || err != nil {
+		t.Fatalf("a worker already offline must still offer resume: connected=%t, err=%v", connected, err)
 	}
 }
 

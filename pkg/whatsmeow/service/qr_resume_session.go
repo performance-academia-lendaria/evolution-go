@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,11 +20,18 @@ import (
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"golang.org/x/net/proxy"
 	"gorm.io/gorm"
+)
+
+const (
+	savedQRProxyDialTimeout    = 30 * time.Second
+	savedQRProxyStartupTimeout = 45 * time.Second
 )
 
 var ErrQRSessionRoutingUnsupported = errors.New("saved session uses a broker that can block webhook delivery")
@@ -52,6 +60,19 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 	if err != nil {
 		return false, err
 	}
+	// A worker still dialing or authenticating can block a route change
+	// before it has an authenticated session to prove below.
+	if expectedProxy != "" {
+		if value, found := w.starts.Load(instanceID); found {
+			run := value.(*clientRun)
+			if !run.matchesSavedQRProxy(expectedProxy) {
+				live, observed := run.resumeLiveness(ctx)
+				if !observed || live {
+					return false, ErrQRPairingPending
+				}
+			}
+		}
+	}
 	fingerprint, stillCurrent, observed := w.snapshotAuthenticatedSession(ctx, instanceID, current.Jid)
 	if !observed {
 		return false, ErrQRPairingPending
@@ -77,7 +98,7 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 			return err
 		}
 		live := w.myClientPointer.Get(instanceID)
-		if live == nil || !stillCurrent() {
+		if live == nil || (!latest.Connected && expectedProxy == "") || !stillCurrent() {
 			return nil
 		}
 		run := live.run
@@ -410,6 +431,55 @@ func (w *whatsmeowService) joinsPendingSavedQRResume(id, webhook, jid, proxy str
 	return run.resumeJID == jid && run.ctx.Err() == nil && !run.qrEnding.Load() && !run.remoteLogout.Load() &&
 		binding != nil && binding.requireMessages && binding.jid == jid &&
 		binding.routing.webhook == webhook && (proxy == "" || binding.proxyFingerprint == proxy)
+}
+
+type boundedSOCKSProxy struct {
+	dialer  proxy.ContextDialer
+	timeout time.Duration
+}
+
+func (p boundedSOCKSProxy) Dial(network, address string) (net.Conn, error) {
+	return p.DialContext(context.Background(), network, address)
+}
+
+func (p boundedSOCKSProxy) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	return p.dialer.DialContext(ctx, network, address)
+}
+
+func setSavedQRClientProxy(client *whatsmeow.Client, address string, timeout time.Duration) error {
+	if !strings.HasPrefix(address, "socks5://") {
+		return client.SetProxyAddress(address)
+	}
+	parsed, err := url.Parse(address)
+	if err != nil {
+		return err
+	}
+	dialer, err := proxy.FromURL(parsed, &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second})
+	if err != nil {
+		return err
+	}
+	contextDialer, ok := dialer.(proxy.ContextDialer)
+	if !ok {
+		return errors.New("SOCKS proxy does not support bounded dialing")
+	}
+	// The HTTP transport can outlive a canceled WebSocket request while
+	// dialing. Bound proxy negotiation inside the dialer as well.
+	client.SetSOCKSProxy(boundedSOCKSProxy{dialer: contextDialer, timeout: timeout})
+	return nil
+}
+
+// The SDK keeps the startup context for the lifetime of a successful socket.
+// Disarm the startup timer once the connection finishes.
+func connectSavedQRWithProxyDeadline(ctx context.Context, cancel context.CancelFunc, connect func(context.Context) error, timeout time.Duration) error {
+	timer := time.AfterFunc(timeout, cancel)
+	err := connect(ctx)
+	if !timer.Stop() {
+		cancel()
+		return ctx.Err()
+	}
+	return err
 }
 
 func (run *clientRun) matchesSavedQRProxy(expected string) bool {
