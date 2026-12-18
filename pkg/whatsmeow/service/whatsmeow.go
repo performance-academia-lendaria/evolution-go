@@ -669,11 +669,9 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			live = old.live()
 		}
 		if live && cd.resumeJID != "" {
-			reused, err := w.reuseSavedQRWorker(admission, old, cd)
-			if err != nil || reused {
-				cancel()
-				return err
-			}
+			err := w.reuseSavedQRWorker(admission, old, cd)
+			cancel()
+			return err
 		}
 		if live && cd.resumeJID == "" {
 			old.dataMu.Lock()

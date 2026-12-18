@@ -619,6 +619,7 @@ func TestSavedSessionRejectsInvalidRequiredProxyAddress(t *testing.T) {
 
 func TestProxyReplacementMarksStoppedWorkerOffline(t *testing.T) {
 	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	run.connectFinished.Store(true)
 	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
 	previous := "previous-proxy"
 	run.socketProxyFingerprint.Store(&previous)
@@ -650,6 +651,7 @@ func TestProxyReplacementMarksStoppedWorkerOffline(t *testing.T) {
 
 func TestProxyReplacementPersistsOfflineAfterAdmissionTimesOut(t *testing.T) {
 	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	run.connectFinished.Store(true)
 	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
 	previous := "previous-proxy"
 	run.socketProxyFingerprint.Store(&previous)
@@ -693,7 +695,7 @@ func TestLegacyCredentialReadReturnsItsDeadline(t *testing.T) {
 	}
 }
 
-func TestResumeDoesNotReuseAnotherUnauthenticatedRequiredProxy(t *testing.T) {
+func TestResumeLeavesWorkerStartingOnDifferentProxyAlone(t *testing.T) {
 	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
 	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
 	previous := "previous-proxy"
@@ -701,10 +703,10 @@ func TestResumeDoesNotReuseAnotherUnauthenticatedRequiredProxy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) {
-		t.Fatalf("an open worker on the previous route must be retired: %v", err)
+		t.Fatalf("a worker still starting on the previous route must defer resume: %v", err)
 	}
-	if run.ctx.Err() == nil {
-		t.Fatal("the old worker still owns a socket on a different proxy")
+	if run.ctx.Err() != nil {
+		t.Fatal("deferring resume must preserve the worker still starting")
 	}
 }
 
@@ -717,19 +719,62 @@ func TestResumeQRSessionRejectsProxyChangeBeforeAdmission(t *testing.T) {
 	}
 }
 
-func TestResumeDoesNotReuseSocketOnAnotherRequiredProxy(t *testing.T) {
-	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
-	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080","username":"fixture","password":"fixture"}`
-	active := utils.QRProxyFingerprint(w.config.GlobalApiKey, "old-proxy.example.test", "8080", "fixture", "fixture", "http")
-	run.socketProxyFingerprint.Store(&active)
-	expected := utils.QRProxyFingerprint(w.config.GlobalApiKey, "new-proxy.example.test", "8080", "fixture", "fixture", "http")
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, expected); !errors.Is(err, ErrQRPairingPending) {
-		t.Fatalf("a socket on the previous proxy is not reusable: %v", err)
+func TestSavedQRResumeLeavesLiveSocketOnDifferentProxy(t *testing.T) {
+	for _, activeProxy := range []string{"old-proxy.example.test", ""} {
+		t.Run("active proxy="+activeProxy, func(t *testing.T) {
+			w, runtime, instance, repo, _, _ := newSavedLegacyConnectedFixture(t)
+			run, sdk := runtime.run, runtime.WAClient
+			instance.Connected = true
+			instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
+			if activeProxy != "" {
+				active := utils.QRProxyFingerprint(w.config.GlobalApiKey, activeProxy, "8080", "", "", "http")
+				run.socketProxyFingerprint.Store(&active)
+			}
+			repo.markDisconnected = func() { t.Error("refusal must not mark the working session offline") }
+			expected, err := w.savedQRProxyFingerprint(instance, "")
+			if err != nil || expected == "" {
+				t.Fatalf("fixture proxy must qualify: %v", err)
+			}
+			target := qrResumeTarget(instance.Jid, instance.Webhook)
+			for _, online := range []bool{true, false} {
+				instance.Connected = online
+				if connected, err := w.CheckQRSession(t.Context(), instance.Id, target, expected); connected || !errors.Is(err, ErrQRPairingPending) {
+					t.Errorf("live incompatible route advertised as available (database online=%t): connected=%t, err=%v", online, connected, err)
+				}
+			}
+			instance.Connected = true
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, expected); !errors.Is(err, ErrQRPairingPending) {
+				t.Fatalf("resume must defer a live proxy change: %v", err)
+			}
+			if run.ctx.Err() != nil || !sdk.IsConnected() || sdk.DangerousInternals().IsExpectedDisconnect() ||
+				w.myClientPointer.Get(instance.Id) != runtime || run.resumeRetirement != nil {
+				t.Fatal("deferring the proxy change must leave the working socket alone")
+			}
+		})
 	}
-	if run.ctx.Err() == nil {
-		t.Fatal("resume must retire the old socket before dialing the qualified proxy")
+}
+
+func TestSavedQRResumeKeepsLiveSocketWithMatchingProxy(t *testing.T) {
+	w, runtime, instance, _, _, _ := newSavedLegacyConnectedFixture(t)
+	instance.Connected = true
+	instance.Proxy = `{"required":true,"host":"same-proxy.example.test","port":"8080"}`
+	expected, err := w.savedQRProxyFingerprint(instance, "")
+	if err != nil || expected == "" {
+		t.Fatalf("fixture proxy must qualify: %v", err)
+	}
+	runtime.run.socketProxyFingerprint.Store(&expected)
+	runtime.deliverySettings.Store(webhookDeliverySettings(instance))
+	target := qrResumeTarget(instance.Jid, instance.Webhook)
+	if connected, err := w.CheckQRSession(t.Context(), instance.Id, target, expected); !connected || err != nil {
+		t.Fatalf("the active socket uses the qualified proxy: connected=%t, err=%v", connected, err)
+	}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, expected); err != nil {
+		t.Fatalf("resume must keep a compatible socket: %v", err)
+	}
+	if runtime.run.ctx.Err() != nil || !runtime.WAClient.IsConnected() || w.myClientPointer.Get(instance.Id) != runtime {
+		t.Fatal("compatible resume replaced the current worker")
 	}
 }
 
@@ -1251,13 +1296,12 @@ func TestResumeRejectsRoutingChangeAfterCredentialRead(t *testing.T) {
 	}
 }
 
-func TestLiveProxyRetirementDoesNotReportItsOwnSocketClose(t *testing.T) {
+func TestSavedQRRetirementDoesNotReportItsOwnSocketClose(t *testing.T) {
 	w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
 	sdk := run.socket.Load()
 	frame := authenticateResumeFixture(t, sdk)
 	run.pairedJID.Store(&instance.Jid)
 	run.connectFinished.Store(true)
-	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
 	runtime := &MyClient{service: w, run: run, ctx: run.ctx, userID: instance.Id, WAClient: sdk,
 		Instance: instance, instanceRepository: repo, loggerWrapper: w.loggerWrapper, config: w.config, userInfoCache: w.userInfoCache}
 	delivered := make(chan string, 1)
@@ -1265,11 +1309,12 @@ func TestLiveProxyRetirementDoesNotReportItsOwnSocketClose(t *testing.T) {
 	runtime.registerSocketHandlers()
 	w.myClientPointer.Set(instance.Id, runtime)
 	w.clientPointer.Set(instance.Id, sdk)
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) || run.ctx.Err() == nil {
-		t.Fatalf("expected the still-live worker to retire for its new proxy: %v", err)
+	retirement := &savedSessionRetirement{owner: instance.ClientName, jid: instance.Jid}
+	if !w.prepareResumeDisconnect(t.Context(), run, instance.Id, true, retirement) {
+		t.Fatal("fixture could not prepare the socket retirement")
 	}
+	run.resumeRetirement = retirement
+	run.cancel()
 	// The SDK transport can close in response to the cancellation before
 	// Disconnect marks the close as expected.
 	internals := sdk.DangerousInternals()
@@ -1284,7 +1329,7 @@ func TestLiveProxyRetirementDoesNotReportItsOwnSocketClose(t *testing.T) {
 	w.finishClientRun(instance.Id, run)
 	select {
 	case queue := <-delivered:
-		t.Fatalf("intentional replacement emitted %q for its own socket close", queue)
+		t.Fatalf("intentional retirement emitted %q for its own socket close", queue)
 	case <-time.After(40 * time.Millisecond):
 	}
 }
@@ -1527,16 +1572,16 @@ func TestSavedLegacyConnectedWaitsForBusyPostCommitProbe(t *testing.T) {
 	}
 }
 
-func TestLiveProxyRetirementPreservesQueuedSDKRemoteDisconnect(t *testing.T) {
+func TestSavedQRRetirementPreservesQueuedSDKRemoteDisconnect(t *testing.T) {
 	w, runtime, instance, _, frame, delivered := newSavedLegacyConnectedFixture(t)
 	run := runtime.run
 	sdk := runtime.WAClient
-	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	if err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRPairingPending) || run.ctx.Err() == nil {
-		t.Fatalf("expected the live worker to retire to apply its new proxy: %v", err)
+	retirement := &savedSessionRetirement{owner: instance.ClientName, jid: instance.Jid}
+	if !w.prepareResumeDisconnect(t.Context(), run, instance.Id, true, retirement) {
+		t.Fatal("fixture could not prepare the socket retirement")
 	}
+	run.resumeRetirement = retirement
+	run.cancel()
 	// Deliver a real event queued by the SDK before the intentional close
 	// boundary. The old generation still owns its slot when it dispatches.
 	frame.Close(0)
@@ -1549,7 +1594,7 @@ func TestLiveProxyRetirementPreservesQueuedSDKRemoteDisconnect(t *testing.T) {
 			t.Fatalf("unexpected delivery %q", queue)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("the retiring proxy worker dropped the SDK's queued disconnect")
+		t.Fatal("the retiring worker dropped the SDK's queued disconnect")
 	}
 }
 
@@ -1776,6 +1821,7 @@ func (r *savedRetirementFailureRepository) MarkSavedQRDisconnected(_ context.Con
 
 func TestResumeRetriesFailedRetirementBeforeReplacingWorker(t *testing.T) {
 	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	run.connectFinished.Store(true)
 	instance.Proxy = `{"required":true,"host":"new-proxy.example.test","port":"8080"}`
 	previousProxy := "old-proxy"
 	run.socketProxyFingerprint.Store(&previousProxy)

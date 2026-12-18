@@ -77,7 +77,7 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 			return err
 		}
 		live := w.myClientPointer.Get(instanceID)
-		if live == nil || !latest.Connected || !stillCurrent() {
+		if live == nil || !stillCurrent() {
 			return nil
 		}
 		run := live.run
@@ -91,11 +91,11 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 		if !socketConnected || w.myClientPointer.Get(instanceID) != live {
 			return nil
 		}
-		if expectedProxy != "" {
-			applied := run.socketProxyFingerprint.Load()
-			if applied == nil || *applied != expectedProxy {
-				return nil
-			}
+		if !run.matchesSavedQRProxy(expectedProxy) {
+			return ErrQRPairingPending
+		}
+		if !latest.Connected {
+			return nil
 		}
 		settings := live.deliverySettings.Load()
 		connected = settings != nil && settings.Webhook == latest.Webhook &&
@@ -412,78 +412,80 @@ func (w *whatsmeowService) joinsPendingSavedQRResume(id, webhook, jid, proxy str
 		binding.routing.webhook == webhook && (proxy == "" || binding.proxyFingerprint == proxy)
 }
 
-// reuseSavedQRWorker leaves a verified worker on its existing socket unless
-// the qualified stored proxy needs a new socket on the same credential.
-func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRun, cd *ClientData) (bool, error) {
+func (run *clientRun) matchesSavedQRProxy(expected string) bool {
+	applied := run.socketProxyFingerprint.Load()
+	return expected == "" || applied != nil && *applied == expected
+}
+
+// reuseSavedQRWorker admits a resume on the current socket. Changing a live
+// socket's proxy requires the SDK to hand off pending transport events safely.
+func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRun, cd *ClientData) error {
 	jid, socket := old.pairedJID.Load(), old.socket.Load()
 	if old.resumeJID != cd.resumeJID &&
 		(jid == nil || *jid != cd.resumeJID || socket == nil || !socket.IsLoggedIn()) {
-		return false, ErrQRPairingPending
+		return ErrQRPairingPending
 	}
 	var fingerprint string
 	if binding := old.resumeBinding.Load(); binding != nil {
 		if binding.jid != cd.resumeJID {
-			return false, ErrQRSessionUnavailable
+			return ErrQRSessionUnavailable
 		}
 		fingerprint = binding.fingerprint
 	} else if socket != nil {
 		fingerprint = qrauth.Fingerprint(socket.Store)
 	}
 	if fingerprint == "" {
-		return false, ErrQRPairingPending
+		return ErrQRPairingPending
 	}
 	if cd.resumeCredentialFingerprint != "" && cd.resumeCredentialFingerprint != fingerprint {
-		return false, ErrQRSessionUnavailable
+		return ErrQRSessionUnavailable
 	}
 	cd.resumeCredentialFingerprint = fingerprint
 	if err := w.prepareSavedQRSession(ctx, cd); err != nil {
-		return false, err
+		return err
 	}
 	if !cd.resumeWithMessages {
-		return true, nil
+		return nil
 	}
 	if !old.dataMu.TryLock() {
-		return false, ErrQRPairingPending
+		return ErrQRPairingPending
 	}
 	defer old.dataMu.Unlock()
 	live, observed := old.resumeLiveness(ctx)
 	if !observed || !live {
-		return false, ErrQRPairingPending
+		return ErrQRPairingPending
 	}
 	socket = old.socket.Load()
 	if socket != nil && qrauth.Fingerprint(socket.Store) != cd.resumeCredentialFingerprint {
-		return false, ErrQRSessionUnavailable
+		return ErrQRSessionUnavailable
 	}
 	current := w.myClientPointer.Get(cd.Instance.Id)
 	if binding := old.resumeBinding.Load(); current == nil && binding != nil {
 		// The worker may already have read this binding. Join its original
 		// admission without changing the settings it is about to publish.
 		if !binding.requireMessages || binding.routing != savedQRRouting(cd.Instance) {
-			return false, ErrQRPairingPending
+			return ErrQRPairingPending
 		}
-		return true, nil
+		return nil
 	}
-	if cd.resumeProxyFingerprint != "" {
-		activeProxy := old.socketProxyFingerprint.Load()
-		if activeProxy == nil || *activeProxy != cd.resumeProxyFingerprint {
-			return false, nil
-		}
+	if !old.matchesSavedQRProxy(cd.resumeProxyFingerprint) {
+		return ErrQRPairingPending
 	}
 	binding := cd.savedQRBinding()
 	if current == nil {
 		old.resumeBinding.Store(binding)
 		old.data = cd
-		return true, nil
+		return nil
 	}
 	if current.run == old && current.WAClient == socket && socket.IsLoggedIn() &&
 		old.receiptSession == nil && !cd.Instance.HasQRAuthProof() && !cd.Instance.Connected {
 		if _, err := w.confirmSavedLegacySession(ctx, current, cd.Instance, binding, nil); err != nil {
-			return false, err
+			return err
 		}
 	}
 	proofCtx, cancel := context.WithTimeout(ctx, qrStateWriteTimeout)
 	defer cancel()
-	err := w.withSavedQRPublication(proofCtx, cd.Instance, old.pairingDevices, func(locked *instance_model.Instance) error {
+	return w.withSavedQRPublication(proofCtx, cd.Instance, old.pairingDevices, func(locked *instance_model.Instance) error {
 		if err := checkSavedQRAssignment(locked, cd.Instance); err != nil {
 			return err
 		}
@@ -495,7 +497,6 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 		current.deliverySettings.Store(webhookDeliverySettings(locked))
 		return nil
 	})
-	return err == nil, err
 }
 
 type savedLegacyConnectedAttempt struct {
