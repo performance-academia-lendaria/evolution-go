@@ -82,6 +82,8 @@ func (r *Routes) AssignRoutes(eng *gin.Engine) {
 		{
 			routes.POST("/create", r.instanceHandler.Create)
 			routes.POST("/connect/:instanceId", r.instanceHandler.ConnectByID)
+			routes.POST("/resume/:instanceId", r.instanceHandler.ResumeQRSession)
+			routes.GET("/resume/:instanceId", r.instanceHandler.CheckQRSession)
 			routes.GET("/qr-provisioning", r.instanceHandler.QRProvisioning)
 			routes.POST("/qr-create/:instanceId", r.instanceHandler.CreateQR)
 			routes.GET("/qr-create/:instanceId", r.instanceHandler.ReadQRCreate)
@@ -118,6 +120,8 @@ func (r *Routes) AssignRoutes(eng *gin.Engine) {
 		routes.Use(r.authMiddleware.Auth)
 		{
 			routes.POST("/text", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendText)
+			routes.GET("/text/verified", r.sendHandler.CheckVerifiedText)
+			routes.POST("/text/verified", r.sendHandler.SendVerifiedText)
 			routes.POST("/link", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendLink)
 			routes.POST("/media", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendMedia)
 			routes.POST("/poll", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendPoll)

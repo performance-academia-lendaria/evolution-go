@@ -440,7 +440,7 @@ func TestQRHistoryRevocationResumesAfterProcessDeath(t *testing.T) {
 			if err := db.Exec("ALTER TABLE qr_logout_fallbacks SET UNLOGGED").Error; err != nil {
 				t.Fatal(err)
 			}
-			if err := repo.WithQRPromotedDevice(ctx, assignment, func() error {
+			if err := repo.WithQRPromotedDevice(ctx, assignment, func(*instance_model.Instance) error {
 				t.Fatal("the fallback let a revoked credential reconnect before the outbox returned")
 				return nil
 			}); !errors.Is(err, instance_repository.ErrQRHistoryRevoked) {

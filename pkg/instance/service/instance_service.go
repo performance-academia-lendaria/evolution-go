@@ -38,6 +38,8 @@ type InstanceService interface {
 	Connect(data *ConnectStruct, instance *instance_model.Instance) (*instance_model.Instance, string, string, error)
 	ConnectByID(data *ConnectStruct, instanceID string) (*instance_model.Instance, string, string, error)
 	Reconnect(instance *instance_model.Instance) error
+	ResumeQRSession(ctx context.Context, instanceID, webhook, jid, expectedProxy string) error
+	CheckQRSession(ctx context.Context, instanceID, expectedTarget, expectedProxy string) (bool, error)
 	Disconnect(instance *instance_model.Instance) (*instance_model.Instance, error)
 	Logout(instance *instance_model.Instance) (*instance_model.Instance, error)
 	ResetRejectedPairing(context.Context, string) error
@@ -342,6 +344,14 @@ func (i instances) connect(data *ConnectStruct, instance *instance_model.Instanc
 	return instance, instance.Jid, eventString, nil
 }
 
+func (i instances) CheckQRSession(ctx context.Context, instanceID, expectedTarget, expectedProxy string) (bool, error) {
+	return i.whatsmeowService.CheckQRSession(ctx, instanceID, expectedTarget, expectedProxy)
+}
+
+func (i instances) ResumeQRSession(ctx context.Context, instanceID, webhook, jid, expectedProxy string) error {
+	return i.whatsmeowService.ResumeQRSession(ctx, instanceID, webhook, jid, expectedProxy)
+}
+
 func (i instances) Reconnect(instance *instance_model.Instance) error {
 	_, err := i.ensureLifecycleClient(instance.Id)
 	if err != nil {
@@ -368,10 +378,9 @@ func (i instances) Disconnect(instance *instance_model.Instance) (*instance_mode
 				return instance, err
 			}
 
-			instance.Events = ""
 			instance.Connected = false
 
-			err := i.instanceRepository.UpdateDisconnected(instance.Id, true)
+			err := i.instanceRepository.UpdateDisconnected(instance.Id, false)
 			if err != nil {
 				return instance, err
 			}

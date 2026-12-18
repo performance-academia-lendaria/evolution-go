@@ -475,3 +475,35 @@ func TestForceDeletionOfReservationDoesNotScheduleCredentialRemoval(t *testing.T
 		t.Fatalf("retired instance could resume writing a credential: %v", err)
 	}
 }
+
+func TestLegacyResumeRefusesAmbiguousCompanionOnPostgres(t *testing.T) {
+	repo := NewInstanceRepository(openQRPostgresTestDB(t, "resume_"+strings.ReplaceAll(uuid.NewString(), "-", "")))
+	const jid = "15550001838:2@s.whatsapp.net"
+	selected := instance_model.Instance{
+		Id: uuid.NewString(), Name: "selected", Token: uuid.NewString(),
+		ClientName: "qa-host", Jid: jid, Webhook: "https://example.test/selected",
+	}
+	neighbor := instance_model.Instance{
+		Id: uuid.NewString(), Name: "neighbor", Token: uuid.NewString(),
+		ClientName: "qa-other-host", Webhook: "https://example.test/neighbor",
+	}
+	for _, instance := range []instance_model.Instance{selected, neighbor} {
+		if _, err := repo.Create(instance); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads := 0
+	read := func(*instance_model.Instance) error { reads++; return nil }
+	if err := repo.WithQRLegacyDevice(t.Context(), &selected, read); err != nil {
+		t.Fatalf("unique assignment should qualify: %v", err)
+	}
+	if err := repo.UpdateJid(neighbor.Id, jid); err != nil {
+		t.Fatalf("legacy duplicate fixture was not created: %v", err)
+	}
+	if err := repo.WithQRLegacyDevice(t.Context(), &selected, read); !errors.Is(err, ErrQRCommandConflict) {
+		t.Fatalf("ambiguous assignment should be refused: %v", err)
+	}
+	if reads != 1 {
+		t.Fatalf("ambiguous assignment allowed a credential lookup: %d reads", reads)
+	}
+}

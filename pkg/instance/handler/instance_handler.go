@@ -1,6 +1,7 @@
 package instance_handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -29,6 +30,8 @@ type InstanceHandler interface {
 	Connect(ctx *gin.Context)
 	ConnectByID(ctx *gin.Context)
 	QRProvisioning(ctx *gin.Context)
+	ResumeQRSession(ctx *gin.Context)
+	CheckQRSession(ctx *gin.Context)
 	Reconnect(ctx *gin.Context)
 	Disconnect(ctx *gin.Context)
 	Logout(ctx *gin.Context)
@@ -211,6 +214,8 @@ func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 	)
 	data := gin.H{
 		"exactConnect":                 true,
+		"resumeSession":                true,
+		"resumeSessionProof":           1,
 		"qrCommands":                   3,
 		"ready":                        strings.TrimSpace(i.config.ClientName) != "" && whatsmeow_service.WAVersionReady(),
 		"webhookCallbackAuthorization": signingFingerprint != "",
@@ -222,6 +227,65 @@ func (i *instanceHandler) QRProvisioning(ctx *gin.Context) {
 		data["proxyFingerprint"] = fingerprint
 	}
 	ctx.JSON(http.StatusOK, gin.H{"data": data})
+}
+
+// CheckQRSession checks credential and subscription eligibility without starting the socket.
+func (i *instanceHandler) CheckQRSession(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
+	id, err := uuid.Parse(ctx.Param("instanceId"))
+	target := ctx.GetHeader("X-Evolution-Saved-Session-Target")
+	if err != nil || len(target) != 64 {
+		ctx.Status(http.StatusBadRequest)
+		return
+	}
+	connected, err := i.instanceService.CheckQRSession(ctx.Request.Context(), id.String(), target, ctx.GetHeader("X-Evolution-Saved-Session-Proxy"))
+	if err == nil {
+		state := "available-v1"
+		if connected {
+			state = "connected-v1"
+		}
+		ctx.Header("X-Evolution-Saved-Session", state)
+	}
+	qrSessionResponse(ctx, err, http.StatusNoContent)
+}
+
+// ResumeQRSession starts the existing credential on the exact host and instance.
+func (i *instanceHandler) ResumeQRSession(ctx *gin.Context) {
+	id, err := uuid.Parse(ctx.Param("instanceId"))
+	var request struct {
+		WebhookURL       string `json:"webhookUrl" binding:"required"`
+		JID              string `json:"jid" binding:"required"`
+		ProxyFingerprint string `json:"proxyFingerprint" binding:"omitempty,len=64,hexadecimal"`
+	}
+	if err != nil || ctx.ShouldBindJSON(&request) != nil {
+		ctx.Status(http.StatusBadRequest)
+		return
+	}
+	err = i.instanceService.ResumeQRSession(ctx.Request.Context(), id.String(), request.WebhookURL, request.JID, request.ProxyFingerprint)
+	if errors.Is(err, whatsmeow_service.ErrQRPairingPending) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, whatsmeow_service.ErrWAVersionNotReady) {
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"code": "EVOLUTION_GO_RESUME_NOT_ADMITTED"})
+		return
+	}
+	qrSessionResponse(ctx, err, http.StatusAccepted)
+}
+
+func qrSessionResponse(ctx *gin.Context, err error, success int) {
+	switch {
+	case err == nil:
+		ctx.Status(success)
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		ctx.Status(http.StatusNotFound)
+	case errors.Is(err, whatsmeow_service.ErrQRSessionUnavailable),
+		errors.Is(err, instance_service.ErrInstanceWebhookConflict):
+		ctx.Status(http.StatusConflict)
+	case errors.Is(err, whatsmeow_service.ErrQRSessionRoutingUnsupported):
+		ctx.Status(http.StatusUnprocessableEntity)
+	case errors.Is(err, whatsmeow_service.ErrQRPairingPending), errors.Is(err, context.DeadlineExceeded):
+		ctx.Status(http.StatusServiceUnavailable)
+	default:
+		ctx.Status(instanceErrorStatus(err, http.StatusInternalServerError))
+	}
 }
 
 func (i *instanceHandler) defaultProxyFingerprint() string {
