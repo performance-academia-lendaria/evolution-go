@@ -147,6 +147,36 @@ func TestVerifiedTextRouteRejectsMalformedInputBeforeSessionLookup(t *testing.T)
 	}
 }
 
+func TestVerifiedTextRouteLimitsRequestBody(t *testing.T) {
+	const maxBodyBytes = 64 << 10
+	router := verifiedFixtureRouter(verifiedRouteSendSpy{
+		verified: func(_ *send_service.VerifiedTextStruct, _ *instance_model.Instance) (*send_service.MessageSendStruct, error) {
+			return &send_service.MessageSendStruct{}, nil
+		},
+	})
+	for _, tc := range []struct {
+		name string
+		size int
+		want int
+	}{
+		{"exactly at limit", maxBodyBytes, http.StatusOK},
+		{"one byte beyond limit", maxBodyBytes + 1, http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := validTextBody + strings.Repeat(" ", tc.size-len(validTextBody))
+			req := httptest.NewRequest(http.MethodPost, verifiedPath, strings.NewReader(body))
+			req.ContentLength = -1
+			req.Header.Set("apikey", fixtureToken)
+			req.Header.Set(auth_middleware.ExpectedInstanceIDHeader, fixtureID)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status %d, want %d, body %s", rec.Code, tc.want, rec.Body)
+			}
+		})
+	}
+}
+
 func TestVerifiedTextRoutePreservesExactInputAndResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -12,6 +12,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const maxVerifiedTextBodyBytes = 64 << 10
+
 // The Auth middleware resolves the instance and validates the pin's value.
 func verifiedTextInstance(ctx *gin.Context) *instance_model.Instance {
 	if len(ctx.Request.Header.Values(auth_middleware.ExpectedInstanceIDHeader)) == 0 {
@@ -40,7 +42,12 @@ func (s *sendHandler) SendVerifiedText(ctx *gin.Context) {
 		return
 	}
 	var data send_service.VerifiedTextStruct
-	body, err := io.ReadAll(ctx.Request.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxVerifiedTextBodyBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		ctx.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "verified text request is too large"})
+		return
+	}
 	if err != nil || json.Unmarshal(body, &data) != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid verified text request"})
 		return
