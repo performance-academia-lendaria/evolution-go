@@ -39,16 +39,38 @@ func (s *sendService) SendVerifiedText(ctx context.Context, data *VerifiedTextSt
 	if client == nil {
 		return nil, ErrVerifiedTextUnproven
 	}
-	sender, isCurrent := s.whatsmeowService.SnapshotVerifiedSendSession(ctx, instance.Id, client)
+	sender, generation, isCurrent := s.whatsmeowService.SnapshotVerifiedSendSession(ctx, instance.Id, client)
 	if isCurrent == nil {
 		return nil, ErrVerifiedTextUnproven
 	}
-	return s.sendVerifiedText(ctx, data, instance, client, sender, expected, isCurrent)
+	return s.sendVerifiedText(ctx, generation, data, instance, client, sender, expected, isCurrent)
 }
 
-func (s *sendService) sendVerifiedText(ctx context.Context, data *VerifiedTextStruct, instance *instance_model.Instance, client verifiedTextClient, sender, expected types.JID, isCurrent func() bool) (*MessageSendStruct, error) {
+func verifiedTextContext(request, generation context.Context) (context.Context, context.CancelFunc) {
+	// Generation cancellation must reach the SDK synchronously before it can
+	// select the replacement socket. Only HTTP cancellation uses a callback.
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if deadline, ok := request.Deadline(); ok {
+		ctx, cancel = context.WithDeadline(generation, deadline)
+	} else {
+		ctx, cancel = context.WithCancel(generation)
+	}
+	stop := context.AfterFunc(request, cancel)
+	if request.Err() != nil {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (s *sendService) sendVerifiedText(request, generation context.Context, data *VerifiedTextStruct, instance *instance_model.Instance, client verifiedTextClient, sender, expected types.JID, isCurrent func() bool) (*MessageSendStruct, error) {
+	ctx, cancel := verifiedTextContext(request, generation)
+	defer cancel()
 	checkSession := func() error {
-		if ctx.Err() != nil || !isCurrent() {
+		if request.Err() != nil || ctx.Err() != nil || !isCurrent() {
 			return ErrVerifiedTextUnproven
 		}
 		return nil

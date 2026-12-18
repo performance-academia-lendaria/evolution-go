@@ -58,7 +58,7 @@ type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
 	HasQRWorker(instanceID string) bool
 	SnapshotAuthenticatedSession(ctx context.Context, instanceID, jid string) (fingerprint string, current func() bool)
-	SnapshotVerifiedSendSession(ctx context.Context, instanceID string, client *whatsmeow.Client) (sender types.JID, current func() bool)
+	SnapshotVerifiedSendSession(ctx context.Context, instanceID string, client *whatsmeow.Client) (sender types.JID, generation context.Context, current func() bool)
 	ConnectOnStartup(clientName string)
 	ResumeQRUnlinks(context.Context, string)
 	ResumeQRPairingRollbacks(context.Context)
@@ -205,6 +205,7 @@ type clientRun struct {
 	socket                 atomic.Pointer[whatsmeow.Client]
 	socketProxyFingerprint atomic.Pointer[string]
 	socketEpoch            atomic.Uint64 // Noise handshake generation
+	verifiedSendGeneration atomic.Pointer[verifiedSendGeneration]
 	socketTerminalEvents   atomic.Uint64
 	handledTerminalEpoch   atomic.Pointer[uint64]
 	socketProbe            sync.Mutex
@@ -1085,7 +1086,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		client.GetClientPayload = func() *waWa6.ClientPayload {
 			// The SDK invokes this during every Noise handshake, including
 			// a 515 login reconnect that does not emit Disconnected.
-			run.socketEpoch.Add(1)
+			run.beginSocketGeneration()
 			return payloadWithDeviceOS(deviceStore.GetClientPayload(), osName)
 		}
 

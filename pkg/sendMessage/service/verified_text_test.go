@@ -27,7 +27,7 @@ var fixtureLID = types.NewJID("123456789", types.HiddenUserServer)
 type verifiedTextFixture struct {
 	messageClient
 	lookup   func(context.Context, []string) ([]types.IsOnWhatsAppResponse, error)
-	send     func(types.JID, *waE2E.Message, whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	send     func(context.Context, types.JID, *waE2E.Message, whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	presence func(types.JID, types.ChatPresence) error
 	lookups  int
 	sends    int
@@ -40,9 +40,9 @@ func (c *verifiedTextFixture) IsOnWhatsApp(ctx context.Context, numbers []string
 
 func (c *verifiedTextFixture) GenerateMessageID() types.MessageID { return "generated-fixture-id" }
 
-func (c *verifiedTextFixture) SendMessage(_ context.Context, jid types.JID, msg *waE2E.Message, args ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+func (c *verifiedTextFixture) SendMessage(ctx context.Context, jid types.JID, msg *waE2E.Message, args ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
 	c.sends++
-	return c.send(jid, msg, args[0])
+	return c.send(ctx, jid, msg, args[0])
 }
 
 func (c *verifiedTextFixture) SendChatPresence(_ context.Context, jid types.JID, state types.ChatPresence, _ types.ChatPresenceMedia) error {
@@ -52,14 +52,14 @@ func (c *verifiedTextFixture) SendChatPresence(_ context.Context, jid types.JID,
 type verifiedTextWebhook struct {
 	whatsmeow_service.WhatsmeowService
 	called   chan string
-	snapshot func(context.Context, string, *whatsmeow.Client) (types.JID, func() bool)
+	snapshot func(context.Context, string, *whatsmeow.Client) (types.JID, context.Context, func() bool)
 }
 
 func (w verifiedTextWebhook) CallWebhook(_ *instance_model.Instance, queue string, _ []byte) {
 	w.called <- queue
 }
 
-func (w verifiedTextWebhook) SnapshotVerifiedSendSession(ctx context.Context, id string, client *whatsmeow.Client) (types.JID, func() bool) {
+func (w verifiedTextWebhook) SnapshotVerifiedSendSession(ctx context.Context, id string, client *whatsmeow.Client) (types.JID, context.Context, func() bool) {
 	return w.snapshot(ctx, id, client)
 }
 
@@ -102,7 +102,7 @@ func TestVerifiedTextDispatchesOnlyToExactLID(t *testing.T) {
 			states = append(states, state)
 			return nil
 		},
-		send: func(jid types.JID, msg *waE2E.Message, args whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		send: func(_ context.Context, jid types.JID, msg *waE2E.Message, args whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
 			if jid != fixtureLID || args.ID != "fixture-id" {
 				t.Fatalf("send used unexpected target %s or ID %s", jid, args.ID)
 			}
@@ -121,7 +121,7 @@ func TestVerifiedTextDispatchesOnlyToExactLID(t *testing.T) {
 		ExpectedLID: fixtureLID.String(),
 	}
 	sender := types.NewJID("12025550100", types.DefaultUserServer)
-	result, err := s.sendVerifiedText(t.Context(), data, instance, client, sender, fixtureLID, func() bool { return true })
+	result, err := s.sendVerifiedText(t.Context(), t.Context(), data, instance, client, sender, fixtureLID, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestVerifiedTextRefusesUnprovenPairs(t *testing.T) {
 				want = ErrVerifiedTextUnproven
 			}
 			data := &VerifiedTextStruct{TextStruct: TextStruct{Number: fixturePhone, Text: "fixture"}}
-			_, err := s.sendVerifiedText(t.Context(), data, instance, client, types.EmptyJID, fixtureLID, func() bool { return true })
+			_, err := s.sendVerifiedText(t.Context(), t.Context(), data, instance, client, types.EmptyJID, fixtureLID, func() bool { return true })
 			if !errors.Is(err, want) || client.lookups != 1 || client.sends != 0 {
 				t.Fatalf("got %v with %d lookups and %d sends, want %v with 1 lookup and no sends", err, client.lookups, client.sends, want)
 			}
@@ -195,11 +195,13 @@ func TestVerifiedTextRefusesUnprovenPairs(t *testing.T) {
 }
 
 func TestVerifiedTextDoesNotRetryTransportUncertainty(t *testing.T) {
-	for _, stage := range []string{"lookup", "presence", "cancel delay", "session switch", "session switch during refresh", "send", "send without delay"} {
+	for _, stage := range []string{"lookup", "presence", "cancel delay", "session switch", "session switch during refresh", "send", "send without delay", "session switch inside SDK"} {
 		t.Run(stage, func(t *testing.T) {
 			s, instance, webhooks := newVerifiedService(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			generation, retire := context.WithCancel(t.Context())
+			defer retire()
 			active, paused := true, false
 			transportErr := errors.New("client disconnected before outcome was known")
 			client := &verifiedTextFixture{
@@ -228,7 +230,11 @@ func TestVerifiedTextDoesNotRetryTransportUncertainty(t *testing.T) {
 					}
 					return nil
 				},
-				send: func(types.JID, *waE2E.Message, whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+				send: func(ctx context.Context, _ types.JID, _ *waE2E.Message, _ whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+					if stage == "session switch inside SDK" {
+						retire()
+						return whatsmeow.SendResponse{}, ctx.Err()
+					}
 					return whatsmeow.SendResponse{}, transportErr
 				},
 			}
@@ -236,7 +242,7 @@ func TestVerifiedTextDoesNotRetryTransportUncertainty(t *testing.T) {
 			if stage == "send without delay" {
 				data.Delay = 0
 			}
-			result, err := s.sendVerifiedText(ctx, data, instance, client, types.EmptyJID, fixtureLID, func() bool { return active })
+			result, err := s.sendVerifiedText(ctx, generation, data, instance, client, types.EmptyJID, fixtureLID, func() bool { return active })
 			wantErr, wantLookups, wantSends := ErrVerifiedTextUnproven, 1, 0
 			switch stage {
 			case "session switch during refresh":
@@ -245,6 +251,8 @@ func TestVerifiedTextDoesNotRetryTransportUncertainty(t *testing.T) {
 				wantErr, wantLookups, wantSends = transportErr, 2, 1
 			case "send without delay":
 				wantErr, wantSends = transportErr, 1
+			case "session switch inside SDK":
+				wantErr, wantLookups, wantSends = context.Canceled, 2, 1
 			}
 			if result != nil || !errors.Is(err, wantErr) || client.lookups != wantLookups || client.sends != wantSends {
 				t.Fatalf("got %v and %v with %d lookups and %d sends, want %v with %d lookups and %d sends",
@@ -269,10 +277,10 @@ func TestVerifiedTextStalledSocketHonorsRequestCancellation(t *testing.T) {
 		client *whatsmeow.Client
 	}
 	snapshots := make(chan snapshotCall, 1)
-	s.whatsmeowService = verifiedTextWebhook{snapshot: func(ctx context.Context, id string, selected *whatsmeow.Client) (types.JID, func() bool) {
+	s.whatsmeowService = verifiedTextWebhook{snapshot: func(ctx context.Context, id string, selected *whatsmeow.Client) (types.JID, context.Context, func() bool) {
 		snapshots <- snapshotCall{id, selected}
 		<-ctx.Done()
-		return types.EmptyJID, nil
+		return types.EmptyJID, nil, nil
 	}}
 
 	workerCtx, stopWorker := context.WithCancel(t.Context())
@@ -326,6 +334,57 @@ func TestVerifiedTextStalledSocketHonorsRequestCancellation(t *testing.T) {
 	}
 }
 
+func TestVerifiedTextContextCancellation(t *testing.T) {
+	t.Run("generation cancels synchronously", func(t *testing.T) {
+		generation, retire := context.WithCancel(t.Context())
+		defer retire()
+		request, abort := context.WithCancel(t.Context())
+		defer abort()
+		ctx, cancel := verifiedTextContext(request, generation)
+		defer cancel()
+		retire()
+		if ctx.Err() != context.Canceled || request.Err() != nil {
+			t.Fatal("verified send was not canceled synchronously and independently of HTTP")
+		}
+	})
+	t.Run("HTTP abort leaves generation active", func(t *testing.T) {
+		generation, retire := context.WithCancel(t.Context())
+		defer retire()
+		request, abort := context.WithCancel(t.Context())
+		defer abort()
+		ctx, cancel := verifiedTextContext(request, generation)
+		defer cancel()
+		abort()
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("HTTP cancellation did not reach the SDK context")
+		}
+		if generation.Err() != nil {
+			t.Fatal("HTTP cancellation retired the generation")
+		}
+	})
+	t.Run("already canceled HTTP request", func(t *testing.T) {
+		request, abort := context.WithCancel(t.Context())
+		abort()
+		ctx, cancel := verifiedTextContext(request, t.Context())
+		defer cancel()
+		if ctx.Err() != context.Canceled {
+			t.Fatal("already canceled HTTP request was eligible for dispatch")
+		}
+	})
+	t.Run("HTTP deadline is preserved", func(t *testing.T) {
+		request, abort := context.WithTimeout(t.Context(), time.Second)
+		defer abort()
+		ctx, cancel := verifiedTextContext(request, t.Context())
+		defer cancel()
+		want, _ := request.Deadline()
+		if got, ok := ctx.Deadline(); !ok || !got.Equal(want) {
+			t.Fatalf("verified send deadline %v, want %v", got, want)
+		}
+	})
+}
+
 func TestVerifiedTextRefreshesProofAfterTyping(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -373,7 +432,7 @@ func TestVerifiedTextRefreshesProofAfterTyping(t *testing.T) {
 					}
 					return nil
 				},
-				send: func(jid types.JID, _ *waE2E.Message, _ whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+				send: func(_ context.Context, jid types.JID, _ *waE2E.Message, _ whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
 					if jid != fixtureLID {
 						t.Fatalf("send was routed to %s, want %s", jid, fixtureLID)
 					}
@@ -381,7 +440,7 @@ func TestVerifiedTextRefreshesProofAfterTyping(t *testing.T) {
 				},
 			}
 			data := &VerifiedTextStruct{TextStruct: TextStruct{Number: fixturePhone, Text: "fixture", Delay: 10}}
-			result, err := s.sendVerifiedText(t.Context(), data, instance, client, types.EmptyJID, fixtureLID, func() bool { return true })
+			result, err := s.sendVerifiedText(t.Context(), t.Context(), data, instance, client, types.EmptyJID, fixtureLID, func() bool { return true })
 			if !errors.Is(err, tc.wantErr) || (result != nil) != (tc.wantErr == nil) ||
 				client.sends != tc.wantSends || !reflect.DeepEqual(phases, []bool{false, true}) {
 				t.Fatalf("err=%v sends=%d lookup-after-pause=%v, want err=%v sends=%d and both proofs",
