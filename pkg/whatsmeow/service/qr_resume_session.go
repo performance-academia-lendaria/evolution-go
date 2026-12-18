@@ -235,6 +235,9 @@ func (run *clientRun) resumeLiveness(ctx context.Context) (live, observed bool) 
 	if run.ctx.Err() != nil || run.qrEnding.Load() || run.remoteLogout.Load() {
 		return false, true
 	}
+	if run.awaitingLegacyTerminalEvent() {
+		return false, false
+	}
 	if !run.connectFinished.Load() {
 		return true, true
 	}
@@ -488,7 +491,8 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 }
 
 type savedLegacyConnectedAttempt struct {
-	epoch uint64
+	epoch      uint64
+	dispatched bool // accessed by the owner of this claim
 }
 
 func (run *clientRun) claimSavedLegacyConnected(epoch uint64) *savedLegacyConnectedAttempt {
@@ -505,9 +509,16 @@ func (run *clientRun) claimSavedLegacyConnected(epoch uint64) *savedLegacyConnec
 	return nil
 }
 
+func (run *clientRun) releaseUndispatchedSavedLegacyConnected(attempt *savedLegacyConnectedAttempt) {
+	if !attempt.dispatched {
+		run.savedConnected.CompareAndSwap(attempt, nil)
+	}
+}
+
 type savedLegacyConnection struct {
 	binding *savedSessionBinding
 	current func() bool
+	attempt *savedLegacyConnectedAttempt
 }
 
 func (binding *savedSessionBinding) sameSocket(other *savedSessionBinding) bool {
@@ -641,7 +652,7 @@ func retryableSavedLegacyConfirmation(err error) bool {
 
 func (mycli *MyClient) retrySavedLegacyConnected(binding *savedSessionBinding, evt *events.Connected, attempt *savedLegacyConnectedAttempt) {
 	run := mycli.run
-	defer run.savedConnected.CompareAndSwap(attempt, nil)
+	defer run.releaseUndispatchedSavedLegacyConnected(attempt)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -662,6 +673,7 @@ func (mycli *MyClient) retrySavedLegacyConnected(binding *savedSessionBinding, e
 			}
 			verified, err := mycli.confirmSavedLegacyConnected(binding, attempt.epoch)
 			if err == nil {
+				verified.attempt = attempt
 				mycli.handleEventWithLegacyConfirmation(evt, "", nil, verified, attempt.epoch)
 				return
 			}
@@ -717,12 +729,36 @@ func (mycli *MyClient) registerSocketHandlers() {
 }
 
 func (mycli *MyClient) dispatchSocketEvent(event any) bool {
-	epoch := mycli.run.observeSocketEvent(event)
-	if mycli.run.receiptSession != nil {
+	run := mycli.run
+	epoch := run.socketEpoch.Load()
+	switch event.(type) {
+	case *events.Disconnected:
+		run.socketTerminalEvents.Add(1)
+	case events.PermanentDisconnect, *events.PairError:
+		run.socketTerminalEvents.Add(1)
+		if run.receiptSession == nil && mycli.WAClient.DangerousInternals().IsExpectedDisconnect() {
+			defer run.handledTerminalEpoch.Store(&epoch)
+		}
+	}
+	if run.receiptSession != nil {
 		return mycli.handleReceiptEvent(event)
 	}
 	mycli.handleEventWithLegacyConfirmation(event, "", nil, nil, epoch)
 	return true
+}
+
+// An unauthenticated legacy socket that the SDK marked as expected may
+// still be delivering a terminal event. Let its handler classify the close
+// and persist any exact revocation without holding the resume lifecycle lock.
+// A 515 reconnect clears the SDK flag before it starts the next handshake.
+func (run *clientRun) awaitingLegacyTerminalEvent() bool {
+	socket := run.socket.Load()
+	if run.ctx.Err() != nil || run.receiptSession != nil || run.pairedJID.Load() == nil ||
+		socket == nil || !socket.DangerousInternals().IsExpectedDisconnect() || socket.IsLoggedIn() {
+		return false
+	}
+	handled := run.handledTerminalEpoch.Load()
+	return handled == nil || *handled != run.socketEpoch.Load()
 }
 
 func (mycli *MyClient) disconnectSocket() {
@@ -741,32 +777,37 @@ func (mycli *MyClient) disconnectSocket() {
 
 // Mark the cutover before canceling the SDK's context. A Disconnected event
 // queued before this point is genuine; cancellation afterwards is expected.
-func (w *whatsmeowService) prepareResumeDisconnect(ctx context.Context, run *clientRun, id string, live bool, retirement *savedSessionRetirement) {
+func (w *whatsmeowService) prepareResumeDisconnect(ctx context.Context, run *clientRun, id string, live bool, retirement *savedSessionRetirement) bool {
 	socket := run.socket.Load()
 	if socket == nil {
-		return
+		return true
 	}
 	internals := socket.DangerousInternals()
 	if internals.IsExpectedDisconnect() {
-		return
+		return !run.awaitingLegacyTerminalEvent()
+	}
+	paired := run.pairedJID.Load()
+	current := w.myClientPointer.Get(id)
+	if run.connectFinished.Load() && paired != nil && *paired == retirement.jid &&
+		current != nil && current.run == run && current.WAClient == socket {
+		retirement.disconnectClient = current
+		// The transport can already be closed while its SDK callback is queued.
+		// If the SDK never dispatches it, retirement hands off the observed close.
+		retirement.observedRemote = !live
+		if live {
+			connected, observed := run.probeSocket(ctx, socket)
+			retirement.observedRemote = observed && !connected
+		}
+	}
+	// The liveness probe can overlap a terminal close. Check the SDK flag
+	// again before claiming this as our own expected close.
+	if internals.IsExpectedDisconnect() {
+		retirement.disconnectClient = nil
+		retirement.observedRemote = false
+		return !run.awaitingLegacyTerminalEvent()
 	}
 	internals.ExpectDisconnect()
-	paired := run.pairedJID.Load()
-	if !run.connectFinished.Load() || paired == nil || *paired != retirement.jid {
-		return
-	}
-	current := w.myClientPointer.Get(id)
-	if current == nil || current.run != run || current.WAClient != socket {
-		return
-	}
-	retirement.disconnectClient = current
-	// The transport can already be closed while its SDK callback is queued.
-	// If the SDK never dispatches it, retirement hands off the observed close.
-	retirement.observedRemote = !live
-	if live {
-		connected, observed := run.probeSocket(ctx, socket)
-		retirement.observedRemote = observed && !connected
-	}
+	return true
 }
 
 func (mycli *MyClient) claimSocketDisconnect() (notify, reconnect bool) {

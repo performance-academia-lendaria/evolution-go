@@ -203,7 +203,9 @@ type clientRun struct {
 	receiptAwaiting        atomic.Bool
 	socket                 atomic.Pointer[whatsmeow.Client]
 	socketProxyFingerprint atomic.Pointer[string]
-	socketEpoch            atomic.Uint64
+	socketEpoch            atomic.Uint64 // Noise handshake generation
+	socketTerminalEvents   atomic.Uint64
+	handledTerminalEpoch   atomic.Pointer[uint64]
 	socketProbe            sync.Mutex
 	writes                 *instanceWrites
 	dataMu                 sync.Mutex
@@ -588,10 +590,12 @@ func (w *whatsmeowService) snapshotAuthenticatedSession(ctx context.Context, id,
 	paired := run.pairedJID.Load()
 	client := run.socket.Load()
 	epoch := run.socketEpoch.Load()
+	terminalEvents := run.socketTerminalEvents.Load()
 	current := func() bool {
 		worker, _ := w.starts.Load(id)
 		return worker == run && run.pairedJID.Load() == paired && run.socket.Load() == client &&
-			run.socketEpoch.Load() == epoch && run.ctx.Err() == nil && !run.qrEnding.Load() &&
+			run.socketEpoch.Load() == epoch && run.socketTerminalEvents.Load() == terminalEvents &&
+			run.ctx.Err() == nil && !run.qrEnding.Load() &&
 			!run.remoteLogout.Load() && client.IsLoggedIn()
 	}
 	if paired == nil || *paired != jid || client == nil || !current() {
@@ -609,15 +613,6 @@ func (w *whatsmeowService) snapshotAuthenticatedSession(ctx context.Context, id,
 		return "", nil, true
 	}
 	return fingerprint, current, true
-}
-
-func (run *clientRun) observeSocketEvent(event any) uint64 {
-	switch event.(type) {
-	case *events.Connected, *events.Disconnected, *events.LoggedOut, *events.StreamReplaced, *events.ConnectFailure:
-		return run.socketEpoch.Add(1)
-	default:
-		return run.socketEpoch.Load()
-	}
 }
 
 func (run *clientRun) live() bool {
@@ -714,7 +709,11 @@ func (w *whatsmeowService) startClientWithAdmission(admission context.Context, c
 			retiringJID := old.assignedSavedJID()
 			if old.ctx.Err() == nil && !old.qrEnding.Load() && admission.Err() == nil {
 				retirement := &savedSessionRetirement{owner: w.config.ClientName, jid: retiringJID}
-				w.prepareResumeDisconnect(admission, old, cd.Instance.Id, live, retirement)
+				if !w.prepareResumeDisconnect(admission, old, cd.Instance.Id, live, retirement) {
+					old.pairingGate.Unlock()
+					cancel()
+					return ErrQRPairingPending
+				}
 				if old.ctx.Err() == nil {
 					old.resumeRetirement = retirement
 					old.cancel()
@@ -1687,6 +1686,11 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 				run := mycli.run
 				var attempt *savedLegacyConnectedAttempt
 				if authenticated {
+					// Connected has no source socket. Treat it as a wakeup for
+					// an authenticated transport in the current handshake.
+					if !mycli.WAClient.IsLoggedIn() {
+						return
+					}
 					attempt = run.claimSavedLegacyConnected(epoch)
 					if attempt == nil {
 						return
@@ -1697,9 +1701,10 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 				verified, err := mycli.confirmSavedLegacyConnected(binding, epoch)
 				switch {
 				case err == nil:
+					verified.attempt = attempt
 					go func() {
 						if attempt != nil {
-							defer run.savedConnected.CompareAndSwap(attempt, nil)
+							defer run.releaseUndispatchedSavedLegacyConnected(attempt)
 						}
 						mycli.handleEventWithLegacyConfirmation(rawEvt, "", nil, verified, epoch)
 					}()
@@ -2952,10 +2957,21 @@ func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJI
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING WEBHOOK ===== Event: %s, Queue: %s, DataSize: %d bytes", mycli.userID, eventType, queueName, dataSize)
 
 		if legacyConnection != nil {
+			attempt := legacyConnection.attempt
+			if attempt == nil {
+				// A PushNameSetting may confirm first, but shares the same
+				// notification claim with an authenticated Connected wakeup.
+				attempt = mycli.run.claimSavedLegacyConnected(epoch)
+				if attempt == nil {
+					return
+				}
+				defer mycli.run.releaseUndispatchedSavedLegacyConnected(attempt)
+			}
 			delivery := mycli.savedLegacyConnectedDelivery(legacyConnection)
-			if delivery == nil {
+			if delivery == nil || !legacyConnection.current() {
 				return
 			}
+			attempt.dispatched = true
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 				go mycli.service.SendToGlobalQueues(eventType, values, mycli.userID)
 			}

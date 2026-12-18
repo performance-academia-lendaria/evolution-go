@@ -809,7 +809,7 @@ func TestSavedSessionPublicationRefusesDeferredAuthStoreLogout(t *testing.T) {
 	}
 }
 
-func authenticateResumeFixture(t *testing.T, client *whatsmeow.Client) *socket.FrameSocket {
+func attachResumeFixtureSocket(t *testing.T, client *whatsmeow.Client) *socket.FrameSocket {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -841,6 +841,12 @@ func authenticateResumeFixture(t *testing.T, client *whatsmeow.Client) *socket.F
 	// chain. The SDK still records authentication and reports socket liveness.
 	slot := reflect.ValueOf(client).Elem().FieldByName("socket")
 	*(**socket.NoiseSocket)(unsafe.Pointer(slot.UnsafeAddr())) = sock
+	return frame
+}
+
+func authenticateResumeFixture(t *testing.T, client *whatsmeow.Client) *socket.FrameSocket {
+	t.Helper()
+	frame := attachResumeFixtureSocket(t, client)
 	login, cancel := context.WithCancel(t.Context())
 	cancel()
 	connected := client.DangerousInternals().GetSocketWaitChan()
@@ -1633,7 +1639,8 @@ func TestSavedLegacyConnectedUsesNewerSocketEpochDuringDelivery(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the first notification did not reach the held delivery read")
 	}
-	// Whatsmeow can authenticate again on the same client after a 515.
+	// A 515 performs another Noise handshake on the same SDK client.
+	runtime.run.socketEpoch.Add(1)
 	sdk.DangerousInternals().DispatchEvent(&events.Connected{})
 	close(release)
 	select {
