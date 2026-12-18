@@ -1082,6 +1082,42 @@ func TestCheckQRSessionRequalifiesRouteAfterReadingCredential(t *testing.T) {
 	}
 }
 
+type socketClosingBeforeAssignment struct {
+	*resumeTestRepository
+	closeSocket func()
+}
+
+func (r *socketClosingBeforeAssignment) WithQRLegacyAssignment(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	r.closeSocket()
+	return r.resumeTestRepository.WithQRLegacyAssignment(ctx, expected, read)
+}
+
+func TestCheckQRSessionRejectsSocketClosedBeforeAssignment(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+	sdk := run.socket.Load()
+	frame := authenticateResumeFixture(t, sdk)
+	instance.Connected = true
+	run.pairedJID.Store(&instance.Jid)
+	run.connectFinished.Store(true)
+	runtime := &MyClient{run: run, WAClient: sdk, Instance: instance}
+	runtime.deliverySettings.Store(webhookDeliverySettings(instance))
+	w.myClientPointer.Set(instance.Id, runtime)
+	w.instanceRepository = &socketClosingBeforeAssignment{
+		resumeTestRepository: repo,
+		closeSocket: func() {
+			frame.Close(0)
+			if !sdk.IsLoggedIn() || sdk.IsConnected() {
+				t.Fatal("fixture must close the transport before the SDK dispatches Disconnected")
+			}
+		},
+	}
+
+	connected, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook), "")
+	if err != nil || connected {
+		t.Fatalf("the closed socket may be available for resume but cannot be ready: connected=%t, err=%v", connected, err)
+	}
+}
+
 func TestLateSavedLegacyConnectedWithClosedSocketDoesNotWriteOrNotify(t *testing.T) {
 	w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
 	sdk := run.socket.Load()

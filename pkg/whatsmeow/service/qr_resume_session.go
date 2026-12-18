@@ -77,14 +77,22 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 			return err
 		}
 		live := w.myClientPointer.Get(instanceID)
-		if live == nil {
+		if live == nil || !latest.Connected || !stillCurrent() {
+			return nil
+		}
+		run := live.run
+		if run == nil || run.socket.Load() != live.WAClient {
+			return ErrQRPairingPending
+		}
+		socketConnected, socketObserved := run.probeSocket(ctx, live.WAClient)
+		if !socketObserved {
+			return ErrQRPairingPending
+		}
+		if !socketConnected || w.myClientPointer.Get(instanceID) != live {
 			return nil
 		}
 		if expectedProxy != "" {
-			if live.run == nil {
-				return ErrQRPairingPending
-			}
-			applied := live.run.socketProxyFingerprint.Load()
+			applied := run.socketProxyFingerprint.Load()
 			if applied == nil || *applied != expectedProxy {
 				return nil
 			}
@@ -92,7 +100,7 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 		settings := live.deliverySettings.Load()
 		connected = settings != nil && settings.Webhook == latest.Webhook &&
 			hasQRMessageSubscription(settings) && w.hasQRWebhookDelivery(settings) &&
-			latest.Connected && receiptDeliveryReady(live.run, latest.HasQRAuthProof()) && stillCurrent()
+			receiptDeliveryReady(run, latest.HasQRAuthProof()) && stillCurrent()
 		return ctx.Err()
 	})
 	return err == nil && connected, err
