@@ -1240,6 +1240,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 				// Desabilita o proxy
 				client.SetProxy(nil)
+				run.socketProxyFingerprint.Store(nil)
 
 				// Tenta conectar sem proxy
 				err = client.ConnectContext(clientCtx)
@@ -1279,6 +1280,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 				// Desabilita o proxy
 				client.SetProxy(nil)
+				run.socketProxyFingerprint.Store(nil)
 
 				// Tenta conectar sem proxy
 				err = client.ConnectContext(clientCtx)

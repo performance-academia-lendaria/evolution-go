@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	instance_repository "github.com/evolution-foundation/evolution-go/pkg/instance/repository"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
 	"github.com/evolution-foundation/evolution-go/pkg/utils"
+	"go.mau.fi/whatsmeow/socket"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -78,12 +80,18 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 			return err
 		}
 		live := w.myClientPointer.Get(instanceID)
-		if live == nil || !latest.Connected || !stillCurrent() {
+		if live == nil || !stillCurrent() {
 			return nil
 		}
 		run := live.run
 		if run == nil || run.socket.Load() != live.WAClient {
 			return ErrQRPairingPending
+		}
+		if run.socketProxyFingerprint.Load() != nil {
+			return ErrQRSessionRoutingUnsupported
+		}
+		if !latest.Connected {
+			return nil
 		}
 		socketConnected, socketObserved := run.probeSocket(ctx, live.WAClient)
 		if !socketObserved {
@@ -91,12 +99,6 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 		}
 		if !socketConnected || w.myClientPointer.Get(instanceID) != live {
 			return nil
-		}
-		if expectedProxy != "" {
-			applied := run.socketProxyFingerprint.Load()
-			if applied == nil || *applied != expectedProxy {
-				return nil
-			}
 		}
 		settings := live.deliverySettings.Load()
 		connected = settings != nil && settings.Webhook == latest.Webhook &&
@@ -253,13 +255,29 @@ func (run *clientRun) resumeLiveness(ctx context.Context) (live, observed bool) 
 	return run.probeSocket(ctx, run.socket.Load())
 }
 
-// Resume does not start a new connection through an instance proxy or the host default.
+// The SDK clones the default HTTP transport and dials WSS as HTTPS.
 func (w *whatsmeowService) savedQRUsesConfiguredProxy(instance *instance_model.Instance) bool {
 	if w.config.ProxyHost != "" {
 		return true
 	}
 	var proxy ProxyConfig
-	return instance.Proxy != "" && json.Unmarshal([]byte(instance.Proxy), &proxy) == nil && proxy.Host != ""
+	if instance.Proxy != "" && json.Unmarshal([]byte(instance.Proxy), &proxy) == nil && proxy.Host != "" {
+		return true
+	}
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return true
+	}
+	if transport.Proxy == nil {
+		return false
+	}
+	req, err := http.NewRequest(http.MethodGet, socket.URL, nil)
+	if err != nil {
+		return true
+	}
+	req.URL.Scheme = "https"
+	route, err := transport.Proxy(req)
+	return err != nil || route != nil
 }
 
 // A required stored route remains pinned when callers omit the optional fingerprint.
@@ -460,6 +478,9 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 	if !observed || !live {
 		return false, ErrQRPairingPending
 	}
+	if old.socketProxyFingerprint.Load() != nil {
+		return false, ErrQRSessionRoutingUnsupported
+	}
 	socket = old.socket.Load()
 	if socket != nil && qrauth.Fingerprint(socket.Store) != cd.resumeCredentialFingerprint {
 		return false, ErrQRSessionUnavailable
@@ -472,12 +493,6 @@ func (w *whatsmeowService) reuseSavedQRWorker(ctx context.Context, old *clientRu
 			return false, ErrQRPairingPending
 		}
 		return true, nil
-	}
-	if cd.resumeProxyFingerprint != "" {
-		activeProxy := old.socketProxyFingerprint.Load()
-		if activeProxy == nil || *activeProxy != cd.resumeProxyFingerprint {
-			return false, nil
-		}
 	}
 	binding := cd.savedQRBinding()
 	if current == nil {

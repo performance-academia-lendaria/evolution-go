@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -729,6 +731,87 @@ func TestSavedQRResumeDefersSessionsRequiringProxy(t *testing.T) {
 			if run.ctx.Err() != nil || run.resumeRetirement != nil || sdk.DangerousInternals().IsExpectedDisconnect() ||
 				(state != "offline" && !sdk.IsConnected()) {
 				t.Fatal("the existing worker must keep its current state")
+			}
+		})
+	}
+}
+
+func TestSavedQRResumeDefersEffectiveHTTPSProxy(t *testing.T) {
+	const proxyCaseEnv = "EVOLUTION_TEST_SAVED_QR_HTTPS_PROXY"
+	if proxyCase := os.Getenv(proxyCaseEnv); proxyCase != "" {
+		w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+		sdk := run.socket.Load()
+		authenticateResumeFixture(t, sdk)
+		run.pairedJID.Store(&instance.Jid)
+		run.connectFinished.Store(true)
+		instance.Connected = true
+		live := &MyClient{run: run, WAClient: sdk, Instance: instance}
+		live.deliverySettings.Store(webhookDeliverySettings(instance))
+		w.myClientPointer.Set(instance.Id, live)
+
+		target := qrResumeTarget(instance.Jid, instance.Webhook)
+		connected, proofErr := w.CheckQRSession(t.Context(), instance.Id, target, "")
+		resumeErr := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, "")
+		if proxyCase == "bypass" {
+			if !connected || proofErr != nil || resumeErr != nil {
+				t.Fatalf("NO_PROXY must preserve a direct resume: connected=%t, check=%v, resume=%v", connected, proofErr, resumeErr)
+			}
+		} else if connected || !errors.Is(proofErr, ErrQRSessionRoutingUnsupported) || !errors.Is(resumeErr, ErrQRSessionRoutingUnsupported) {
+			t.Fatalf("effective proxy must defer resume: connected=%t, check=%v, resume=%v", connected, proofErr, resumeErr)
+		}
+		return
+	}
+
+	for _, tc := range []struct{ name, bypass string }{
+		{"proxied", ""},
+		{"bypass", "web.whatsapp.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// net/http caches proxy environment in each process.
+			child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSavedQRResumeDefersEffectiveHTTPSProxy$")
+			child.Env = append(os.Environ(), proxyCaseEnv+"="+tc.name,
+				"HTTPS_PROXY=http://fixture-proxy.example.test:8080", "https_proxy=",
+				"NO_PROXY="+tc.bypass, "no_proxy=")
+			if output, err := child.CombinedOutput(); err != nil {
+				t.Fatalf("proxy fixture: %v\n%s", err, output)
+			}
+		})
+	}
+}
+
+func TestSavedQRResumeDefersPreviouslyAppliedProxy(t *testing.T) {
+	for _, connected := range []bool{true, false} {
+		state := "connected"
+		if !connected {
+			state = "stale offline row"
+		}
+		t.Run(state, func(t *testing.T) {
+			w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+			w.instanceRepository = &onlineReuseRepository{
+				resumeTestRepository: repo,
+				confirm: func(current *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+					return verify(current)
+				},
+			}
+			sdk := run.socket.Load()
+			authenticateResumeFixture(t, sdk)
+			run.pairedJID.Store(&instance.Jid)
+			run.connectFinished.Store(true)
+			instance.Connected = connected
+			applied := "fixture-removed-proxy"
+			run.socketProxyFingerprint.Store(&applied)
+			live := &MyClient{run: run, WAClient: sdk, Instance: instance}
+			live.deliverySettings.Store(webhookDeliverySettings(instance))
+			w.myClientPointer.Set(instance.Id, live)
+
+			target := qrResumeTarget(instance.Jid, instance.Webhook)
+			ready, proofErr := w.CheckQRSession(t.Context(), instance.Id, target, "")
+			resumeErr := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, "")
+			if ready || !errors.Is(proofErr, ErrQRSessionRoutingUnsupported) || !errors.Is(resumeErr, ErrQRSessionRoutingUnsupported) {
+				t.Fatalf("saved session must retain the applied route: ready=%t, check=%v, resume=%v", ready, proofErr, resumeErr)
+			}
+			if !sdk.IsConnected() || run.ctx.Err() != nil {
+				t.Fatal("unsupported resume must keep the existing session")
 			}
 		})
 	}
