@@ -14,6 +14,7 @@ import (
 
 type SendHandler interface {
 	SendText(ctx *gin.Context)
+	SendVerifiedText(ctx *gin.Context)
 	SendLink(ctx *gin.Context)
 	SendMedia(ctx *gin.Context)
 	SendPoll(ctx *gin.Context)

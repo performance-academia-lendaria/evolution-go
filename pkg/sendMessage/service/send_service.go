@@ -38,6 +38,7 @@ import (
 
 type SendService interface {
 	SendText(data *TextStruct, instance *instance_model.Instance) (*MessageSendStruct, error)
+	SendVerifiedText(ctx context.Context, data *VerifiedTextStruct, instance *instance_model.Instance) (*MessageSendStruct, error)
 	SendLink(data *LinkStruct, instance *instance_model.Instance) (*MessageSendStruct, error)
 	SendMediaUrl(data *MediaStruct, instance *instance_model.Instance) (*MessageSendStruct, error)
 	SendMediaFile(data *MediaStruct, fileData []byte, instance *instance_model.Instance) (*MessageSendStruct, error)
@@ -618,22 +619,8 @@ func (s *sendService) sendTextWithRetry(data *TextStruct, instance *instance_mod
 			continue
 		}
 
-		msg := &waE2E.Message{
-			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-				Text: &data.Text,
-			},
-		}
-
-		message, err := s.SendMessage(instance, msg, "ExtendedTextMessage", &SendDataStruct{
-			Id:              data.Id,
-			Number:          data.Number,
-			Quoted:          data.Quoted,
-			Delay:           data.Delay,
-			MentionAll:      data.MentionAll,
-			MentionedJID:    data.MentionedJID,
-			FormatJid:       data.FormatJid,
-			ForwardingScore: data.ForwardingScore,
-		})
+		msg, args := textMessage(data)
+		message, err := s.SendMessage(instance, msg, "ExtendedTextMessage", args)
 
 		if err != nil {
 			// Check if it's a client disconnection error
@@ -654,6 +641,22 @@ func (s *sendService) sendTextWithRetry(data *TextStruct, instance *instance_mod
 	}
 
 	return nil, fmt.Errorf("failed to send text after %d attempts", maxRetries)
+}
+
+func textMessage(data *TextStruct) (*waE2E.Message, *SendDataStruct) {
+	msg := &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: &data.Text},
+	}
+	return msg, &SendDataStruct{
+		Id:              data.Id,
+		Number:          data.Number,
+		Quoted:          data.Quoted,
+		Delay:           data.Delay,
+		MentionAll:      data.MentionAll,
+		MentionedJID:    data.MentionedJID,
+		FormatJid:       data.FormatJid,
+		ForwardingScore: data.ForwardingScore,
+	}
 }
 
 func fetchLinkMetadata(url string) (string, string, string, error) {
@@ -2367,7 +2370,21 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 	if sender.IsEmpty() {
 		return nil, errors.New("no active session found")
 	}
+	return s.sendMessageTo(context.Background(), instance, msg, messageType, data, client, sender, recipient, nil)
+}
 
+type messageClient interface {
+	GenerateMessageID() types.MessageID
+	SendChatPresence(context.Context, types.JID, types.ChatPresence, types.ChatPresenceMedia) error
+	GetGroupInfo(context.Context, types.JID) (*types.GroupInfo, error)
+	SendMessage(context.Context, types.JID, *waE2E.Message, ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	Download(context.Context, whatsmeow.DownloadableMessage) ([]byte, error)
+}
+
+// sendMessageTo shares message construction, dispatch and publication after the
+// caller has selected a recipient and client. Check verified sessions again at
+// dispatch because presence and the caller's delay can precede the text send.
+func (s *sendService) sendMessageTo(ctx context.Context, instance *instance_model.Instance, msg *waE2E.Message, messageType string, data *SendDataStruct, client messageClient, sender, recipient types.JID, checkSession func() error) (*MessageSendStruct, error) {
 	var message string
 	if data.Id == "" {
 		message = client.GenerateMessageID()
@@ -2381,15 +2398,34 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 			media = "audio"
 		}
 
-		err := client.SendChatPresence(context.Background(), recipient, types.ChatPresence("composing"), types.ChatPresenceMedia(media))
-		if err != nil {
+		presence := func(state types.ChatPresence) error {
+			if checkSession != nil {
+				if err := checkSession(); err != nil {
+					return err
+				}
+			}
+			err := client.SendChatPresence(ctx, recipient, state, types.ChatPresenceMedia(media))
+			if err != nil && checkSession != nil {
+				return ErrVerifiedTextUnproven
+			}
+			return err
+		}
+		if err := presence(types.ChatPresenceComposing); err != nil {
 			return nil, err
 		}
 
-		time.Sleep(time.Duration(data.Delay) * time.Millisecond)
+		timer := time.NewTimer(time.Duration(data.Delay) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			if checkSession != nil {
+				return nil, ErrVerifiedTextUnproven
+			}
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 
-		err = client.SendChatPresence(context.Background(), recipient, types.ChatPresence("paused"), types.ChatPresenceMedia(media))
-		if err != nil {
+		if err := presence(types.ChatPresencePaused); err != nil {
 			return nil, err
 		}
 	}
@@ -2762,7 +2798,9 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		}
 	}
 
-	recipient.User = strings.ReplaceAll(recipient.User, "+", "")
+	if checkSession == nil {
+		recipient.User = strings.ReplaceAll(recipient.User, "+", "")
+	}
 
 	s.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Sending message to %s with ID %s", instance.Id, recipient.String(), message)
 
@@ -2780,7 +2818,12 @@ func (s *sendService) SendMessage(instance *instance_model.Instance, msg *waE2E.
 		sendExtra.AdditionalNodes = data.AdditionalNodes
 	}
 
-	response, err := client.SendMessage(context.Background(), recipient, msg, sendExtra)
+	if checkSession != nil {
+		if err := checkSession(); err != nil {
+			return nil, err
+		}
+	}
+	response, err := client.SendMessage(ctx, recipient, msg, sendExtra)
 	if err != nil {
 		s.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Error sending message: %v", instance.Id, err)
 		return nil, err
