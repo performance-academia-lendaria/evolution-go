@@ -3344,9 +3344,8 @@ func (w *whatsmeowService) startInstanceWithAdmission(admission context.Context,
 		if err != nil {
 			return err
 		}
-		// Defer exact-session resume on required proxies until the SDK can
-		// preserve pending transport events during a live proxy change.
-		if resumeWithMessages && expectedProxy != "" {
+		// The new resume flow currently admits direct connections only.
+		if resumeWithMessages && (expectedProxy != "" || w.savedQRUsesConfiguredProxy(instance)) {
 			return ErrQRSessionRoutingUnsupported
 		}
 	}

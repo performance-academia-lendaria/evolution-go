@@ -1926,3 +1926,30 @@ func TestSavedLegacySQLiteReloadKeepsRuntimeWriterAndSessionStores(t *testing.T)
 		t.Fatalf("metadata did not reach the runtime writer: %v", err)
 	}
 }
+
+func TestSavedQRResumeDefersOptionalProxy(t *testing.T) {
+	for _, useHostDefault := range []bool{false, true} {
+		name := "instance proxy"
+		if useHostDefault {
+			name = "host default"
+		}
+		t.Run(name, func(t *testing.T) {
+			w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+			if useHostDefault {
+				w.config.ProxyHost, w.config.ProxyPort, w.config.ProxyProtocol = "optional-proxy.example.test", "1080", "socks5"
+			} else {
+				instance.Proxy = `{"host":"optional-proxy.example.test","port":"1080","protocol":"socks5"}`
+			}
+			target := qrResumeTarget(instance.Jid, instance.Webhook)
+			if connected, err := w.CheckQRSession(t.Context(), instance.Id, target, ""); connected || !errors.Is(err, ErrQRSessionRoutingUnsupported) {
+				t.Errorf("optional proxy must be excluded from saved-session proof: connected=%t, err=%v", connected, err)
+			}
+			if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, ""); !errors.Is(err, ErrQRSessionRoutingUnsupported) {
+				t.Errorf("optional proxy must be excluded before starting saved-session resume: %v", err)
+			}
+			if run.ctx.Err() != nil || run.resumeRetirement != nil || run.resumeBinding.Load() != nil {
+				t.Fatal("proxy refusal changed the existing worker")
+			}
+		})
+	}
+}

@@ -45,7 +45,8 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 	if err != nil {
 		return false, err
 	}
-	if expectedProxy != "" || enabledEventTransport(current.RabbitmqEnable) || enabledEventTransport(current.WebSocketEnable) {
+	if expectedProxy != "" || w.savedQRUsesConfiguredProxy(current) ||
+		enabledEventTransport(current.RabbitmqEnable) || enabledEventTransport(current.WebSocketEnable) {
 		return false, ErrQRSessionRoutingUnsupported
 	}
 	current, savedFingerprint, err := w.qualifySavedQRSession(ctx, current, current.Jid, true)
@@ -250,6 +251,15 @@ func (run *clientRun) resumeLiveness(ctx context.Context) (live, observed bool) 
 		return true, true
 	}
 	return run.probeSocket(ctx, run.socket.Load())
+}
+
+// Resume does not start a new connection through an instance proxy or the host default.
+func (w *whatsmeowService) savedQRUsesConfiguredProxy(instance *instance_model.Instance) bool {
+	if w.config.ProxyHost != "" {
+		return true
+	}
+	var proxy ProxyConfig
+	return instance.Proxy != "" && json.Unmarshal([]byte(instance.Proxy), &proxy) == nil && proxy.Host != ""
 }
 
 // A required stored route remains pinned when callers omit the optional fingerprint.
