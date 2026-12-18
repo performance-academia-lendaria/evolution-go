@@ -104,7 +104,10 @@ func TestVerifiedTextRouteRequiresInstancePin(t *testing.T) {
 		{"invalid instance UUID", http.MethodPost, verifiedPath, fixtureToken, []string{"bad-uuid"}, http.StatusBadRequest},
 		{"repeated instance UUID", http.MethodPost, verifiedPath, fixtureToken, []string{fixtureID, fixtureID}, http.StatusBadRequest},
 		{"wrong resolved instance", http.MethodPost, verifiedPath, fixtureToken, []string{"58053d2c-c977-49b2-8d3f-9df5706ac667"}, http.StatusConflict},
-		{"wrong method", http.MethodGet, verifiedPath, fixtureToken, []string{fixtureID}, http.StatusNotFound},
+		{"capability available", http.MethodGet, verifiedPath, fixtureToken, []string{fixtureID}, http.StatusNoContent},
+		{"capability requires token", http.MethodGet, verifiedPath, "", []string{fixtureID}, http.StatusUnauthorized},
+		{"capability requires pin", http.MethodGet, verifiedPath, fixtureToken, nil, http.StatusBadRequest},
+		{"capability forbids wrong instance", http.MethodGet, verifiedPath, fixtureToken, []string{"58053d2c-c977-49b2-8d3f-9df5706ac667"}, http.StatusConflict},
 		{"invalid subroute", http.MethodPost, verifiedPath + "/extra", fixtureToken, []string{fixtureID}, http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,7 +155,7 @@ func TestVerifiedTextRoutePreservesExactInputAndResponse(t *testing.T) {
 		body string
 	}{
 		{"success", nil, http.StatusOK, `"message":"success"`},
-		{"mismatch", send_service.ErrVerifiedTextMismatch, http.StatusConflict, "recipient does not match"},
+		{"mismatch", send_service.ErrVerifiedTextMismatch, http.StatusConflict, `"code":"EVOLUTION_GO_RECIPIENT_MISMATCH"`},
 		{"unproven", send_service.ErrVerifiedTextUnproven, http.StatusServiceUnavailable, "verification unavailable"},
 		{"uncertain send", errors.New("private send detail"), http.StatusInternalServerError, "verified text send failed"},
 	} {

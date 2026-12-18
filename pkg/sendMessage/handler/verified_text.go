@@ -12,14 +12,33 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// SendVerifiedText is registered behind Auth, which validates the expected
-// instance header and resolves the actual instance from the token.
-func (s *sendHandler) SendVerifiedText(ctx *gin.Context) {
+// The Auth middleware resolves the instance and validates the pin's value.
+func verifiedTextInstance(ctx *gin.Context) *instance_model.Instance {
 	if len(ctx.Request.Header.Values(auth_middleware.ExpectedInstanceIDHeader)) == 0 {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "expected instance id is required"})
+		return nil
+	}
+	value, _ := ctx.Get("instance")
+	instance, ok := value.(*instance_model.Instance)
+	if !ok || instance == nil {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "not authorized"})
+		return nil
+	}
+	return instance
+}
+
+func (s *sendHandler) CheckVerifiedText(ctx *gin.Context) {
+	ctx.Header("Cache-Control", "no-store")
+	if verifiedTextInstance(ctx) != nil {
+		ctx.Status(http.StatusNoContent)
+	}
+}
+
+func (s *sendHandler) SendVerifiedText(ctx *gin.Context) {
+	instance := verifiedTextInstance(ctx)
+	if instance == nil {
 		return
 	}
-
 	var data send_service.VerifiedTextStruct
 	body, err := io.ReadAll(ctx.Request.Body)
 	if err != nil || json.Unmarshal(body, &data) != nil {
@@ -27,12 +46,6 @@ func (s *sendHandler) SendVerifiedText(ctx *gin.Context) {
 		return
 	}
 
-	value, _ := ctx.Get("instance")
-	instance, ok := value.(*instance_model.Instance)
-	if !ok || instance == nil {
-		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "not authorized"})
-		return
-	}
 	message, err := s.sendMessageService.SendVerifiedText(ctx.Request.Context(), &data, instance)
 	switch {
 	case err == nil:
@@ -40,7 +53,10 @@ func (s *sendHandler) SendVerifiedText(ctx *gin.Context) {
 	case errors.Is(err, send_service.ErrInvalidVerifiedText):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case errors.Is(err, send_service.ErrVerifiedTextMismatch):
-		ctx.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		ctx.JSON(http.StatusConflict, gin.H{
+			"code":  "EVOLUTION_GO_RECIPIENT_MISMATCH",
+			"error": err.Error(),
+		})
 	case errors.Is(err, send_service.ErrVerifiedTextUnproven):
 		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 	default:

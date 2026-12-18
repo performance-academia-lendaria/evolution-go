@@ -382,3 +382,38 @@ func TestSavedLegacyLateConnectedDoesNotSupersedeAuthenticatedTransport(t *testi
 		})
 	}
 }
+
+func TestSavedResumeReceiptTerminalBypassesFullReadinessBuffer(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	sdk := run.socket.Load()
+	run.pairedJID.Store(&instance.Jid)
+	run.connectFinished.Store(true)
+	run.receiptSession = &receiptSession{ready: make(chan struct{})}
+	runtime := &MyClient{service: w, run: run, ctx: run.ctx, userID: instance.Id,
+		WAClient: sdk, Instance: instance, loggerWrapper: w.loggerWrapper}
+	runtime.registerSocketHandlers()
+	for range pendingSessionEvents {
+		sdk.DangerousInternals().DispatchEvent(&events.Archive{})
+	}
+	handled := make(chan struct{})
+	sdk.AddEventHandler(func(event any) {
+		if _, ok := event.(*events.ClientOutdated); ok {
+			close(handled)
+		}
+	})
+	sdk.DangerousInternals().HandleConnectFailure(run.ctx, &waBinary.Node{
+		Tag: "failure", Attrs: waBinary.Attrs{"reason": "405"},
+	})
+	select {
+	case <-handled:
+	case <-time.After(time.Second):
+		t.Fatal("the terminal login failure waited for receipt readiness")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, instance.Jid, "")
+	if !errors.Is(err, ErrQRPairingPending) || run.ctx.Err() == nil {
+		t.Fatalf("resume should begin replacing the worker after terminal handling: %v", err)
+	}
+}

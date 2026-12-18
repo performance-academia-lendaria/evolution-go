@@ -144,9 +144,8 @@ func (mycli *MyClient) handleReceiptEvent(event any) bool {
 			}
 		}
 		return true
-	case *events.QR, *events.PairError, *events.PairPasskeyRequest, *events.PairPasskeyConfirmation,
-		*events.PairPasskeyError, *events.ConnectFailure, *events.LoggedOut,
-		*events.TemporaryBan, *events.StreamReplaced:
+	case events.PermanentDisconnect, *events.PairError,
+		*events.QR, *events.PairPasskeyRequest, *events.PairPasskeyConfirmation, *events.PairPasskeyError:
 		mycli.handleEvent(event, "")
 		return true
 	case *events.PairSuccess:
