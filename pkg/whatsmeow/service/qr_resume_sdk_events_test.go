@@ -13,6 +13,7 @@ import (
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
 	"github.com/evolution-foundation/evolution-go/pkg/qrauth"
+	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/store"
@@ -123,6 +124,111 @@ func TestSavedResumeDefersToQueuedSDKLegacyLogout(t *testing.T) {
 	}
 }
 
+type resumeReceiptLogoutRepository struct {
+	*resumeTestRepository
+	revoke func(instance_model.QRHistoryRevocation, string) (bool, error)
+}
+
+func (r *resumeReceiptLogoutRepository) RecordQRHistoryRevocation(_ context.Context, proof instance_model.QRHistoryRevocation, reason string) (bool, error) {
+	return r.revoke(proof, reason)
+}
+
+func TestSavedResumeDefersToQueuedSDKReceiptLogout(t *testing.T) {
+	w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
+	sdk := run.socket.Load()
+	frame := authenticateResumeFixture(t, sdk)
+	w.starts.Delete(instance.Id)
+	id := uuid.New()
+	instance.Id = id.String()
+	w.starts.Store(instance.Id, run)
+	jid := instance.Jid
+	run.pairedJID.Store(&jid)
+	run.connectFinished.Store(true)
+	proof := qrauth.PairingAttempt{
+		Identity: qrauth.Identity{StoreID: uuid.New(), Generation: uuid.New()},
+		JID:      sdk.Store.GetJID(), Fingerprint: qrauth.Fingerprint(sdk.Store),
+	}
+	instance.QRAuthStoreID, instance.QRAuthGeneration, instance.QRCredentialFingerprint = &proof.StoreID, &proof.Generation, &proof.Fingerprint
+	run.receiptSession = &receiptSession{ready: make(chan struct{}), restored: &proof}
+	revocations := 0
+	w.instanceRepository = &resumeReceiptLogoutRepository{resumeTestRepository: repo,
+		revoke: func(job instance_model.QRHistoryRevocation, reason string) (bool, error) {
+			if job.InstanceID != id || job.JID != jid || job.ClientName != instance.ClientName ||
+				job.AuthStoreID != proof.StoreID || job.AuthGeneration != proof.Generation ||
+				job.CredentialFingerprint != proof.Fingerprint || !job.NotifyLogout ||
+				reason != events.ConnectFailureLoggedOut.String() {
+				t.Error("logout changed the exact receipt-backed assignment")
+			}
+			revocations++
+			instance.Jid, instance.Connected, instance.DisconnectReason = "", false, reason
+			return true, nil
+		},
+	}
+	queued, release, handled := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	sdk.AddEventHandler(func(event any) {
+		if _, ok := event.(*events.LoggedOut); ok {
+			close(queued)
+			<-release
+		}
+	})
+	runtime := &MyClient{service: w, run: run, ctx: run.ctx, userID: instance.Id, WAClient: sdk,
+		Instance: instance, instanceRepository: w.instanceRepository, config: w.config, loggerWrapper: w.loggerWrapper}
+	w.myClientPointer.Set(instance.Id, runtime)
+	runtime.registerSocketHandlers()
+	sdk.AddEventHandler(func(event any) {
+		if _, ok := event.(*events.LoggedOut); ok {
+			close(handled)
+		}
+	})
+	sdk.DangerousInternals().HandleStreamError(run.ctx, &waBinary.Node{
+		Tag: "stream:error", Attrs: waBinary.Attrs{"code": "401"},
+		Content: []waBinary.Node{{Tag: "conflict", Attrs: waBinary.Attrs{"type": "device_removed"}}},
+	})
+	select {
+	case <-queued:
+	case <-time.After(time.Second):
+		t.Fatal("SDK did not queue the receipt logout")
+	}
+	frame.Close(0)
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	err := w.ResumeQRSession(ctx, instance.Id, instance.Webhook, jid, "")
+	cancel()
+	if !errors.Is(err, ErrQRPairingPending) || run.ctx.Err() != nil {
+		t.Errorf("resume must defer without canceling the receipt worker: %v", err)
+	}
+	unblock()
+	select {
+	case <-handled:
+	case <-time.After(time.Second):
+		t.Fatal("SDK did not complete receipt logout delivery")
+	}
+	if revocations != 1 || !run.receiptSession.historyRevoked.Load() {
+		t.Errorf("receipt revocation was not recorded exactly once: %d", revocations)
+	}
+	if err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, jid, ""); !errors.Is(err, ErrQRSessionUnavailable) {
+		t.Errorf("resume could still qualify the revoked companion: %v", err)
+	}
+}
+
+func TestSavedResumeWhileReceiptWorkerPublishesSocket(t *testing.T) {
+	w, run, instance, _ := savedSessionWorker(t, "MESSAGE")
+	run.socket.Store(nil)
+	initialized := make(chan struct{})
+	go func() {
+		run.dataMu.Lock()
+		run.receiptSession = &receiptSession{ready: make(chan struct{})}
+		run.dataMu.Unlock()
+		close(initialized)
+	}()
+	err := w.ResumeQRSession(t.Context(), instance.Id, instance.Webhook, instance.Jid, "")
+	<-initialized
+	if !errors.Is(err, ErrQRPairingPending) || run.ctx.Err() != nil {
+		t.Fatalf("an unpublished worker should defer resume without cancellation: %v", err)
+	}
+}
+
 func TestSavedResumeExpectedCloseClearsBeforeFailed515Reconnect(t *testing.T) {
 	_, run, instance, _ := savedSessionWorker(t, "MESSAGE,CONNECTION")
 	sdk := run.socket.Load()
@@ -146,18 +252,18 @@ func TestSavedResumeExpectedCloseClearsBeforeFailed515Reconnect(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("SDK did not attempt the loopback reconnect")
 	}
-	if internals.IsExpectedDisconnect() || run.awaitingLegacyTerminalEvent() {
+	if internals.IsExpectedDisconnect() || run.awaitingSocketTerminalEvent() {
 		t.Error("the nonterminal 515 close could leave resume waiting for a terminal event")
 	}
 	// IsConnected waits for the failed attempt to release the SDK socket
 	// lock. The SDK has no terminal event to clear the guard at that point.
-	if sdk.IsConnected() || run.awaitingLegacyTerminalEvent() {
+	if sdk.IsConnected() || run.awaitingSocketTerminalEvent() {
 		t.Error("the failed reconnect did not leave a retired, resumable transport")
 	}
 
 	run.cancel()
 	sdk.Disconnect()
-	if !internals.IsExpectedDisconnect() || run.awaitingLegacyTerminalEvent() {
+	if !internals.IsExpectedDisconnect() || run.awaitingSocketTerminalEvent() {
 		t.Error("app shutdown was mistaken for an undelivered terminal event")
 	}
 }

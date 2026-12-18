@@ -243,7 +243,7 @@ func (run *clientRun) resumeLiveness(ctx context.Context) (live, observed bool) 
 	if run.ctx.Err() != nil || run.qrEnding.Load() || run.remoteLogout.Load() {
 		return false, true
 	}
-	if run.awaitingLegacyTerminalEvent() {
+	if run.awaitingSocketTerminalEvent() {
 		return false, false
 	}
 	if !run.connectFinished.Load() {
@@ -744,7 +744,7 @@ func (mycli *MyClient) dispatchSocketEvent(event any) bool {
 		run.socketTerminalEvents.Add(1)
 	case events.PermanentDisconnect, *events.PairError:
 		run.socketTerminalEvents.Add(1)
-		if run.receiptSession == nil && mycli.WAClient.DangerousInternals().IsExpectedDisconnect() {
+		if mycli.WAClient.DangerousInternals().IsExpectedDisconnect() {
 			defer run.handledTerminalEpoch.Store(&epoch)
 		}
 	}
@@ -755,14 +755,14 @@ func (mycli *MyClient) dispatchSocketEvent(event any) bool {
 	return true
 }
 
-// An unauthenticated legacy socket that the SDK marked as expected may
+// An unauthenticated socket that the SDK marked as expected may
 // still be delivering a terminal event. Let its handler classify the close
 // and persist any exact revocation without holding the resume lifecycle lock.
 // A 515 reconnect clears the SDK flag before it starts the next handshake.
-func (run *clientRun) awaitingLegacyTerminalEvent() bool {
+func (run *clientRun) awaitingSocketTerminalEvent() bool {
 	socket := run.socket.Load()
-	if run.ctx.Err() != nil || run.receiptSession != nil || run.pairedJID.Load() == nil ||
-		socket == nil || !socket.DangerousInternals().IsExpectedDisconnect() || socket.IsLoggedIn() {
+	if socket == nil || run.ctx.Err() != nil || run.pairedJID.Load() == nil ||
+		!socket.DangerousInternals().IsExpectedDisconnect() || socket.IsLoggedIn() {
 		return false
 	}
 	handled := run.handledTerminalEpoch.Load()
@@ -792,7 +792,7 @@ func (w *whatsmeowService) prepareResumeDisconnect(ctx context.Context, run *cli
 	}
 	internals := socket.DangerousInternals()
 	if internals.IsExpectedDisconnect() {
-		return !run.awaitingLegacyTerminalEvent()
+		return !run.awaitingSocketTerminalEvent()
 	}
 	paired := run.pairedJID.Load()
 	current := w.myClientPointer.Get(id)
@@ -812,7 +812,7 @@ func (w *whatsmeowService) prepareResumeDisconnect(ctx context.Context, run *cli
 	if internals.IsExpectedDisconnect() {
 		retirement.disconnectClient = nil
 		retirement.observedRemote = false
-		return !run.awaitingLegacyTerminalEvent()
+		return !run.awaitingSocketTerminalEvent()
 	}
 	internals.ExpectDisconnect()
 	return true
