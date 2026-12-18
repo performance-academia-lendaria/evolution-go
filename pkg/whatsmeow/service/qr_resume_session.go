@@ -62,24 +62,40 @@ func (w *whatsmeowService) CheckQRSession(ctx context.Context, instanceID, expec
 	if fingerprint != savedFingerprint {
 		return false, ErrQRSessionUnavailable
 	}
-	if live := w.myClientPointer.Get(instanceID); live != nil {
+	// The socket probe ran outside the assignment lock. Qualify the same
+	// transport against the latest locked route before giving a ready proof.
+	withAssignment := w.instanceRepository.WithQRLegacyAssignment
+	if current.HasQRAuthProof() {
+		withAssignment = w.instanceRepository.WithQRPromotedDevice
+	}
+	var connected bool
+	err = withAssignment(ctx, current, func(latest *instance_model.Instance) error {
+		if latest.Webhook != current.Webhook {
+			return instance_repository.ErrInstanceWebhookConflict
+		}
+		if err := checkSavedQRAssignment(latest, current); err != nil {
+			return err
+		}
+		live := w.myClientPointer.Get(instanceID)
+		if live == nil {
+			return nil
+		}
 		if expectedProxy != "" {
 			if live.run == nil {
-				return false, ErrQRPairingPending
+				return ErrQRPairingPending
 			}
 			applied := live.run.socketProxyFingerprint.Load()
 			if applied == nil || *applied != expectedProxy {
-				return false, nil
+				return nil
 			}
 		}
 		settings := live.deliverySettings.Load()
-		if settings != nil && settings.Webhook == current.Webhook &&
+		connected = settings != nil && settings.Webhook == latest.Webhook &&
 			hasQRMessageSubscription(settings) && w.hasQRWebhookDelivery(settings) &&
-			current.Connected && receiptDeliveryReady(live.run, current.HasQRAuthProof()) && stillCurrent() {
-			return true, nil
-		}
-	}
-	return false, nil
+			latest.Connected && receiptDeliveryReady(live.run, latest.HasQRAuthProof()) && stillCurrent()
+		return ctx.Err()
+	})
+	return err == nil && connected, err
 }
 
 func qrResumeTarget(jid, callback string) string {

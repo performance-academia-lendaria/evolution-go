@@ -1036,6 +1036,46 @@ func TestOfflineLegacySocketStillOffersResume(t *testing.T) {
 	}
 }
 
+func TestCheckQRSessionRequalifiesRouteAfterReadingCredential(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*instance_model.Instance)
+		err    error
+	}{
+		{"unchanged", func(*instance_model.Instance) {}, nil},
+		{"changed callback", func(instance *instance_model.Instance) {
+			instance.Webhook = "https://receiver.example.test/new-authorization"
+		}, instance_repository.ErrInstanceWebhookConflict},
+		{"changed proxy", func(instance *instance_model.Instance) {
+			instance.Proxy = `{"required":true,"host":"proxy.example.test","port":"8080"}`
+		}, ErrQRPairingPending},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w, run, instance, repo := savedSessionWorker(t, "MESSAGE")
+			client := run.socket.Load()
+			instance.Connected = true
+			run.pairedJID.Store(&instance.Jid)
+			run.connectFinished.Store(true)
+			runtime := &MyClient{run: run, WAClient: client, Instance: instance}
+			runtime.deliverySettings.Store(webhookDeliverySettings(instance))
+			w.myClientPointer.Set(instance.Id, runtime)
+			repo.legacyRead = func(expected *instance_model.Instance, use func(*instance_model.Instance) error) error {
+				err := use(expected)
+				// The persisted route can change once the credential read releases
+				// its lock, before the old runtime reports an authenticated socket.
+				test.change(instance)
+				authenticateResumeFixture(t, client)
+				return err
+			}
+
+			connected, err := w.CheckQRSession(t.Context(), instance.Id, qrResumeTarget(instance.Jid, instance.Webhook), "")
+			if connected != (test.err == nil) || !errors.Is(err, test.err) {
+				t.Fatalf("unexpected ready proof: connected=%t, err=%v", connected, err)
+			}
+		})
+	}
+}
+
 func TestLateSavedLegacyConnectedWithClosedSocketDoesNotWriteOrNotify(t *testing.T) {
 	w, run, instance, repo := savedSessionWorker(t, "MESSAGE,CONNECTION")
 	sdk := run.socket.Load()
