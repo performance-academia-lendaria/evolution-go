@@ -274,8 +274,9 @@ func (run *clientRun) probeSocket(ctx context.Context, client *whatsmeow.Client)
 	}
 	result := make(chan bool, 1)
 	go func() {
-		defer run.socketProbe.Unlock()
-		result <- client.IsConnected()
+		connected := client.IsConnected()
+		run.socketProbe.Unlock()
+		result <- connected
 	}()
 	timer := time.NewTimer(50 * time.Millisecond)
 	defer timer.Stop()
