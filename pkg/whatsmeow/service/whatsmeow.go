@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,6 +58,7 @@ type WhatsmeowService interface {
 	StartClient(clientData *ClientData)
 	HasQRWorker(instanceID string) bool
 	SnapshotAuthenticatedSession(ctx context.Context, instanceID, jid string) (fingerprint string, current func() bool)
+	SnapshotVerifiedSendSession(ctx context.Context, instanceID string, client *whatsmeow.Client) (sender types.JID, generation context.Context, current func() bool)
 	ConnectOnStartup(clientName string)
 	ResumeQRUnlinks(context.Context, string)
 	ResumeQRPairingRollbacks(context.Context)
@@ -64,6 +66,8 @@ type WhatsmeowService interface {
 	StartInstance(instanceId string) error
 	StartConfiguredInstance(instanceId string) error
 	StartQrInstance(instanceId, webhook string) error
+	ResumeQRSession(ctx context.Context, instanceID, webhook, jid, expectedProxy string) error
+	CheckQRSession(ctx context.Context, instanceID, expectedTarget, expectedProxy string) (bool, error)
 	ConfigureReceiptHistory(context.Context, *instance_model.Instance, bool) error
 	PairingClient(instanceID string) *whatsmeow.Client
 	CancelProvisionalQR(instanceID string, client *whatsmeow.Client) error
@@ -131,6 +135,7 @@ type MyClient struct {
 	eventHandlerID     uint32
 	userID             string
 	Instance           *instance_model.Instance
+	deliverySettings   atomic.Pointer[instance_model.Instance]
 	token              string
 	subscriptions      []string
 	webhookUrl         string
@@ -156,34 +161,60 @@ type MyClient struct {
 	passkeyCeremony    *ceremony.Store
 }
 
+type savedSessionBinding struct {
+	jid              string
+	fingerprint      string
+	proxyFingerprint string
+	routing          savedSessionRouting
+	requireMessages  bool
+}
+
+type savedSessionRetirement struct {
+	owner              string
+	jid                string
+	disconnectClient   *MyClient
+	observedRemote     bool
+	disconnectNotified bool // protected by the run's pairingGate
+}
+
 // clientRun is published before asynchronous store/connection initialization.
 type clientRun struct {
-	qrEnding        atomic.Bool
-	connectFinished atomic.Bool
-	pairingCommit   atomic.Bool
-	pairingSaved    atomic.Bool
-	remoteLogout    atomic.Bool
-	pairedJID       atomic.Pointer[string]
-	pairSuccessJID  atomic.Pointer[string]
-	pendingPairing  atomic.Pointer[pendingQRPairing]
-	pairingRetry    atomic.Bool
-	connectedRetry  atomic.Bool
-	pairingGate     sync.Mutex
-	pairingWrite    sync.Mutex
-	pairingWriteJID string // protected by pairingWrite
-	restoredPairing bool   // set before publishing the runtime
-	pairingDevices  *qrauth.DeviceStore
-	receiptSession  *receiptSession
-	receiptAwaiting atomic.Bool
-	socket          atomic.Pointer[whatsmeow.Client]
-	socketEpoch     atomic.Uint64
-	socketProbe     sync.Mutex
-	writes          *instanceWrites
-	dataMu          sync.Mutex
-	data            *ClientData
-	ctx             context.Context
-	cancel          context.CancelFunc
-	stopped         chan struct{}
+	resumeJID              string // immutable after publication
+	resumeBinding          atomic.Pointer[savedSessionBinding]
+	autoReconnectPending   atomic.Bool
+	qrEnding               atomic.Bool
+	connectFinished        atomic.Bool
+	pairingCommit          atomic.Bool
+	pairingSaved           atomic.Bool
+	remoteLogout           atomic.Bool
+	pairedJID              atomic.Pointer[string]
+	pairSuccessJID         atomic.Pointer[string]
+	pendingPairing         atomic.Pointer[pendingQRPairing]
+	pairingRetry           atomic.Bool
+	connectedRetry         atomic.Bool
+	savedConnected         atomic.Pointer[savedLegacyConnectedAttempt]
+	pairingGate            sync.Mutex
+	resumeRetirement       *savedSessionRetirement // protected by pairingGate
+	resumeRetirementErr    error                   // read only after stopped closes
+	pairingWrite           sync.Mutex
+	pairingWriteJID        string // protected by pairingWrite
+	restoredPairing        bool   // set before publishing the runtime
+	pairingDevices         *qrauth.DeviceStore
+	receiptSession         *receiptSession
+	receiptAwaiting        atomic.Bool
+	socket                 atomic.Pointer[whatsmeow.Client]
+	socketProxyFingerprint atomic.Pointer[string]
+	socketEpoch            atomic.Uint64 // Noise handshake generation
+	verifiedSendGeneration atomic.Pointer[verifiedSendGeneration]
+	socketTerminalEvents   atomic.Uint64
+	handledTerminalEpoch   atomic.Pointer[uint64]
+	socketProbe            sync.Mutex
+	writes                 *instanceWrites
+	dataMu                 sync.Mutex
+	data                   *ClientData
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	stopped                chan struct{}
 }
 
 type instanceWrites struct {
@@ -225,10 +256,14 @@ func (mycli *MyClient) writeInstanceData(write func() error) error {
 }
 
 type ClientData struct {
-	Instance      *instance_model.Instance
-	Subscriptions []string
-	Phone         string
-	IsProxy       bool
+	resumeWithMessages          bool
+	resumeCredentialFingerprint string
+	resumeProxyFingerprint      string
+	resumeJID                   string
+	Instance                    *instance_model.Instance
+	Subscriptions               []string
+	Phone                       string
+	IsProxy                     bool
 }
 
 type Values struct {
@@ -316,10 +351,18 @@ func (w *whatsmeowService) attemptReconnect(instanceID string, expected *whatsme
 			return reconnectResult{}, ErrQRPairingPending
 		}
 	}
-	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID)
+	var resumeJID, fingerprint string
+	if value, found := w.starts.Load(instanceID); found {
+		run := value.(*clientRun)
+		resumeJID = run.resumeJID
+		if binding := run.resumeBinding.Load(); binding != nil {
+			resumeJID, fingerprint = binding.jid, binding.fingerprint
+		}
+	}
+	return reconnectResult{executed: true, retired: current}, w.restartClient(instanceID, resumeJID, fingerprint)
 }
 
-func (w *whatsmeowService) restartClient(instanceId string) error {
+func (w *whatsmeowService) restartClient(instanceId, resumeJID, fingerprint string) error {
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting reconnection process - simulating restart", instanceId)
 
 	if err := w.retireClientForRestart(instanceId); err != nil {
@@ -333,6 +376,26 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 		}
 		w.userInfoCache.Delete(instance.Token)
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] UserInfo cache cleared for token: %s", instanceId, instance.Token)
+	}
+
+	if resumeJID != "" {
+		// A resumed worker still belongs to the same credential. Load its
+		// current connection settings without overwriting a logout reason.
+		writeCtx, cancel := context.WithTimeout(context.Background(), qrStateWriteTimeout)
+		err := w.instanceRepository.MarkSavedQRDisconnected(writeCtx, instanceId, w.config.ClientName, resumeJID)
+		cancel()
+		if err != nil {
+			w.loggerWrapper.GetLogger(instanceId).LogWarn("Could not mark the saved session offline before reconnect")
+		}
+		for attempt := 0; ; attempt++ {
+			err := w.startInstanceWithAdmission(context.Background(), instanceId, "", false, resumeJID, fingerprint, "")
+			if err == nil || attempt == 2 || errors.Is(err, ErrQRSessionUnavailable) ||
+				errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, instance_repository.ErrInstanceWebhookConflict) {
+				return err
+			}
+			// The former worker's context was canceled during retirement.
+			time.Sleep(time.Second)
+		}
 	}
 
 	// Passo 3: Atualizar status no banco
@@ -358,7 +421,7 @@ func (w *whatsmeowService) restartClient(instanceId string) error {
 
 	// Passo 5: Iniciar nova instância como se fosse a primeira vez
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting fresh instance", instanceId)
-	return w.startInstance(instanceId, "", false)
+	return w.startInstance(instanceId, "", false, "")
 }
 
 var ErrQRPairingPending = errors.New("device pairing still being persisted")
@@ -516,38 +579,42 @@ func (w *whatsmeowService) HasQRWorker(id string) bool {
 }
 
 func (w *whatsmeowService) SnapshotAuthenticatedSession(ctx context.Context, id, jid string) (string, func() bool) {
+	fingerprint, current, _ := w.snapshotAuthenticatedSession(ctx, id, jid)
+	return fingerprint, current
+}
+
+func (w *whatsmeowService) snapshotAuthenticatedSession(ctx context.Context, id, jid string) (string, func() bool, bool) {
 	value, found := w.starts.Load(id)
 	if !found || jid == "" {
-		return "", nil
+		return "", nil, true
 	}
 	run := value.(*clientRun)
 	paired := run.pairedJID.Load()
 	client := run.socket.Load()
 	epoch := run.socketEpoch.Load()
+	terminalEvents := run.socketTerminalEvents.Load()
 	current := func() bool {
 		worker, _ := w.starts.Load(id)
 		return worker == run && run.pairedJID.Load() == paired && run.socket.Load() == client &&
-			run.socketEpoch.Load() == epoch && run.ctx.Err() == nil && !run.qrEnding.Load() &&
+			run.socketEpoch.Load() == epoch && run.socketTerminalEvents.Load() == terminalEvents &&
+			run.ctx.Err() == nil && !run.qrEnding.Load() &&
 			!run.remoteLogout.Load() && client.IsLoggedIn()
 	}
 	if paired == nil || *paired != jid || client == nil || !current() {
-		return "", nil
+		return "", nil, true
 	}
-	if connected, observed := run.probeSocket(ctx, client); !observed || !connected || !current() {
-		return "", nil
+	connected, observed := run.probeSocket(ctx, client)
+	if !observed {
+		return "", nil, false
+	}
+	if !connected || !current() {
+		return "", nil, true
 	}
 	fingerprint := qrauth.Fingerprint(client.Store)
 	if fingerprint == "" {
-		return "", nil
+		return "", nil, true
 	}
-	return fingerprint, current
-}
-
-func (run *clientRun) observeSocketEvent(event any) {
-	switch event.(type) {
-	case *events.Connected, *events.Disconnected, *events.LoggedOut, *events.StreamReplaced, *events.ConnectFailure:
-		run.socketEpoch.Add(1)
-	}
+	return fingerprint, current, true
 }
 
 func (run *clientRun) live() bool {
@@ -562,30 +629,120 @@ func (run *clientRun) live() bool {
 }
 
 func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) error {
+	return w.startClientWithAdmission(context.Background(), cd, refreshPublished)
+}
+
+func (w *whatsmeowService) startClientWithAdmission(admission context.Context, cd *ClientData, refreshPublished bool) error {
 	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(cd.Instance) {
 		return ErrQRPairingPending
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	value, _ := w.instanceWrites.LoadOrStore(cd.Instance.Id, &instanceWrites{})
-	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: cd, writes: value.(*instanceWrites)}
+	run := &clientRun{ctx: ctx, cancel: cancel, stopped: make(chan struct{}), data: cd, writes: value.(*instanceWrites), resumeJID: cd.resumeJID}
 	for {
 		previous, running := w.starts.LoadOrStore(cd.Instance.Id, run)
 		if !running {
 			break
 		}
 		old := previous.(*clientRun)
-		if old.live() {
+		select {
+		case <-old.stopped:
+			if old.resumeRetirementErr != nil {
+				// A stopped generation can still own a failed scoped offline
+				// write. No replacement may dial until it has been retried.
+				if err := w.markRetiredSavedQROffline(admission, cd.Instance.Id, old.resumeRetirement); err != nil {
+					cancel()
+					return err
+				}
+				w.starts.CompareAndDelete(cd.Instance.Id, old)
+				continue
+			}
+		default:
+		}
+		var live bool
+		if cd.resumeWithMessages {
+			var observed bool
+			live, observed = old.resumeLiveness(admission)
+			if !observed {
+				cancel()
+				return ErrQRPairingPending
+			}
+		} else {
+			live = old.live()
+		}
+		if live && cd.resumeJID != "" {
+			reused, err := w.reuseSavedQRWorker(admission, old, cd)
+			if err != nil || reused {
+				cancel()
+				return err
+			}
+		}
+		if live && cd.resumeJID == "" {
 			old.dataMu.Lock()
 			current := w.myClientPointer.Get(cd.Instance.Id)
+			var err error
 			if current == nil {
-				old.data = cd
+				if binding := old.resumeBinding.Load(); binding == nil {
+					old.data = cd
+				} else if binding.routing != savedQRRouting(cd.Instance) {
+					err = ErrQRPairingPending
+				}
 			} else if refreshPublished && (current.ctx == nil || current.ctx.Err() == nil) {
 				old.data = cd
 				w.applyClientSettings(current, cd)
 			}
 			old.dataMu.Unlock()
 			cancel()
-			return nil
+			return err
+		}
+		if cd.resumeWithMessages {
+			// A disconnected socket can leave a worker waiting for cancellation.
+			// Only that worker may release its runtime slot after cleanup.
+			if !old.pairingGate.TryLock() {
+				cancel()
+				return ErrQRPairingPending
+			}
+			if old.remoteLogout.Load() || old.pairingCommit.Load() ||
+				old.autoReconnectPending.Load() {
+				old.pairingGate.Unlock()
+				cancel()
+				return ErrQRPairingPending
+			}
+			retiringJID := old.assignedSavedJID()
+			if old.ctx.Err() == nil && !old.qrEnding.Load() && admission.Err() == nil {
+				retirement := &savedSessionRetirement{owner: w.config.ClientName, jid: retiringJID}
+				if !w.prepareResumeDisconnect(admission, old, cd.Instance.Id, live, retirement) {
+					old.pairingGate.Unlock()
+					cancel()
+					return ErrQRPairingPending
+				}
+				if old.ctx.Err() == nil {
+					old.resumeRetirement = retirement
+					old.cancel()
+				}
+			}
+			workerMarksOffline := old.resumeRetirement != nil
+			old.pairingGate.Unlock()
+			select {
+			case <-old.stopped:
+				if old.resumeRetirementErr != nil {
+					continue
+				}
+				if !workerMarksOffline && retiringJID != "" && (live || cd.Instance.Connected) {
+					writeCtx, release := context.WithTimeout(admission, qrStateWriteTimeout)
+					err := w.instanceRepository.MarkSavedQRDisconnected(writeCtx, cd.Instance.Id, w.config.ClientName, retiringJID)
+					release()
+					if err != nil {
+						cancel()
+						return err
+					}
+				}
+				w.starts.CompareAndDelete(cd.Instance.Id, old)
+				continue
+			case <-admission.Done():
+				cancel()
+				return ErrQRPairingPending
+			}
 		}
 		if old.ctx.Err() == nil && !old.qrEnding.Load() {
 			if err := w.retireClientForRestart(cd.Instance.Id); err != nil {
@@ -597,7 +754,7 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 			cancel()
 			return err
 		}
-		if cd.Instance.Qrcode != "" {
+		if cd.resumeJID == "" && cd.Instance.Qrcode != "" {
 			writeCtx, cancelWrite := context.WithTimeout(ctx, qrStateWriteTimeout)
 			err := w.instanceRepository.UpdateQrcodeContext(writeCtx, cd.Instance.Id, "")
 			cancelWrite()
@@ -625,17 +782,63 @@ func (w *whatsmeowService) startClient(cd *ClientData, refreshPublished bool) er
 			}
 		}
 	}
+	if cd.resumeJID != "" {
+		if err := w.prepareSavedQRSession(admission, cd); err != nil {
+			cancel()
+			w.starts.CompareAndDelete(cd.Instance.Id, run)
+			close(run.stopped)
+			return err
+		}
+		run.resumeBinding.Store(cd.savedQRBinding())
+	}
 	go w.runClient(cd, run)
 	return nil
 }
 
+func (w *whatsmeowService) finishClientRun(id string, run *clientRun) {
+	run.cancel()
+	run.pairingGate.Lock()
+	retirement := run.resumeRetirement
+	run.pairingGate.Unlock()
+	if retirement != nil {
+		if retirement.jid != "" {
+			// State-writing SDK handlers have drained, and this generation still owns the slot.
+			run.resumeRetirementErr = w.markRetiredSavedQROffline(context.Background(), id, retirement)
+			if run.resumeRetirementErr != nil {
+				w.loggerWrapper.GetLogger(id).LogWarn("Could not mark the retired saved session offline")
+			}
+		}
+		// If the SDK's dispatch is still queued, hand off the observed
+		// remote close before releasing this generation's slot.
+		if retirement.observedRemote {
+			retirement.disconnectClient.dispatchSocketEvent(&events.Disconnected{})
+		}
+		if socket := run.socket.Load(); socket != nil {
+			socket.RemoveEventHandlers()
+		}
+	}
+	if run.resumeRetirementErr == nil {
+		w.starts.CompareAndDelete(id, run)
+	}
+	close(run.stopped)
+}
+
+func (w *whatsmeowService) markRetiredSavedQROffline(ctx context.Context, id string, retirement *savedSessionRetirement) error {
+	ctx, cancel := context.WithTimeout(ctx, qrStateWriteTimeout)
+	defer cancel()
+	return w.instanceRepository.MarkSavedQRDisconnected(ctx, id, retirement.owner, retirement.jid)
+}
+
+func (w *whatsmeowService) recordWorkerDisconnect(ctx context.Context, run *clientRun, instance *instance_model.Instance) error {
+	if binding := run.resumeBinding.Load(); binding != nil {
+		return w.instanceRepository.MarkSavedQRDisconnected(ctx, instance.Id, w.config.ClientName, binding.jid)
+	}
+	return w.instanceRepository.UpdateConnectedContext(ctx, instance.Id, false, instance.DisconnectReason)
+}
+
 func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	clientCtx, cancelClient, stopped := run.ctx, run.cancel, run.stopped
-	defer func() {
-		cancelClient()
-		w.starts.CompareAndDelete(cd.Instance.Id, run)
-		close(stopped)
-	}()
+	defer func() { w.finishClientRun(cd.Instance.Id, run) }()
 
 	w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Starting websocket connection to Whatsapp for user '%s'", cd.Instance.Id)
 
@@ -643,6 +846,10 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	var recoveredProof *qrauth.PairingAttempt
 	var err error
 	var staleJID string
+
+	if run.resumeJID != "" && !canResumeQRSession(cd.Instance, run.resumeJID) {
+		return
+	}
 
 	if client := w.clientPointer.Get(cd.Instance.Id); client != nil && client.IsConnected() {
 		return
@@ -689,7 +896,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			run.restoredPairing = true
 		}
 	} else if cd.Instance.HasQRAuthProof() {
-		deviceStore, err = w.restoreReceiptDevice(clientCtx, container, cd.Instance)
+		deviceStore, err = w.restoreReceiptDevice(clientCtx, container, cd.Instance, nil)
 		if err != nil {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Could not verify the saved device credential: %v", cd.Instance.Id, err)
 			return
@@ -697,6 +904,12 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		recoveredProof = &qrauth.PairingAttempt{
 			Identity: qrauth.Identity{StoreID: *cd.Instance.QRAuthStoreID, Generation: *cd.Instance.QRAuthGeneration},
 			JID:      deviceStore.GetJID(), Fingerprint: *cd.Instance.QRCredentialFingerprint,
+		}
+	} else if run.resumeJID != "" {
+		deviceStore, err = w.loadSavedLegacyDevice(clientCtx, container, cd.Instance)
+		if err != nil {
+			w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("Could not verify the legacy companion assignment")
+			return
 		}
 	} else if cd.Instance.Jid != "" {
 		jid, _ := utils.ParseJID(cd.Instance.Jid)
@@ -709,6 +922,13 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	} else {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] No jid found. Creating new device", cd.Instance.Id)
 		deviceStore = container.NewDevice()
+	}
+
+	binding := run.resumeBinding.Load()
+	if run.resumeJID != "" && (binding == nil || deviceStore == nil ||
+		deviceStore.GetJID().String() != binding.jid || qrauth.Fingerprint(deviceStore) != binding.fingerprint) {
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("Saved device unavailable for session resumption")
+		return
 	}
 
 	if deviceStore == nil {
@@ -768,17 +988,35 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			w.clientPointer.DeleteIf(cd.Instance.Id, client)
 			w.killChannel.DeleteIf(cd.Instance.Id, killChan)
 			run.dataMu.Unlock()
-			client.Disconnect()
-			client.RemoveEventHandlers()
+			if mycli != nil {
+				mycli.disconnectSocket()
+			} else {
+				client.Disconnect()
+				client.RemoveEventHandlers()
+			}
 		}
 		if mycli != nil {
 			w.myClientPointer.DeleteIf(cd.Instance.Id, mycli)
 		}
 	}()
-	published := func() bool {
+	publish := func(latest *instance_model.Instance) bool {
 		run.dataMu.Lock()
 		defer run.dataMu.Unlock()
 		cd = run.data
+		if latest != nil && (!canResumeQRSession(latest, run.resumeJID) ||
+			binding == nil || qrauth.Fingerprint(deviceStore) != binding.fingerprint ||
+			!w.matchesSavedProxy(latest, binding.proxyFingerprint) ||
+			(binding.requireMessages && !w.hasQRWebhookDelivery(latest)) ||
+			binding.routing != savedQRRouting(latest) ||
+			!sameSavedQRRouting(latest, cd.Instance)) {
+			return false
+		}
+		if latest != nil {
+			qualified := *cd
+			qualified.Instance = latest
+			cd = &qualified
+			run.data = cd
+		}
 		if cd.Instance.OsName == "" {
 			cd.Instance.OsName = utils.WhatsAppGetUserOS()
 		}
@@ -822,6 +1060,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		client = whatsmeow.NewClient(deviceStore, clientLog)
 		client.BackgroundEventCtx = clientCtx
 		client.PrePairCallback = func(jid types.JID, _, _ string) bool {
+			if run.resumeJID != "" {
+				return false
+			}
 			if staleJID != "" {
 				ctx, cancel := context.WithTimeout(clientCtx, 2*time.Second)
 				defer cancel()
@@ -843,6 +1084,9 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 		// set the instance-specific name without mutating shared state.
 		osName := cd.Instance.OsName
 		client.GetClientPayload = func() *waWa6.ClientPayload {
+			// The SDK invokes this during every Noise handshake, including
+			// a 515 login reconnect that does not emit Disconnected.
+			run.beginSocketGeneration()
 			return payloadWithDeviceOS(deviceStore.GetClientPayload(), osName)
 		}
 
@@ -890,7 +1134,16 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 				}
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Proxy error, continuing without proxy: %v", cd.Instance.Id, err)
 			} else {
+				applied := w.qrSocketProxyFingerprint(proxyConfig, proxyAddress)
+				run.socketProxyFingerprint.Store(&applied)
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Proxy enabled (%s)", cd.Instance.Id, utils.NormalizeProxyProtocol(proxyConfig.Protocol, proxyConfig.Port))
+			}
+		}
+
+		if binding != nil && binding.proxyFingerprint != "" {
+			activeProxy := run.socketProxyFingerprint.Load()
+			if activeProxy == nil || *activeProxy != binding.proxyFingerprint {
+				return false
 			}
 		}
 
@@ -906,7 +1159,6 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			killSignal:         killChan,
 			Instance:           cd.Instance,
 			WAClient:           client,
-			eventHandlerID:     1,
 			userID:             cd.Instance.Id,
 			token:              cd.Instance.Token,
 			subscriptions:      cd.Subscriptions,
@@ -933,23 +1185,22 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			passkeyCeremony:    w.passkeyCeremony,
 		}
 
+		mycli.registerSocketHandlers()
 		if run.receiptSession != nil {
-			mycli.eventHandlerID = client.AddEventHandlerWithSuccessStatus(func(event any) bool {
-				run.observeSocketEvent(event)
-				return mycli.handleReceiptEvent(event)
-			})
 			go mycli.runReceiptHistory()
-		} else {
-			mycli.eventHandlerID = client.AddEventHandler(func(event any) {
-				run.observeSocketEvent(event)
-				mycli.myEventHandler(event)
-			})
 		}
 
 		// Armazena o MyClient no map para permitir atualizações posteriores
+		mycli.deliverySettings.Store(webhookDeliverySettings(cd.Instance))
 		w.myClientPointer.Set(cd.Instance.Id, mycli)
 
 		return true
+	}
+	published := func() bool {
+		if run.resumeJID == "" {
+			return publish(nil)
+		}
+		return w.publishSavedQRSession(clientCtx, cd.Instance, container, publish)
 	}()
 	if !published {
 		return
@@ -958,6 +1209,20 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 	if client.Store.ID != nil {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Already logged in with JID: %s", cd.Instance.Id, client.Store.ID.String())
 		err = client.ConnectContext(clientCtx)
+		if run.resumeJID != "" {
+			for _, delay := range []time.Duration{time.Second, 2 * time.Second} {
+				if err == nil || strings.Contains(err.Error(), "EOF") ||
+					strings.Contains(err.Error(), "username/password authentication failed") {
+					break
+				}
+				select {
+				case <-clientCtx.Done():
+					return
+				case <-time.After(delay):
+				}
+				err = client.ConnectContext(clientCtx)
+			}
+		}
 		if err != nil {
 			if strings.Contains(err.Error(), "EOF") {
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Erro de conexão WebSocket (EOF). Tentando reconectar em 5 segundos...", cd.Instance.Id)
@@ -976,6 +1241,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 				// Desabilita o proxy
 				client.SetProxy(nil)
+				run.socketProxyFingerprint.Store(nil)
 
 				// Tenta conectar sem proxy
 				err = client.ConnectContext(clientCtx)
@@ -1015,6 +1281,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 
 				// Desabilita o proxy
 				client.SetProxy(nil)
+				run.socketProxyFingerprint.Store(nil)
 
 				// Tenta conectar sem proxy
 				err = client.ConnectContext(clientCtx)
@@ -1043,7 +1310,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			client.RemoveEventHandlers()
 
 			run.dataMu.Lock()
-			settings := *run.data.Instance
+			settings := mycli.webhookDeliveryInstance()
 			w.clientPointer.Delete(cd.Instance.Id)
 			w.myClientPointer.Delete(cd.Instance.Id)
 			run.dataMu.Unlock()
@@ -1055,7 +1322,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 			cd.Instance.Connected = false
 
 			writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(clientCtx), qrStateWriteTimeout)
-			err := w.instanceRepository.UpdateConnectedContext(writeCtx, cd.Instance.Id, false, cd.Instance.DisconnectReason)
+			err := w.recordWorkerDisconnect(writeCtx, run, cd.Instance)
 			cancelWrite()
 			if err != nil {
 				w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Error updating instance: %s", cd.Instance.Id, err)
@@ -1087,7 +1354,7 @@ func (w *whatsmeowService) runClient(cd *ClientData, run *clientRun) {
 				return
 			}
 
-			go w.CallWebhook(&settings, queueName, values)
+			go w.CallWebhook(settings, queueName, values)
 
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 				go mycli.sendQRGuardedGlobal(postMap["event"].(string), values)
@@ -1363,6 +1630,14 @@ func (mycli *MyClient) handleEvent(rawEvt any, confirmedJID string) {
 }
 
 func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID string, logoutDispatched *bool) {
+	var epoch uint64
+	if mycli.run != nil {
+		epoch = mycli.run.socketEpoch.Load()
+	}
+	mycli.handleEventWithLegacyConfirmation(rawEvt, confirmedJID, logoutDispatched, nil, epoch)
+}
+
+func (mycli *MyClient) handleEventWithLegacyConfirmation(rawEvt any, confirmedJID string, logoutDispatched *bool, confirmedSaved *savedLegacyConnection, epoch uint64) {
 	if !mycli.waitForQRRemoval() {
 		return
 	}
@@ -1373,6 +1648,7 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 	postMap := make(map[string]interface{})
 	postMap["data"] = rawEvt
 	doWebhook := false
+	var legacyConnection *savedLegacyConnection
 
 	switch evt := rawEvt.(type) {
 	case *events.QR:
@@ -1403,7 +1679,52 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			}
 		}
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] events.Connected to Whatsapp for user '%s'", mycli.userID, mycli.WAClient.Store.PushName)
-		if len(mycli.WAClient.Store.PushName) > 0 || (authenticated && mycli.run != nil && mycli.run.pairingSaved.Load()) {
+		if mycli.run != nil && mycli.run.receiptSession == nil && confirmedJID == "" {
+			binding := mycli.run.resumeBinding.Load()
+			if confirmedSaved != nil {
+				if !confirmedSaved.binding.sameSocket(binding) {
+					return
+				}
+				legacyConnection = confirmedSaved
+			} else if binding != nil && (authenticated || len(mycli.WAClient.Store.PushName) > 0) {
+				run := mycli.run
+				var attempt *savedLegacyConnectedAttempt
+				if authenticated {
+					// Connected has no source socket. Treat it as a wakeup for
+					// an authenticated transport in the current handshake.
+					if !mycli.WAClient.IsLoggedIn() {
+						return
+					}
+					attempt = run.claimSavedLegacyConnected(epoch)
+					if attempt == nil {
+						return
+					}
+				} else if pending := run.savedConnected.Load(); pending != nil && pending.epoch == epoch {
+					return
+				}
+				verified, err := mycli.confirmSavedLegacyConnected(binding, epoch)
+				switch {
+				case err == nil:
+					verified.attempt = attempt
+					go func() {
+						if attempt != nil {
+							defer run.releaseUndispatchedSavedLegacyConnected(attempt)
+						}
+						mycli.handleEventWithLegacyConfirmation(rawEvt, "", nil, verified, epoch)
+					}()
+				case attempt != nil && retryableSavedLegacyConfirmation(err):
+					go mycli.retrySavedLegacyConnected(binding, rawEvt.(*events.Connected), attempt)
+				case attempt != nil:
+					run.savedConnected.CompareAndSwap(attempt, nil)
+				}
+				return
+			}
+		}
+		if legacyConnection != nil && !mycli.waitForSavedLegacyConnection(legacyConnection) {
+			return
+		}
+		if len(mycli.WAClient.Store.PushName) > 0 || legacyConnection != nil ||
+			(authenticated && mycli.run != nil && mycli.run.pairingSaved.Load()) {
 			doWebhook = true
 			postMap["event"] = "Connected"
 
@@ -1472,7 +1793,7 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 
 			if confirmedJID != "" {
 				mycli.updateCachedPairingJID(confirmedJID)
-			} else {
+			} else if legacyConnection == nil {
 				mycli.Instance.Connected = true
 				mycli.Instance.DisconnectReason = ""
 				err = mycli.instanceRepository.UpdateConnected(mycli.Instance.Id, mycli.Instance.Connected, mycli.Instance.DisconnectReason)
@@ -2507,13 +2828,16 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 	case *events.Disconnected:
-		if mycli.ctx != nil && mycli.ctx.Err() != nil {
-			// Retiring this generation canceled its socket deliberately. A late
-			// callback must not mark the replacement disconnected or restart it.
+		notify, reconnect := mycli.claimSocketDisconnect()
+		if !notify {
 			return
 		}
 		doWebhook = true
 		postMap["event"] = "Disconnected"
+		if !reconnect {
+			// Resume owns the restart and its assignment-scoped offline write.
+			break
+		}
 
 		// Limpar cache de userInfo para esta instância (mas não para reconexão automática)
 		mycli.userInfoCache.Delete(mycli.Instance.Token)
@@ -2526,29 +2850,7 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 
-		// Trigger instance restart via websocket-capable service (non-blocking)
-		go func(instanceID string) {
-			mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Disconnected detected, restarting instance", instanceID)
-			var err error
-			if service, ok := mycli.service.(*whatsmeowService); ok {
-				for {
-					err = service.reconnectClient(instanceID, mycli.WAClient)
-					if !errors.Is(err, ErrQRPairingPending) {
-						break
-					}
-					select {
-					case <-mycli.contextDone():
-						return
-					case <-time.After(time.Second):
-					}
-				}
-			} else {
-				err = mycli.service.ReconnectClient(instanceID)
-			}
-			if err != nil {
-				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to restart instance: %v", instanceID, err)
-			}
-		}(mycli.userID)
+		go mycli.reconnectFromSocketEvent()
 	case *events.LabelEdit:
 		doWebhook = true
 		postMap["event"] = "LabelEdit"
@@ -2619,17 +2921,9 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 
 			postMap["data"] = evt
 		} else if strings.HasPrefix(evt.Info.ID, "66") || strings.HasPrefix(evt.Info.ID, "67") {
-			if mycli.run != nil && mycli.run.receiptSession != nil {
-				// Let the SDK send its retry receipt and ACK first. A
-				// reconnect here can repeat forever on the same message.
-				return
-			}
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] ID 66 or 67 found, reconnecting client", mycli.userID)
-			mycli.WAClient.Disconnect()
-			err := mycli.WAClient.Connect()
-			if err != nil {
-				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error reconnecting client: %s", mycli.userID, err)
-			}
+			// Whatsmeow sends its retry receipt and acknowledgement after the
+			// handler returns. Keep its socket and recent outgoing retry cache.
+			return
 		} else {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] ID is not 66 or 67 or view_once, skipping", mycli.userID)
 		}
@@ -2666,6 +2960,30 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		dataSize := len(values)
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING WEBHOOK ===== Event: %s, Queue: %s, DataSize: %d bytes", mycli.userID, eventType, queueName, dataSize)
 
+		if legacyConnection != nil {
+			attempt := legacyConnection.attempt
+			if attempt == nil {
+				// A PushNameSetting may confirm first, but shares the same
+				// notification claim with an authenticated Connected wakeup.
+				attempt = mycli.run.claimSavedLegacyConnected(epoch)
+				if attempt == nil {
+					return
+				}
+				defer mycli.run.releaseUndispatchedSavedLegacyConnected(attempt)
+			}
+			delivery := mycli.savedLegacyConnectedDelivery(legacyConnection)
+			if delivery == nil || !legacyConnection.current() {
+				return
+			}
+			attempt.dispatched = true
+			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
+				go mycli.service.SendToGlobalQueues(eventType, values, mycli.userID)
+			}
+			// This handler is already asynchronous. The delivery proof was
+			// admitted after the final removal wait, with no network under its lock.
+			mycli.service.CallWebhook(delivery, queueName, values)
+			return
+		}
 		go mycli.callQRGuardedWebhook(queueName, values)
 
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
@@ -2674,6 +2992,31 @@ func (mycli *MyClient) handleEventWithLogoutDispatch(rawEvt any, confirmedJID st
 		}
 	} else {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] ===== WEBHOOK SKIPPED ===== doWebhook=false", mycli.userID)
+	}
+}
+
+func (mycli *MyClient) reconnectFromSocketEvent() {
+	if mycli.run != nil {
+		defer mycli.run.autoReconnectPending.Store(false)
+	}
+	var err error
+	if service, ok := mycli.service.(*whatsmeowService); ok {
+		for {
+			err = service.reconnectClient(mycli.userID, mycli.WAClient)
+			if !errors.Is(err, ErrQRPairingPending) {
+				break
+			}
+			select {
+			case <-mycli.contextDone():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	} else {
+		err = mycli.service.ReconnectClient(mycli.userID)
+	}
+	if err != nil {
+		mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to restart instance: %v", mycli.userID, err)
 	}
 }
 
@@ -2903,19 +3246,60 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 func (w *whatsmeowService) StartInstance(instanceId string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, "", false)
+	return w.startInstance(instanceId, "", false, "")
 }
 
 func (w *whatsmeowService) StartConfiguredInstance(instanceId string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, "", true)
+	return w.startInstance(instanceId, "", true, "")
 }
 
 func (w *whatsmeowService) StartQrInstance(instanceId, webhook string) error {
 	unlock := w.lockLifecycle(instanceId)
 	defer unlock()
-	return w.startInstance(instanceId, webhook, true)
+	return w.startInstance(instanceId, webhook, true, "")
+}
+
+var ErrQRSessionUnavailable = errors.New("saved WhatsApp session unavailable")
+
+func (w *whatsmeowService) ResumeQRSession(ctx context.Context, instanceID, webhook, jid, expectedProxy string) error {
+	if webhook == "" || jid == "" {
+		return ErrQRSessionUnavailable
+	}
+	if strings.TrimSpace(w.config.ClientName) == "" {
+		return gorm.ErrRecordNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if err := w.lockQRInstance(ctx, instanceID); err != nil {
+		return err
+	}
+	defer w.lifecycles.Unlock(instanceID)
+	if w.joinsPendingSavedQRResume(instanceID, webhook, jid, expectedProxy) {
+		return ctx.Err()
+	}
+	return w.startInstanceWithAdmission(ctx, instanceID, webhook, false, jid, "", expectedProxy)
+}
+
+func canResumeQRSession(instance *instance_model.Instance, jid string) bool {
+	if jid == "" || instance.Jid != jid ||
+		instance.PendingPairingJID != nil || instance.PendingPairingCheckpoint != nil {
+		return false
+	}
+	switch instance.DisconnectReason {
+	case events.ConnectFailureLoggedOut.String(),
+		events.ConnectFailureMainDeviceGone.String(),
+		events.ConnectFailureUnknownLogout.String():
+		return false
+	default:
+		return true
+	}
+}
+
+func hasQRMessageSubscription(instance *instance_model.Instance) bool {
+	events := strings.Split(instance.Events, ",")
+	return slices.Contains(events, event_types.MESSAGE) || slices.Contains(events, "ALL")
 }
 
 func (w *whatsmeowService) usesReceiptStore(instance *instance_model.Instance) bool {
@@ -2923,11 +3307,23 @@ func (w *whatsmeowService) usesReceiptStore(instance *instance_model.Instance) b
 		(instance.HasQRAuthProof() || (w.config.QRPairingReceipts && instance.Jid == ""))
 }
 
-func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, refreshPublished bool) error {
+func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, refreshPublished bool, resumeJID string) error {
+	return w.startInstanceWithAdmission(context.Background(), instanceId, expectedWebhook, refreshPublished, resumeJID, "", "")
+}
+
+func (w *whatsmeowService) startInstanceWithAdmission(admission context.Context, instanceId, expectedWebhook string, refreshPublished bool, resumeJID, fingerprint, expectedProxy string) error {
 	if !WAVersionReady() {
 		return ErrWAVersionNotReady
 	}
-	instance, err := w.instanceRepository.GetInstanceByID(instanceId)
+	var instance *instance_model.Instance
+	var err error
+	if resumeJID == "" {
+		instance, err = w.instanceRepository.GetInstanceByID(instanceId)
+	} else {
+		ctx, cancel := context.WithTimeout(admission, 3*time.Second)
+		instance, err = w.instanceRepository.GetInstanceByIDContext(ctx, instanceId)
+		cancel()
+	}
 	if err != nil {
 		return err
 	}
@@ -2946,11 +3342,27 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 			return instance_repository.ErrInstanceWebhookConflict
 		}
 	}
+	resumeWithMessages := resumeJID != "" && expectedWebhook != ""
+	if resumeJID != "" {
+		expectedProxy, err = w.savedQRProxyFingerprint(instance, expectedProxy)
+		if err != nil {
+			return err
+		}
+		// The new resume flow currently admits direct connections only.
+		if resumeWithMessages && (expectedProxy != "" || w.savedQRUsesConfiguredProxy(instance)) {
+			return ErrQRSessionRoutingUnsupported
+		}
+	}
+	if resumeJID != "" && (!canResumeQRSession(instance, resumeJID) ||
+		strings.TrimSpace(w.config.ClientName) == "" || instance.ClientName != w.config.ClientName ||
+		resumeWithMessages && !w.hasQRWebhookDelivery(instance)) {
+		return ErrQRSessionUnavailable
+	}
 	if w.config.QRReceiptSchemasUnavailable && w.usesReceiptStore(instance) {
 		return ErrQRPairingPending
 	}
 
-	if instance.Qrcode != "" && !w.HasQRWorker(instanceId) {
+	if resumeJID == "" && instance.Qrcode != "" && !w.HasQRWorker(instanceId) {
 		writeCtx, cancelWrite := context.WithTimeout(context.Background(), qrStateWriteTimeout)
 		err := w.instanceRepository.UpdateQrcodeContext(writeCtx, instanceId, "")
 		cancelWrite()
@@ -2960,7 +3372,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		instance.Qrcode = ""
 	}
 
-	if instance.Proxy == "" && w.config.ProxyHost != "" && w.config.ProxyPort != "" && w.config.ProxyUsername != "" && w.config.ProxyPassword != "" {
+	if resumeJID == "" && instance.Proxy == "" && w.config.ProxyHost != "" && w.config.ProxyPort != "" && w.config.ProxyUsername != "" && w.config.ProxyPassword != "" {
 		proxyConfig := ProxyConfig{
 			Protocol: utils.NormalizeProxyProtocol(w.config.ProxyProtocol, w.config.ProxyPort),
 			Host:     w.config.ProxyHost,
@@ -2995,7 +3407,9 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		"Proxy":  instance.Proxy,
 	}}
 
-	w.userInfoCache.Set(instance.Token, v, cache.NoExpiration)
+	if resumeJID == "" {
+		w.userInfoCache.Set(instance.Token, v, cache.NoExpiration)
+	}
 
 	eventArray := strings.Split(instance.Events, ",")
 
@@ -3017,10 +3431,14 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 	}
 
 	clientData := &ClientData{
-		Instance:      instance,
-		Subscriptions: subscribedEvents,
-		Phone:         "",
-		IsProxy:       w.config.ProxyHost != "",
+		resumeWithMessages:          resumeWithMessages,
+		resumeJID:                   resumeJID,
+		resumeCredentialFingerprint: fingerprint,
+		resumeProxyFingerprint:      expectedProxy,
+		Instance:                    instance,
+		Subscriptions:               subscribedEvents,
+		Phone:                       "",
+		IsProxy:                     w.config.ProxyHost != "",
 	}
 
 	if instance.Proxy != "" {
@@ -3036,7 +3454,7 @@ func (w *whatsmeowService) startInstance(instanceId, expectedWebhook string, ref
 		}
 	}
 
-	return w.startClient(clientData, refreshPublished)
+	return w.startClientWithAdmission(admission, clientData, refreshPublished)
 }
 
 func (w *whatsmeowService) ConnectOnStartup(clientName string) {
@@ -3284,6 +3702,7 @@ func (w *whatsmeowService) UpdateInstanceSettings(instanceId string) error {
 
 func (w *whatsmeowService) applyClientSettings(myClient *MyClient, data *ClientData) {
 	instance := data.Instance
+	myClient.deliverySettings.Store(webhookDeliverySettings(instance))
 	myClient.Instance = instance
 	myClient.webhookUrl = instance.Webhook
 	myClient.rabbitmqEnable = instance.RabbitmqEnable

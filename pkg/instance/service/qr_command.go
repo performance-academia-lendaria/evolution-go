@@ -21,13 +21,7 @@ type QRDeleteBody struct {
 }
 
 func QRProxyFingerprint(adminKey string, proxy ProxyConfig) string {
-	if proxy.Host == "" || proxy.Port == "" || proxy.Username == "" || proxy.Password == "" {
-		return ""
-	}
-	mac := hmac.New(sha256.New, []byte(adminKey))
-	protocol := utils.NormalizeProxyProtocol(proxy.Protocol, proxy.Port)
-	mac.Write([]byte(strings.Join([]string{proxy.Host, proxy.Port, proxy.Username, proxy.Password, protocol}, "\x00")))
-	return hex.EncodeToString(mac.Sum(nil))
+	return utils.QRProxyFingerprint(adminKey, proxy.Host, proxy.Port, proxy.Username, proxy.Password, proxy.Protocol)
 }
 
 func (i instances) CreateQR(ctx context.Context, data *CreateStruct, expectedProxy string) error {

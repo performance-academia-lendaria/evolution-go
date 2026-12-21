@@ -63,6 +63,8 @@ type InstanceRepository interface {
 	GetInstanceByToken(token string) (*instance_model.Instance, error)
 	GetInstanceByName(name string) (*instance_model.Instance, error)
 	UpdateDisconnected(id string, clearEvents bool) error
+	UpdateDisconnectedContext(ctx context.Context, id string, clearEvents bool) error
+	MarkSavedQRDisconnected(ctx context.Context, id, owner, jid string) error
 	UpdateLoggedOut(id, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) (string, error)
 	ResetRejectedPairing(ctx context.Context, instanceID, owner string) error
 	UpdateConnectionSettings(context.Context, *instance_model.Instance, bool) error
@@ -72,8 +74,11 @@ type InstanceRepository interface {
 	BeginQRPairingReceipt(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint, reserve func(context.Context) error) error
 	CheckQRAuthStore(ctx context.Context, storeID, generation uuid.UUID) error
 	WithQRAuthStore(ctx context.Context, storeID, generation uuid.UUID, read func() error) error
-	WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func() error) error
+	WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
+	WithQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
+	WithQRLegacyAssignment(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error
 	ConfirmQRRestoredSession(ctx context.Context, expected *instance_model.Instance, verify func() error) error
+	ConfirmQRLegacySession(ctx context.Context, expected *instance_model.Instance, verify func(*instance_model.Instance) error) error
 	ListQRPairingRollbacks(ctx context.Context, owner string) ([]instance_model.Instance, error)
 	RememberQRPairingRollback(ctx context.Context, id, owner, jid string, checkpoint instance_model.QRPairingCheckpoint) error
 	ReleaseUnwrittenQRPairingCredential(ctx context.Context, id, owner, jid, attemptID, fingerprint string) error
@@ -208,11 +213,21 @@ func (i *instanceRepository) GetConnectedInstanceByID(instanceId string) (*insta
 }
 
 func (i *instanceRepository) UpdateDisconnected(id string, clearEvents bool) error {
+	return i.UpdateDisconnectedContext(context.Background(), id, clearEvents)
+}
+
+func (i *instanceRepository) UpdateDisconnectedContext(ctx context.Context, id string, clearEvents bool) error {
 	updates := map[string]interface{}{"connected": false}
 	if clearEvents {
 		updates["events"] = ""
 	}
-	return updateExistingInstance(i.db.Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
+	return updateExistingInstance(i.db.WithContext(ctx).Model(&instance_model.Instance{}).Where("id = ?", id).Updates(updates))
+}
+
+func (i *instanceRepository) MarkSavedQRDisconnected(ctx context.Context, id, owner, jid string) error {
+	return i.db.WithContext(ctx).Model(&instance_model.Instance{}).
+		Where("id = ? AND client_name = ? AND jid = ? AND pending_pairing_jid IS NULL AND connected", id, owner, jid).
+		Update("connected", false).Error
 }
 
 func (i *instanceRepository) UpdateLoggedOut(id, jid, reason, executingHost string, credential instance_model.QRUnlinkCredential) (string, error) {

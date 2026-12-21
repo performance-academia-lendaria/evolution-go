@@ -206,31 +206,47 @@ func (w *whatsmeowService) authorizeReceiptStore(ctx context.Context, devices *q
 	return identity, err
 }
 
-func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qrauth.DeviceStore, instance *instance_model.Instance) (*store.Device, error) {
+func (w *whatsmeowService) restoreReceiptDevice(ctx context.Context, devices *qrauth.DeviceStore, instance *instance_model.Instance, qualify func(*instance_model.Instance) error) (*store.Device, error) {
 	if strings.TrimSpace(w.config.ClientName) == "" || instance.ClientName != w.config.ClientName ||
 		instance.QRAuthStoreID == nil || instance.QRAuthGeneration == nil || instance.QRCredentialFingerprint == nil {
 		return nil, ErrQRPairingPending
 	}
-	jid, err := types.ParseJID(instance.Jid)
-	if err != nil || jid.User == "" || jid.Device == 0 {
-		return nil, ErrQRPairingPending
-	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	identity := qrauth.Identity{StoreID: *instance.QRAuthStoreID, Generation: *instance.QRAuthGeneration}
-	id, err := uuid.Parse(instance.Id)
-	if err != nil {
-		return nil, err
-	}
-	proof := qrauth.PairingAttempt{Identity: identity, JID: jid, Fingerprint: *instance.QRCredentialFingerprint}
 	var device *store.Device
-	err = w.instanceRepository.WithQRPromotedDevice(ctx, instance, func() error {
+	err := w.instanceRepository.WithQRPromotedDevice(ctx, instance, func(current *instance_model.Instance) error {
+		if qualify != nil {
+			if err := qualify(current); err != nil {
+				return err
+			}
+		}
 		var err error
-		device, err = devices.RecoverPromotedDevice(ctx, id, proof)
+		device, err = recoverPromotedQRDevice(ctx, devices, current)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return device, nil
+}
+
+// Read the exact credential and its durable logout fence while the caller
+// still holds the promoted assignment in the instance database.
+func recoverPromotedQRDevice(ctx context.Context, devices *qrauth.DeviceStore, instance *instance_model.Instance) (*store.Device, error) {
+	if instance.QRAuthStoreID == nil || instance.QRAuthGeneration == nil || instance.QRCredentialFingerprint == nil {
+		return nil, ErrQRPairingPending
+	}
+	jid, err := types.ParseJID(instance.Jid)
+	if err != nil || jid.User == "" || jid.Device == 0 {
+		return nil, ErrQRPairingPending
+	}
+	id, err := uuid.Parse(instance.Id)
+	if err != nil {
+		return nil, err
+	}
+	proof := qrauth.PairingAttempt{
+		Identity: qrauth.Identity{StoreID: *instance.QRAuthStoreID, Generation: *instance.QRAuthGeneration},
+		JID:      jid, Fingerprint: *instance.QRCredentialFingerprint,
+	}
+	return devices.RecoverPromotedDevice(ctx, id, proof)
 }

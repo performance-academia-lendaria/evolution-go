@@ -103,8 +103,53 @@ func (i *instanceRepository) WithQRAuthStore(ctx context.Context, storeID, gener
 	})
 }
 
-func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func() error) error {
-	return i.withQRPromotedDevice(ctx, expected, false, func(*gorm.DB, *instance_model.Instance) error { return read() })
+func (i *instanceRepository) WithQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	return i.withQRPromotedDevice(ctx, expected, false, true, func(_ *gorm.DB, current *instance_model.Instance) error { return read(current) })
+}
+
+// WithQRLegacyDevice verifies that the exact legacy companion is assigned
+// only to this instance while the caller reads its credential.
+func (i *instanceRepository) WithQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	return i.withQRLegacyDevice(ctx, expected, "SHARE", true, func(_ *gorm.DB, current *instance_model.Instance) error {
+		return read(current)
+	})
+}
+
+// WithQRLegacyAssignment reads the current delivery settings for the exact
+// legacy companion without pinning a previous webhook.
+func (i *instanceRepository) WithQRLegacyAssignment(ctx context.Context, expected *instance_model.Instance, read func(*instance_model.Instance) error) error {
+	return i.withQRLegacyDevice(ctx, expected, "SHARE", false, func(_ *gorm.DB, current *instance_model.Instance) error {
+		return read(current)
+	})
+}
+
+func (i *instanceRepository) ConfirmQRLegacySession(ctx context.Context, expected *instance_model.Instance, verify func(*instance_model.Instance) error) error {
+	return i.withQRLegacyDevice(ctx, expected, "UPDATE", false, func(tx *gorm.DB, current *instance_model.Instance) error {
+		if err := verify(current); err != nil || (current.Connected && current.DisconnectReason == "" && current.Qrcode == "") {
+			return err
+		}
+		return updateExistingInstance(tx.Model(&instance_model.Instance{}).Where("id = ?", current.Id).
+			Updates(map[string]any{"connected": true, "disconnect_reason": "", "qrcode": ""}))
+	})
+}
+
+func (i *instanceRepository) withQRLegacyDevice(ctx context.Context, expected *instance_model.Instance, rowLock string, matchWebhook bool, use func(*gorm.DB, *instance_model.Instance) error) error {
+	return i.withQRDeviceAssignmentContext(ctx, expected.Id, expected.Jid, true, func(tx *gorm.DB) error {
+		var current instance_model.Instance
+		assignment := tx.Clauses(clause.Locking{Strength: rowLock}).
+			Where("id = ? AND client_name = ? AND jid = ? AND pending_pairing_jid IS NULL", expected.Id, expected.ClientName, expected.Jid).
+			Where(qrInstanceWithoutPromotedProof)
+		if matchWebhook {
+			assignment = assignment.Where("webhook = ?", expected.Webhook)
+		}
+		if err := assignment.Take(&current).Error; err != nil {
+			return err
+		}
+		if err := checkQRCompanionUnassigned(tx, expected.Id, expected.Jid); err != nil {
+			return err
+		}
+		return use(tx, &current)
+	})
 }
 
 var qrPairingRejections = [...]string{events.ConnectFailureMainDeviceGone.String(), events.ConnectFailureUnknownLogout.String()}
@@ -185,11 +230,11 @@ func (i *instanceRepository) ResetRejectedPairing(ctx context.Context, instanceI
 }
 
 func (i *instanceRepository) WithQRActiveHistory(ctx context.Context, expected *instance_model.Instance, use func(*instance_model.Instance) error) error {
-	return i.withQRPromotedDevice(ctx, expected, true, func(_ *gorm.DB, current *instance_model.Instance) error { return use(current) })
+	return i.withQRPromotedDevice(ctx, expected, true, true, func(_ *gorm.DB, current *instance_model.Instance) error { return use(current) })
 }
 
 func (i *instanceRepository) ConfirmQRRestoredSession(ctx context.Context, expected *instance_model.Instance, verify func() error) error {
-	return i.withQRPromotedDevice(ctx, expected, false, func(tx *gorm.DB, _ *instance_model.Instance) error {
+	return i.withQRPromotedDevice(ctx, expected, false, false, func(tx *gorm.DB, _ *instance_model.Instance) error {
 		if err := verify(); err != nil {
 			return err
 		}
@@ -198,7 +243,7 @@ func (i *instanceRepository) ConfirmQRRestoredSession(ctx context.Context, expec
 	})
 }
 
-func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, requireHistorySchema bool, use func(*gorm.DB, *instance_model.Instance) error) error {
+func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected *instance_model.Instance, requireHistorySchema, lockRouting bool, use func(*gorm.DB, *instance_model.Instance) error) error {
 	if !requireHistorySchema {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
@@ -210,7 +255,7 @@ func (i *instanceRepository) withQRPromotedDevice(ctx context.Context, expected 
 		}
 		var current instance_model.Instance
 		assignment := tx
-		if requireHistorySchema {
+		if lockRouting {
 			// Configuration writes also acquire a row lock. Keep the
 			// current routes stable through the bounded send.
 			assignment = assignment.Clauses(clause.Locking{Strength: "SHARE"})

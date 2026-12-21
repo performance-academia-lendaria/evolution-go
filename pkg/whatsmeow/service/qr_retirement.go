@@ -47,9 +47,25 @@ func (mycli *MyClient) waitForQRRemoval() bool {
 	}
 }
 
+// Keep event routing settings independent from the instance state that the
+// socket handlers update. Writers publish a fresh, immutable snapshot.
+func webhookDeliverySettings(instance *instance_model.Instance) *instance_model.Instance {
+	return &instance_model.Instance{
+		Id: instance.Id, Token: instance.Token, Webhook: instance.Webhook, Events: instance.Events,
+		RabbitmqEnable: instance.RabbitmqEnable, NatsEnable: instance.NatsEnable, WebSocketEnable: instance.WebSocketEnable,
+	}
+}
+
+func (mycli *MyClient) webhookDeliveryInstance() *instance_model.Instance {
+	if settings := mycli.deliverySettings.Load(); settings != nil {
+		return settings
+	}
+	return mycli.Instance
+}
+
 func (mycli *MyClient) callQRGuardedWebhook(queue string, data []byte) {
 	if mycli.waitForQRRemoval() {
-		mycli.service.CallWebhook(mycli.Instance, queue, data)
+		mycli.service.CallWebhook(mycli.webhookDeliveryInstance(), queue, data)
 	}
 }
 
@@ -66,7 +82,7 @@ func (mycli *MyClient) dispatchReceiptLogoutFallback(queue string, data []byte) 
 			go mycli.service.SendToGlobalQueues("LoggedOut", data, mycli.userID)
 		}
 		accepted <- true
-		mycli.service.CallWebhook(mycli.Instance, queue, data)
+		mycli.service.CallWebhook(mycli.webhookDeliveryInstance(), queue, data)
 	}()
 	return <-accepted
 }
@@ -258,8 +274,9 @@ func (run *clientRun) probeSocket(ctx context.Context, client *whatsmeow.Client)
 	}
 	result := make(chan bool, 1)
 	go func() {
-		defer run.socketProbe.Unlock()
-		result <- client.IsConnected()
+		connected := client.IsConnected()
+		run.socketProbe.Unlock()
+		result <- connected
 	}()
 	timer := time.NewTimer(50 * time.Millisecond)
 	defer timer.Stop()
@@ -416,6 +433,15 @@ func (w *whatsmeowService) finishQRRetirement(id string, removed *instance_model
 	// Force deletion persisted the device unlink with the receipt. Cancel
 	// the previous worker before the queue opens a fresh socket.
 	w.retireClient(id)
+	if previous, found := w.starts.Load(id); found {
+		run := previous.(*clientRun)
+		select {
+		case <-run.stopped:
+			// A terminal deletion no longer needs a retained offline write.
+			w.starts.CompareAndDelete(id, run)
+		default:
+		}
+	}
 	if writes != nil {
 		w.instanceWrites.CompareAndDelete(id, writes)
 	}

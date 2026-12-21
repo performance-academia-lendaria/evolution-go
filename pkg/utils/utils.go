@@ -1,6 +1,9 @@
 package utils
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -272,6 +275,17 @@ func CreateSocks5Proxy(socks5Host, socks5Port, user, password string) (proxy.Dia
 // NormalizeProxyProtocol returns the proxy protocol normalized to one of
 // http/https/socks5. If not supplied, it is inferred from the port — ports
 // 1080, 2080, and 42000-43000 map to socks5; everything else defaults to http.
+// QRProxyFingerprint identifies the complete required proxy configuration.
+func QRProxyFingerprint(adminKey, host, port, username, password, protocol string) string {
+	if host == "" || port == "" || username == "" || password == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(adminKey))
+	normalized := NormalizeProxyProtocol(protocol, port)
+	mac.Write([]byte(strings.Join([]string{host, port, username, password, normalized}, "\x00")))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func NormalizeProxyProtocol(protocol, port string) string {
 	normalized := strings.ToLower(strings.TrimSpace(protocol))
 
